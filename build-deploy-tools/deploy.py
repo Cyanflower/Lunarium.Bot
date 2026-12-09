@@ -15,6 +15,8 @@
     默认的"临时文件 + rename"只会换目录项，老进程继续持有旧 inode。
   * 远端路径一律用绝对路径，不能用 ~：它和 systemd 单元里的路径必须逐字一致。
   * 重启超时 >= 程序 ShutdownTimeout + 30s（单元里 TimeoutStopSec=150）。
+  * 远端是用户级 systemd（[host.*] 里 systemd_scope = "user"）时，所有 systemctl /
+    journalctl 调用都带 --user，单元写到 ~/.config/systemd/user/。
 """
 
 from __future__ import annotations
@@ -95,6 +97,7 @@ class Host:
     name: str
     ssh_host: str
     remote_base: str
+    systemd_scope: str = "system"
 
 
 @dataclass(frozen=True)
@@ -141,10 +144,15 @@ def load_config(path: Path) -> Config:
     hosts: dict[str, Host] = {}
     for name, table in raw.get("host", {}).items():
         where = f"[host.{name}]"
+        scope = str(table.get("systemd_scope", "system")).strip().lower()
+        if scope not in ("system", "user"):
+            raise ConfigError(
+                f"{where}.systemd_scope 只能是 \"system\" 或 \"user\"（当前 {scope!r}）")
         hosts[name] = Host(
             name=name,
             ssh_host=_require(table, "ssh_host", where),
             remote_base=_require(table, "remote_lum_base_path", where).rstrip("/"),
+            systemd_scope=scope,
         )
     if not hosts:
         raise ConfigError("配置里没有任何 [host.*] 段")
@@ -244,6 +252,20 @@ def ssh_run(host: Host, script: str, *, timeout: float | None = 60,
 def ssh_stream(host: Host, script: str, *, timeout: float | None = 60,
                dry_run: bool = False) -> int:
     return run_stream(ssh_argv(host, script), timeout=timeout, dry_run=dry_run)
+
+
+def systemctl(host: Host) -> str:
+    """远端 systemctl 前缀；用户级单元必须带 --user。"""
+    return "systemctl --user" if host.systemd_scope == "user" else "systemctl"
+
+
+def journalctl(host: Host) -> str:
+    return "journalctl --user" if host.systemd_scope == "user" else "journalctl"
+
+
+def unit_dir(host: Host) -> str:
+    """远端单元目录；用户级用 $HOME（由远端 shell 展开）。"""
+    return "$HOME/.config/systemd/user" if host.systemd_scope == "user" else "/etc/systemd/system"
 
 
 # =============================================================================
@@ -375,15 +397,15 @@ def do_restart(proj: Project, *, dry_run: bool) -> bool:
         return True
 
     step(f"重启 {proj.service}")
-    rc, before = ssh_run(proj.host, f"systemctl show {proj.service} -p NRestarts --value",
+    rc, before = ssh_run(proj.host, f"{systemctl(proj.host)} show {proj.service} -p NRestarts --value",
                          dry_run=dry_run)
     restarts_before = before.strip() or "?"
 
     info(f"等待优雅退出（单元 TimeoutStopSec 默认 90s，本项目允许 {proj.restart_timeout:.0f}s）")
-    rc = ssh_run(proj.host, f"systemctl restart {proj.service}",
+    rc = ssh_run(proj.host, f"{systemctl(proj.host)} restart {proj.service}",
                  timeout=proj.restart_timeout, dry_run=dry_run)[0]
     if rc != 0:
-        fail(f"systemctl restart 失败（rc={rc}）")
+        fail(f"{systemctl(proj.host)} restart 失败（rc={rc}）")
         _tail_journal(proj)
         return False
 
@@ -393,7 +415,8 @@ def do_restart(proj: Project, *, dry_run: bool) -> bool:
     deadline = time.time() + 30
     state = ""
     while time.time() < deadline:
-        state = ssh_run(proj.host, f"systemctl is-active {proj.service}", timeout=15)[1].strip()
+        state = ssh_run(proj.host, f"{systemctl(proj.host)} is-active {proj.service}",
+                        timeout=15)[1].strip()
         if state == "active":
             break
         time.sleep(2)
@@ -404,8 +427,9 @@ def do_restart(proj: Project, *, dry_run: bool) -> bool:
 
     # 崩溃循环时 is-active 也会短暂返回 active，等一会儿再确认一次
     time.sleep(3)
-    state = ssh_run(proj.host, f"systemctl is-active {proj.service}", timeout=15)[1].strip()
-    _, after = ssh_run(proj.host, f"systemctl show {proj.service} -p NRestarts -p MainPID",
+    state = ssh_run(proj.host, f"{systemctl(proj.host)} is-active {proj.service}",
+                    timeout=15)[1].strip()
+    _, after = ssh_run(proj.host, f"{systemctl(proj.host)} show {proj.service} -p NRestarts -p MainPID",
                        timeout=15)
     if state != "active":
         fail(f"重启后不稳定（当前: {state}）")
@@ -422,12 +446,12 @@ def _tail_journal(proj: Project, lines: int = 40) -> None:
         return
     print()
     warn("最近日志:")
-    ssh_stream(proj.host, f"journalctl -u {proj.service} -n {lines} --no-pager -o short-iso",
+    ssh_stream(proj.host, f"{journalctl(proj.host)} -u {proj.service} -n {lines} --no-pager -o short-iso",
                timeout=30)
 
 
-UNIT_TEMPLATE = """\
-# managed-by: build-deploy-tools v1
+SYSTEM_UNIT_TEMPLATE = """\
+# managed-by: build-deploy-tools v2
 [Unit]
 Description=LunariumBot {name}
 After=network-online.target{after_extra}
@@ -466,9 +490,44 @@ ReadWritePaths={remote_dir}
 WantedBy=multi-user.target
 """
 
+# 用户级单元：不写 User=/加固项（用户 manager 下不可用），路径用 %h 表示 $HOME。
+USER_UNIT_TEMPLATE = """\
+# managed-by: build-deploy-tools v2
+[Unit]
+Description=LunariumBot {name}
+After=network-online.target{after_extra}
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory={remote_dir}
+ExecStart={remote_dir}/{assembly}
+
+Restart=always
+RestartSec=10
+# 程序自身 ShutdownTimeout=120s，必须高于它
+TimeoutStopSec=150
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier={service}
+
+EnvironmentFile=%h/.config/lunariumbot/{slug}.env
+# 单文件发布：固定解压目录，避免落到 ~/.net 等部署目录之外的位置
+Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR={remote_dir}/.bundle
+Environment=FILE_LOG_LEVEL={log_level}
+Environment=CONSOLE_LOG_LEVEL={log_level}
+
+[Install]
+WantedBy=default.target
+"""
+
 
 def render_unit(proj: Project, *, log_level: str = "Info", after_extra: str = "") -> str:
-    return UNIT_TEMPLATE.format(
+    template = USER_UNIT_TEMPLATE if proj.host.systemd_scope == "user" else SYSTEM_UNIT_TEMPLATE
+    return template.format(
         name=proj.name,
         after_extra=after_extra,
         remote_dir=proj.remote_dir,
@@ -481,9 +540,10 @@ def render_unit(proj: Project, *, log_level: str = "Info", after_extra: str = ""
 
 def do_unit(proj: Project, *, write: bool, force: bool, dry_run: bool) -> bool:
     unit = proj.service or f"lunariumbot-{proj.slug}"
-    path = f"/etc/systemd/system/{unit}.service"
+    directory = unit_dir(proj.host)
+    path = f"{directory}/{unit}.service"
 
-    step(f"单元文件 {path}")
+    step(f"单元文件 {path}（{proj.host.systemd_scope} 级）")
     if not write:
         info("以下为将要写入的内容（加 --write 才会真正写入）:")
         print()
@@ -497,6 +557,7 @@ def do_unit(proj: Project, *, write: bool, force: bool, dry_run: bool) -> bool:
 
     content = render_unit(proj)
     rc, out = run_capture(ssh_argv(proj.host,
+                                   f"mkdir -p {directory} && "
                                    f"cat > {path}.tmp && chmod 644 {path}.tmp && "
                                    f"mv {path}.tmp {path} && echo written"),
                           stdin_text=content, timeout=60, dry_run=dry_run)
@@ -510,8 +571,14 @@ def do_unit(proj: Project, *, write: bool, force: bool, dry_run: bool) -> bool:
     if out.strip():
         warn(f"systemd-analyze verify: {out.strip()}")
 
-    ssh_run(proj.host, "systemctl daemon-reload", dry_run=dry_run)
-    ssh_run(proj.host, f"systemctl enable {unit}", dry_run=dry_run)
+    sc = systemctl(proj.host)
+    ssh_run(proj.host, f"{sc} daemon-reload", dry_run=dry_run)
+    ssh_run(proj.host, f"{sc} enable {unit}", dry_run=dry_run)
+    if proj.host.systemd_scope == "user" and not dry_run:
+        _, linger = ssh_run(proj.host, 'loginctl show-user "$USER" -p Linger --value')
+        if linger.strip() != "yes":
+            warn("远端 linger 未开启：注销后用户服务会停止。"
+                 "需执行 `loginctl enable-linger $USER`（可能需要提权）")
     ok(f"已写入并启用 {unit}（未启动：环境变量文件需先就位）")
     return True
 
@@ -530,9 +597,10 @@ def do_status(cfg: Config, proj: Project) -> bool:
 
     if not proj.service:
         return True
+    sc = systemctl(proj.host)
     rc, out = ssh_run(proj.host,
-                      f"systemctl is-active {proj.service}; "
-                      f"systemctl show {proj.service} -p NRestarts -p MainPID "
+                      f"{sc} is-active {proj.service}; "
+                      f"{sc} show {proj.service} -p NRestarts -p MainPID "
                       f"-p ExecStart --no-pager | grep -E '^(NRestarts|MainPID|ExecStart)='")
     if rc != 0 and not out.strip():
         warn("查询失败")
@@ -550,7 +618,8 @@ def do_logs(proj: Project, lines: int) -> bool:
         return False
     step(f"{proj.service} 最近 {lines} 行")
     return ssh_stream(proj.host,
-                      f"journalctl -u {proj.service} -n {lines} --no-pager -o short-iso",
+                      f"{journalctl(proj.host)} -u {proj.service} -n {lines} "
+                      f"--no-pager -o short-iso",
                       timeout=60) == 0
 
 

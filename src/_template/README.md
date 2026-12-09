@@ -61,7 +61,9 @@ rm README.md          # 这份说明不要带进新项目
 
 ## 部署侧约定
 
-- 环境变量文件：`/etc/lunariumbot/<slug>.env`（`600 root:root`），只放 token，**不要写进 unit**
+- 远端是**用户级 systemd**：`systemctl --user`，unit 放 `~/.config/systemd/user/`，`WantedBy=default.target`，并确认 `loginctl show-user <user> -p Linger` 为 `yes`
+- 环境变量文件：`~/.config/lunariumbot/<slug>.env`（`600 <user>:<user>`），只放 token，**不要写进 unit**
 - unit 名：`lunariumbot-<slug>.service`；`ExecStart` 指向发布产物 `<部署目录>/<AssemblyName>`
-- 单文件发布必须设 `DOTNET_BUNDLE_EXTRACT_BASE_DIR=<部署目录>/.bundle`（`ProtectHome=read-only` 下必需）
+- 单文件发布必须设 `DOTNET_BUNDLE_EXTRACT_BASE_DIR=<部署目录>/.bundle`（固定解压位置，避免落到 `~/.net` 等部署目录外）
 - `TimeoutStopSec` 必须大于程序 `ShutdownTimeout`（模板里是 120s，unit 用 150s）
+- 部署主机、代理与回滚细节见仓库根 `deploy.md`

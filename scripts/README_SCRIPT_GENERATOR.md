@@ -65,7 +65,7 @@ EXCLUDED_DIRS = {
 编辑脚本顶部的服务器配置：
 
 ```python
-REMOTE_HOST = "BotCenterVPS"  # SSH 配置名称
+REMOTE_HOST = "BotCenterVPS-Proxy"  # SSH 配置名称（2222 + 本机 7897 代理）
 REMOTE_BASE_PATH = "~/services/cyanflower/Lunarium.Bot"  # 服务器基础路径
 ```
 

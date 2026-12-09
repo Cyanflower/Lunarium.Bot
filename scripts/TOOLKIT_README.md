@@ -133,7 +133,7 @@ EXCLUDED_DIRS = {
 编辑 `generate_scripts.py` 中的服务器配置：
 
 ```python
-REMOTE_HOST = "BotCenterVPS"  # SSH 配置名
+REMOTE_HOST = "BotCenterVPS-Proxy"  # SSH 配置名（2222 + 本机 7897 代理）
 REMOTE_BASE_PATH = "~/services/cyanflower/Lunarium.Bot"
 ```
 

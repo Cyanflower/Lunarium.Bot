@@ -1,8 +1,15 @@
 # build-deploy-tools/config.toml
 
+# 连接走 ~/.ssh/config 的 BotCenterVPS-Proxy：
+#   107.172.30.66:2222，User=cyanflower
+#   ProxyCommand = nc -X connect -x 127.0.0.1:7897 %h %p
+# 前提：本机 127.0.0.1:7897 有可用代理，且 nc 是 OpenBSD netcat（支持 -X）。
+# 若该网络可直连 22 端口，可临时改用 ssh_host = "BotCenterVPS"。
 [host.BotCenterVPS]
-ssh_host = "BotCenterVPS"
-remote_lum_base_path = "/root/services/cyanflower/Lunarium.Bot"
+ssh_host = "BotCenterVPS-Proxy"
+remote_lum_base_path = "/home/cyanflower/services/cyanflower/Lunarium.Bot"
+# 远端是用户级 systemd：~/.config/systemd/user + systemctl --user（loginctl linger 已开）
+systemd_scope = "user"
 
 [local_artifact]
 configuration = "Release"

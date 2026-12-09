@@ -23,7 +23,8 @@ EXCLUDED_DIRS = {
 }
 
 # 服务器配置
-REMOTE_HOST = "BotCenterVPS"
+# 连接走 ~/.ssh/config 的 BotCenterVPS-Proxy（2222 端口 + 本机 7897 代理）
+REMOTE_HOST = "BotCenterVPS-Proxy"
 REMOTE_BASE_PATH = "~/services/cyanflower/Lunarium.Bot"
 
 

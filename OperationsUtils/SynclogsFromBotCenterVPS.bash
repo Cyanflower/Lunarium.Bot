@@ -6,7 +6,8 @@
 # ============================================
 
 # 配置区域 - 请根据实际情况修改
-REMOTE_HOST="BotCenterVPS"
+# 连接走 ~/.ssh/config 的 BotCenterVPS-Proxy（2222 端口 + 本机 7897 代理）
+REMOTE_HOST="BotCenterVPS-Proxy"
 REMOTE_PATH="~/services/cyanflower/Lunarium.Bot/"  # 修改为实际的远程路径
 LOCAL_FOLDER="synced_logs_from_BotCenterVPS"  # 本地保存文件夹名称
 

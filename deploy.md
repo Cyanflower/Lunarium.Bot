@@ -7,13 +7,17 @@
 
 ## 0. 30 秒速览
 
-| 项目 | 产物 / ExecStart 名 | 远端目录 | systemd 单元 |
+| 项目 | 产物 / ExecStart 名 | 远端目录 | systemd 用户单元 |
 |---|---|---|---|
-| Ticket | `Lunarium.Bot.Ticket` | `/root/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket` | `lunariumbot-ticket` |
+| Ticket | `Lunarium.Bot.Ticket` | `/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket` | `lunariumbot-ticket` |
 | Archive | `Lunarium.Bot.Archive` | `…/Lunarium.Bot.Archive` | `lunariumbot-archive` |
 | DataCenter | `Lunarium.Bot.DataCenter` | `…/Lunarium.Bot.DataCenter` | `lunariumbot-datacenter` |
 
-SSH 别名 `BotCenterVPS`（`User=root`，已配置密钥，`BatchMode` 可用）。
+SSH 别名 **`BotCenterVPS-Proxy`**（`User=cyanflower`，`Port 2222`，经本机 `127.0.0.1:7897` 代理，`BatchMode` 可用）。
+
+- 同一台机器（`107.172.30.66`）还有直连别名 `BotCenterVPS`（22 端口）；**22 端口在部分网络被阻断，部署统一用 `-Proxy` 别名**。
+- 远端服务是 **用户级 systemd**：`systemctl --user`，单元在 `~/.config/systemd/user/`，`loginctl` linger 已开启。
+- 远端账号是普通用户 `cyanflower`（`sudo` 需要密码）：**不要写 `/etc/systemd/system`，不要 `sudo`**。
 
 **三条执行路径，任选，允许混用：**
 
@@ -25,27 +29,52 @@ CLI 与 bash 做的事完全等价，**不要两条路同时跑**（会重复构
 
 ---
 
+## 0.5 连接前提（ProxyCommand）
+
+`~/.ssh/config` 中的定义：
+
+```sshconfig
+Host BotCenterVPS-Proxy
+  HostName 107.172.30.66
+  User cyanflower
+  Port 2222
+  IdentityFile ~/.ssh/BotCenterVPS-107.172.30.66
+  ProxyCommand nc -X connect -x 127.0.0.1:7897 %h %p
+```
+
+要求：
+
+1. 本机 `127.0.0.1:7897` 有可用代理（Clash / Mihomo 的 mixed 端口）。
+2. `nc` 必须是 OpenBSD netcat（支持 `-X connect`）；GNU netcat 会直接报参数错误。
+3. 先用 `ssh -o BatchMode=yes BotCenterVPS-Proxy true` 验证；失败先修本机代理，**不要在服务器上找原因**。
+
+---
+
 ## 1. 先核对事实，不要凭记忆
 
 任何操作前先跑这一段（纯只读）：
 
 ```bash
-ssh BotCenterVPS '
+ssh BotCenterVPS-Proxy '
   echo "--- 单元 ---"
   for u in lunariumbot-ticket lunariumbot-archive lunariumbot-datacenter; do
-    printf "%-28s %-8s %s\n" "$u" "$(systemctl is-active $u)" \
-      "$(systemctl show $u -p ExecStart --value | sed "s/.*path=//;s/ ;.*//")"
+    printf "%-28s %-8s %s\n" "$u" "$(systemctl --user is-active $u)" \
+      "$(systemctl --user show $u -p ExecStart --value | sed "s/.*path=//;s/ ;.*//")"
   done
-  echo "--- 部署目录 ---"; ls -1 /root/services/cyanflower/Lunarium.Bot/
-  echo "--- 磁盘 ---"; df -h /root | tail -1
+  echo "--- 部署目录 ---"; ls -1 /home/cyanflower/services/cyanflower/Lunarium.Bot/
+  echo "--- linger ---"; loginctl show-user "$USER" -p Linger --value
+  echo "--- 磁盘 ---"; df -h "$HOME" | tail -1
   echo "--- 运行时 ---"; command -v dotnet || echo "dotnet: 不存在"
 '
 ```
 
-必须确认的两件事：
+必须确认的三件事：
 
-1. **目标单元的 `ExecStart` 指向的路径，恰好等于「远端目录 + 产物名」**。不一致就停下——说明单元和历史发布不同步，见 §7。
-2. **`dotnet` 在服务器上不存在**。所以发布物必须是**自包含单文件**；出现 `.dll` 说明发布形态错了，不要上传。
+1. **目标单元的 `ExecStart` 指向路径，恰好等于「远端目录 + 产物名」**。不一致就停下——说明单元和历史发布不同步，见 §7。
+2. **`Linger=yes`**。否则用户注销后所有 bot 一起停，重启机器也不会自启。
+3. **`dotnet` 在服务器上不存在**。所以发布物必须是**自包含单文件**；出现 `.dll` 说明发布形态错了，不要上传。
+
+注意：所有 systemd 操作都必须带 `--user`。不带 `--user` 会去操作系统级 manager，结果是 `Unit ... not found`。
 
 ---
 
@@ -53,12 +82,15 @@ ssh BotCenterVPS '
 
 | 事实 | 值 |
 |---|---|
-| 部署根 | `/root/services/cyanflower/Lunarium.Bot` |
+| 部署根 | `/home/cyanflower/services/cyanflower/Lunarium.Bot` |
 | 部署目录结构 | `<根>/<产物名>`，目录名与产物名相同 |
+| SSH | `BotCenterVPS-Proxy` → `cyanflower@107.172.30.66:2222`，经 `127.0.0.1:7897` 代理 |
+| 服务托管 | **用户级 systemd**：`systemctl --user`，单元在 `~/.config/systemd/user/` |
+| 开机自启 | `loginctl` linger 已开启（`Linger=yes`） |
 | 服务器运行时 | **没有 .NET**，只能跑自包含单文件 |
 | 单文件解压目录 | 单元里设了 `DOTNET_BUNDLE_EXTRACT_BASE_DIR=<部署目录>/.bundle` |
-| Token 位置 | `/etc/lunariumbot/<slug>.env`（`600 root:root`，slug = ticket / archive / datacenter） |
-| 单元加固 | `ProtectSystem=full`、`ProtectHome=read-only`、`ReadWritePaths=<部署目录>` |
+| Token 位置 | `~/.config/lunariumbot/<slug>.env`（`600 cyanflower:cyanflower`，slug = ticket / archive / datacenter） |
+| 服务依赖 | 单元 `After=`/`Wants=` 含用户单元 `LunariumBot.NET.DB.service` |
 | 停机预算 | 单元 `TimeoutStopSec=150`，程序 `ShutdownTimeout=120` |
 | 重启策略 | `Restart=always` + `RestartSec=10` + `StartLimitIntervalSec=300`/`Burst=10` |
 
@@ -78,12 +110,15 @@ Logs/  storage/  data/  CacheStore/  sqllog/  Resources/  dist/   ← 运行时�
 |---|---|
 | `rsync --delete` | 删除 `appsettings.json`、`Logs/`、`storage/`、`.bundle/` —— **生产数据丢失** |
 | `rsync --inplace` | 覆写正在运行的可执行文件 → `ETXTBSY: Text file busy` |
-| 远端路径写 `~` | `~` 靠远端 shell 展开，与单元里的绝对路径不一致 → **推了新文件但跑的还是旧的** |
+| rsync 目标写 `~` | `~` 靠远端 shell 展开，与单元里的绝对路径不一致 → **推了新文件但跑的还是旧的** |
 | 上传 `appsettings.json` / `appsettings.health.json` | 覆盖服务器真实配置，bot 可能直接起不来 |
 | 把 token 写进 `.service` 文件 | 单元权限 `644`，token 泄漏 |
-| `systemctl stop` 后不收尾 | 服务保持下线 |
+| 用 `sudo` / 写 `/etc/systemd/system` | 该账号无免密 sudo；系统级单元不存在，写了也不生效 |
+| `systemctl` 不带 `--user` | 查/重启的是系统级 manager → `Unit not found`，或根本不是实际运行的服务 |
+| 删除 `~/.config/lunariumbot/*.env` | 单元启动时缺 token，服务起不来 |
+| `systemctl --user stop` 后不收尾 | 服务保持下线 |
 | 在服务器上 `dotnet build` | 没有 dotnet |
-| 未经确认改 `/etc/systemd/system/lunariumbot-*.service` | 可能把 `After=` 等业务依赖改掉 |
+| 未经确认改 `~/.config/systemd/user/lunariumbot-*.service` | 可能把 `After=` 等业务依赖改掉 |
 
 ---
 
@@ -125,9 +160,9 @@ CLI 自动完成（`local_artifact.exclude`）。
 ### Step 3 备份现行产物（回滚点）
 
 ```bash
-REMOTE=/root/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
+REMOTE=/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
 TS=$(date +%Y%m%d_%H%M%S)
-ssh BotCenterVPS "cp -p $REMOTE/Lunarium.Bot.Ticket $REMOTE/Lunarium.Bot.Ticket.bak_$TS"
+ssh BotCenterVPS-Proxy "cp -p $REMOTE/Lunarium.Bot.Ticket $REMOTE/Lunarium.Bot.Ticket.bak_$TS"
 ```
 
 复制正在运行的二进制是安全的（运行中的进程持有旧 inode）。**保留最近 1–2 份即可**，别无限堆积。
@@ -135,9 +170,9 @@ ssh BotCenterVPS "cp -p $REMOTE/Lunarium.Bot.Ticket $REMOTE/Lunarium.Bot.Ticket.
 ### Step 4 推送
 
 ```bash
-ssh BotCenterVPS "mkdir -p $REMOTE"
+ssh BotCenterVPS-Proxy "mkdir -p $REMOTE"
 rsync -avz --partial --info=progress2 --chmod=F755 \
-      "$STAGING/" "BotCenterVPS:$REMOTE/"
+      "$STAGING/" "BotCenterVPS-Proxy:$REMOTE/"
 ```
 
 CLI：`python3 build-deploy-tools/deploy.py push Ticket`（构建 + 推送 + 校验，不重启）
@@ -148,7 +183,7 @@ CLI：`python3 build-deploy-tools/deploy.py push Ticket`（构建 + 推送 + 校
 
 ```bash
 sha256sum "$STAGING/Lunarium.Bot.Ticket"
-ssh BotCenterVPS "sha256sum $REMOTE/Lunarium.Bot.Ticket"
+ssh BotCenterVPS-Proxy "sha256sum $REMOTE/Lunarium.Bot.Ticket"
 ```
 
 **通过标准**：两行哈希逐字相同。不同就重新推送，不要继续。
@@ -156,7 +191,7 @@ ssh BotCenterVPS "sha256sum $REMOTE/Lunarium.Bot.Ticket"
 ### Step 6 重启
 
 ```bash
-ssh BotCenterVPS 'systemctl restart lunariumbot-ticket'
+ssh BotCenterVPS-Proxy 'systemctl --user restart lunariumbot-ticket'
 ```
 
 CLI：`python3 build-deploy-tools/deploy.py restart Ticket`（含健康判定）
@@ -167,11 +202,13 @@ CLI：`python3 build-deploy-tools/deploy.py restart Ticket`（含健康判定）
 
 ```bash
 sleep 3
-ssh BotCenterVPS 'systemctl is-active lunariumbot-ticket'
-ssh BotCenterVPS 'systemctl show lunariumbot-ticket -p NRestarts -p MainPID'
-ssh BotCenterVPS 'journalctl -u lunariumbot-ticket -n 40 --no-pager -o short-iso'
-ssh BotCenterVPS 'journalctl -u lunariumbot-ticket --since "2 minutes ago" -p err --no-pager'
+ssh BotCenterVPS-Proxy 'systemctl --user is-active lunariumbot-ticket'
+ssh BotCenterVPS-Proxy 'systemctl --user show lunariumbot-ticket -p NRestarts -p MainPID'
+ssh BotCenterVPS-Proxy 'journalctl --user -u lunariumbot-ticket -n 40 --no-pager -o short-iso'
+ssh BotCenterVPS-Proxy 'journalctl --user -u lunariumbot-ticket --since "2 minutes ago" -p err --no-pager'
 ```
+
+> 服务器时区是 **UTC**：journal 行首是 `+00:00`，而程序自己打印的日志行是 `+08:00`。按 `MainPID` / 内容对齐，不要被时间差误导。
 
 **通过标准（全部满足）**：
 
@@ -187,7 +224,7 @@ ssh BotCenterVPS 'journalctl -u lunariumbot-ticket --since "2 minutes ago" -p er
 ## 5. 必须先问人的情况
 
 - 要删除远端任何文件或目录
-- 要修改 `/etc/systemd/system/lunariumbot-*.service` 或 `/etc/lunariumbot/*.env`
+- 要修改 `~/.config/systemd/user/lunariumbot-*.service` 或 `~/.config/lunariumbot/*.env`
 - 服务将失去响应超过 2 分钟
 - 目标项目不在 §0 的表里（例如 ReleaseBot —— 它是停用状态，不是部署目标）
 - 判不清某一步的结果时
@@ -197,12 +234,12 @@ ssh BotCenterVPS 'journalctl -u lunariumbot-ticket --since "2 minutes ago" -p er
 ## 6. 回滚
 
 ```bash
-ssh BotCenterVPS '
-  D=/root/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
+ssh BotCenterVPS-Proxy '
+  D=/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
   BAK=$(ls -t $D/Lunarium.Bot.Ticket.bak_* | head -1)
   cp -p "$BAK" $D/Lunarium.Bot.Ticket
-  systemctl restart lunariumbot-ticket
-  sleep 3; systemctl is-active lunariumbot-ticket
+  systemctl --user restart lunariumbot-ticket
+  sleep 3; systemctl --user is-active lunariumbot-ticket
 '
 ```
 
@@ -216,13 +253,17 @@ ssh BotCenterVPS '
 
 | 症状 | 先查 | 处置 |
 |---|---|---|
-| `systemctl start` 报 `status=159` / `Failed at step EXEC` | `ls -l <部署目录>/.bundle` | 单文件解压目录不可写。确认单元里有 `DOTNET_BUNDLE_EXTRACT_BASE_DIR` 且指向 `ReadWritePaths` 内的路径 |
-| `status=203/EXEC` | `systemctl show -p ExecStart` | `ExecStart` 路径不存在 → 产品名与单元不一致，改单元或改名（须先问人） |
-| `is-active` 抖动、`NRestarts` 增长 | `journalctl -u X -n 80` | 崩溃循环。先回滚，再带着日志分析；不要靠 `restart` 反复试 |
+| `ssh` 立即失败 / `nc: connect ... failed` | 本机 `127.0.0.1:7897` 代理是否在跑；`nc -h` 是否有 `-X` | 启动代理；`nc` 必须是 OpenBSD netcat。仍不行再试 `BotCenterVPS`（22 直连） |
+| `Unit lunariumbot-ticket.service not found` | 命令是否漏了 `--user` | 用户级单元必须 `systemctl --user` / `journalctl --user` |
+| `Failed to connect to bus` | 当前会话是否真的以 `cyanflower` 登录 | 不要从 root/cron 里跑 `systemctl --user`；先 `ssh BotCenterVPS-Proxy` 登录再执行 |
+| `systemctl --user start` 报 `status=159` / `Failed at step EXEC` | `ls -l <部署目录>/.bundle` | 单文件解压目录不可写。确认单元里有 `DOTNET_BUNDLE_EXTRACT_BASE_DIR` 且指向部署目录 |
+| `status=203/EXEC` | `systemctl --user show -p ExecStart` | `ExecStart` 路径不存在 → 产物名与单元不一致，改单元或改名（须先问人） |
+| `is-active` 抖动、`NRestarts` 增长 | `journalctl --user -u X -n 80` | 崩溃循环。先回滚，再带着日志分析；不要靠 `restart` 反复试 |
 | 上传成功但行为像旧版 | `sha256sum` 两侧比对 | 大概率推到了错目录（`~` 或被 shell 展开的路径） |
 | rsync 报 `Text file busy` | 命令里是否有 `--inplace` | 去掉 `--inplace` |
 | rsync 后远端配置丢了 | 命令里是否有 `--delete` | 从 `_unit-backup-*` 或人工备份恢复配置 |
 | 发布物含 `.dll` | `Bot.props` 是否被 Import | 缺 `build/Bot.props` 会发布成框架依赖，服务器无 .NET 起不来 |
+| 重启机器后 bot 没起来 | `loginctl show-user cyanflower -p Linger` | `Linger=yes` 才能开机拉起用户服务；需 `loginctl enable-linger cyanflower`（提权） |
 
 ---
 
@@ -235,7 +276,7 @@ ssh BotCenterVPS '
 提交: <git rev-parse --short HEAD>（工作区是否干净: 是/否）
 产物: Lunarium.Bot.Ticket  85.0 MiB  sha256=ab12…（本地=远端 ✓）
 推送: rsync rc=0，传输 <n> 字节
-重启: systemctl restart 耗时 <n>s，MainPID <old>→<new>，NRestarts=<n>
+重启: systemctl --user restart 耗时 <n>s，MainPID <old>→<new>，NRestarts=<n>
 健康: active / 就绪日志已出现 / 自重启以来 0 条 error
 回滚点: <部署目录>/Lunarium.Bot.Ticket.bak_<ts>
 残留风险: <无 / 具体说明>
@@ -247,10 +288,11 @@ ssh BotCenterVPS '
 
 | 项 | 状态 |
 |---|---|
-| `Lunarium.Bot.ReleaseBot` 目录（6.3 GB） | 源码已移出仓库，单元 `disabled`。**不是部署目标**；清理需先问人 |
-| `lunariumbot-releasebot.service` | 停用。`ExecStart` 仍指向旧名 `LunariumBot.Net.ReleaseBot` |
+| `Lunarium.Bot.ReleaseBot` 目录 | 源码已移出仓库，不是部署目标；清理需先问人 |
+| `lunariumbot-releasebot.service`（用户单元） | 停用。`ExecStart` 仍指向旧名 `LunariumBot.Net.ReleaseBot` |
 | `Lunarium.Bot.ReleaseBotTest` 目录 | 历史测试目录，无单元 |
-| 单元备份 | `/root/services/cyanflower/Lunarium.Bot/_unit-backup-<ts>/` |
+| 单元备份 | `~/services/cyanflower/Lunarium.Bot/_unit-backup-<ts>/` |
+| 旧服务器 `BotCenterVPS-Old`（`107.175.79.24`） | `/root/services/...` 是历史现场，新部署不再使用；除非明确要求，不要连 |
 | `SearchBot` | 仓库内仍无法编译（引用已删除的 Logger/Scheduler），**不可部署** |
 
 ---
@@ -261,4 +303,4 @@ ssh BotCenterVPS '
 2. `appsettings*`、`Logs/`、`storage/`、`.bundle/` 是否原样存在（mtime 不变）？
 3. 单元文件是否未被修改（除显式获准）？
 4. 回滚点是否创建、路径是否写进报告？
-5. 三个服务的最终状态是否都还是 `active`（含**未部署**的那些）？
+5. 三个服务的最终状态（`systemctl --user is-active`）是否都还是 `active`（含**未部署**的那些）？
