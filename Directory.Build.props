@@ -5,7 +5,7 @@
        Bot 专属的发布形态见 build/Bot.props，由各 bot 项目显式 Import
        ============================================================ -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <UseArtifactsOutput>true</UseArtifactsOutput>
