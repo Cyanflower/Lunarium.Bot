@@ -546,6 +546,20 @@ public sealed class PinnedMonitoring : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 判断某帖子是否存在待处理的置顶告警（含换置顶场景里被替换的旧帖）。
+    /// </summary>
+    public bool HasPendingAlertForThread(ulong guildId, ulong threadId)
+    {
+        lock (_gate)
+        {
+            return _alerts.Values.Any(alert =>
+                alert.GuildId == guildId
+                && alert.IsPending
+                && (alert.ThreadId == threadId || alert.PreviousThreadId == threadId));
+        }
+    }
+
     private ulong GetStaffChannelId(ulong guildId)
         => _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var config)
             ? config.StaffChannelId

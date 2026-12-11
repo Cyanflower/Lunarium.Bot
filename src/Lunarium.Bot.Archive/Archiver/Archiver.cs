@@ -1,4 +1,7 @@
+using System.Net;
+
 using Discord;
+using Discord.Net;
 using Discord.Rest;
 using Discord.WebSocket;
 
@@ -19,12 +22,16 @@ namespace Lunarium.Bot.Archive.Archiver;
 /// </summary>
 public sealed class Archiver
 {
+    /// <summary>单轮优先归档批处理上限；超出部分顺延到下一轮继续。</summary>
+    private const int MaxPriorityArchivePerRound = 100;
+
     private readonly ILogger _logger;
     private readonly ConfigLoader<ArchiveConfig> _configLoader;
     private readonly DiscordSocketClient _client;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly NotifierManager _notifier;
     private readonly PinnedMonitoring _pinnedMonitoring;
+    private readonly PriorityArchiveService _priorityArchive;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
 
     public Archiver(
@@ -33,7 +40,8 @@ public sealed class Archiver
         DiscordSocketClient client,
         RateLimitedExecutor rateLimitedExecutor,
         NotifierManager notifier,
-        PinnedMonitoring pinnedMonitoring)
+        PinnedMonitoring pinnedMonitoring,
+        PriorityArchiveService priorityArchive)
     {
         _logger = logger.ForContext("Archiver");
         _configLoader = configLoader;
@@ -41,6 +49,7 @@ public sealed class Archiver
         _rateLimitedExecutor = rateLimitedExecutor;
         _notifier = notifier;
         _pinnedMonitoring = pinnedMonitoring;
+        _priorityArchive = priorityArchive;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
     }
 
@@ -62,12 +71,12 @@ public sealed class Archiver
     {
         await _notifier.InitializeStatusChannelIfNeededAsync(cancellationToken);
 
-        foreach (var (guildId, guildConfig) in _configLoader.Value.DeployGuildConfig)
+        foreach ((ulong guildId, GuildConfig? guildConfig) in _configLoader.Value.DeployGuildConfig)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var taskStartTime = DateTimeOffset.UtcNow;
-            var guild = _client.GetGuild(guildId);
+            DateTimeOffset taskStartTime = DateTimeOffset.UtcNow;
+            SocketGuild? guild = _client.GetGuild(guildId);
             if (guild is null)
             {
                 _logger.Warning("处理服务器 {GuildId} 时未能获取到 SocketGuild 对象，该服务器跳过处理", guildId);
@@ -106,17 +115,20 @@ public sealed class Archiver
         CancellationToken cancellationToken)
     {
         // 1. 获取服务器所有活跃线程
-        var active = await GetEligibleChannelsFromGuild(context, cancellationToken);
+        ActiveThreads? active = await GetEligibleChannelsFromGuild(context, cancellationToken);
         _logger.Info("[{GuildName}({GuildId})] 步骤1/6: 获取到 {ThreadCount} 个活跃线程",
             context.Guild.Name, context.Guild.Id, active.Items.Count);
 
-        // 2. 按白名单分类置顶线程和普通线程
-        var classified = ClassifyThreadsByPinnedStatus(context, active);
-        _logger.Info("[{GuildName}({GuildId})] 步骤2/6: 分类完成 -> {PinnedCount} 个监控置顶帖, {RegularCount} 个普通线程",
-            context.Guild.Name, context.Guild.Id, classified.Pinned.Count, classified.Regular.Count);
+        // 2. 取本服有效的优先归档映射，并按白名单分类：Pinned / Priority / Normal 三个互斥桶
+        IReadOnlyDictionary<ulong, PriorityArchiveEntry>? priorityMap = _priorityArchive.GetActiveMapAndPrune(context.Guild.Id, DateTimeOffset.UtcNow);
+        ClassifiedThreads? classified = ClassifyThreadsByPinnedStatus(context, active, priorityMap);
+        _logger.Info("[{GuildName}({GuildId})] 步骤2/6: 分类完成 -> {PinnedCount} 个监控置顶帖, {PriorityCount} 个优先归档帖, {NormalCount} 个普通线程, {SkippedCount} 个置顶优先冲突已跳过",
+            context.Guild.Name, context.Guild.Id,
+            classified.Pinned.Count, classified.Priority.Count, classified.Normal.Count,
+            classified.SkippedPinnedPriorityCount);
 
         // 3. 每轮都做置顶扫描；即使本轮不需要归档也要执行
-        var reconcileResult = await _pinnedMonitoring.ReconcileAsync(
+        PinnedReconcileResult? reconcileResult = await _pinnedMonitoring.ReconcileAsync(
             context.Guild.Id,
             context.PinnedChannels,
             classified.Pinned.Select(x => x.Thread).ToList(),
@@ -139,39 +151,104 @@ public sealed class Archiver
         // 4. 置顶帖与归档彻底分流：置顶帖不进归档候选，只用来扣减普通线程的可用额度。
         //    可用额度 = 上限 - 置顶帖数（置顶帖本就占着 limit 里的名额），
         //    余量 = 1000 - limit 由 Discord 的活跃线程上限兜底。
-        var regularBudget = Math.Max(0, context.ActiveLimit - classified.Pinned.Count);
-        var plannedCount = Math.Max(0, classified.Regular.Count - regularBudget);
+        //    优先归档无条件执行，但其数量先从普通超限里扣掉（不占用普通排序名额）。
+        // 4a. 优先归档：先排除因本轮/历史置顶告警受保护的帖子，再按 AddedAt 升序（其次 ThreadId）截取单轮上限，剩余顺延到下一轮
+        int pendingAlertSkippedCount = 0;
+        List<PriorityActiveThread>? eligiblePriority = new List<PriorityActiveThread>(classified.Priority.Count);
+        foreach (PriorityActiveThread candidate in classified.Priority)
+        {
+            if (_pinnedMonitoring.HasPendingAlertForThread(context.Guild.Id, candidate.Snapshot.Thread.Id))
+            {
+                pendingAlertSkippedCount++;
+                _logger.Warning("[{GuildName}({GuildId})] 步骤4/6: 线程 {ThreadId} 存在待处理的置顶监控告警，置顶保护优先，本轮跳过优先归档",
+                    context.Guild.Name, context.Guild.Id, candidate.Snapshot.Thread.Id);
+                continue;
+            }
+
+            eligiblePriority.Add(candidate);
+        }
+
+        int skippedPinnedPriorityCount = classified.SkippedPinnedPriorityCount + pendingAlertSkippedCount;
+
+        // 优先归档无条件执行，实际进入本轮/待执行池的优先帖数量先从普通超限里扣掉
+        int regularBudget = Math.Max(0, context.ActiveLimit - classified.Pinned.Count);
+        int excessCount = Math.Max(0, classified.RegularCount - regularBudget);
+        int normalNeeded = Math.Max(0, excessCount - eligiblePriority.Count);
+        int safetyLimit = (int)((ArchiveConfigLimits.LimitExclusiveMax - ArchiveConfigLimits.LimitInclusiveMin) * 1.2);
+
+        var selectedPriority = eligiblePriority
+            .OrderBy(item => item.Entry.AddedAt)
+            .ThenBy(item => item.Snapshot.Thread.Id)
+            .Take(MaxPriorityArchivePerRound)
+            .ToList();
+        int deferredPriorityCount = Math.Max(0, eligiblePriority.Count - selectedPriority.Count);
+        int totalPlannedCount = selectedPriority.Count + normalNeeded;
+
+        // 4b. 只有普通自动筛选受安全围栏约束；优先归档不受围栏拦截
+        var selectedNormal = new List<TimedThread>();
+        bool normalSafetyLimitTriggered = false;
+        int unreadable = 0;
+
+        if (normalNeeded > 0)
+        {
+            if (normalNeeded > safetyLimit)
+            {
+                normalSafetyLimitTriggered = true;
+                _logger.Error("[{GuildName}({GuildId})] 步骤4/6: 普通线程本轮需要归档 {Needed} 个，超过安全围栏 {Safety}，已跳过普通自动归档（优先归档照常执行）",
+                    context.Guild.Name, context.Guild.Id, normalNeeded, safetyLimit);
+            }
+            else
+            {
+                // 仅在普通部分确实需要归档时逐帖取最后活跃时间（不需要归档的周期不产生任何额外请求）
+                _logger.Info("[{GuildName}({GuildId})] 步骤4/6: 普通线程 {RegularCount} 超过可用额度 {Budget}（上限 {Limit} - 置顶 {Pinned}），需归档 {Needed} 个，开始获取最后活跃时间",
+                    context.Guild.Name, context.Guild.Id,
+                    classified.RegularCount, regularBudget, context.ActiveLimit, classified.Pinned.Count, normalNeeded);
+
+                var timed = await GetThreadsWithLastActivityTime(context, classified.Normal, cancellationToken);
+
+                unreadable = timed.Count(thread => thread.Unreadable);
+                if (unreadable > 0)
+                {
+                    _logger.Warning("[{GuildName}({GuildId})] 步骤4/6: {Count} 个线程拿不到最后活跃时间，本轮按最活跃处理（不会被归档）",
+                        context.Guild.Name, context.Guild.Id, unreadable);
+                }
+
+                selectedNormal = timed
+                    .OrderByDescending(thread => thread.LastMessageAt)
+                    .ThenByDescending(thread => thread.Thread.Id)
+                    .TakeLast(Math.Min(normalNeeded, timed.Count))
+                    .ToList();
+            }
+        }
+        else
+        {
+            _logger.Info("[{GuildName}({GuildId})] 步骤4/6: 普通线程 {RegularCount} 未超过可用额度 {Budget}（上限 {Limit} - 置顶 {Pinned}），跳过最后活跃时间获取",
+                context.Guild.Name, context.Guild.Id,
+                classified.RegularCount, regularBudget, context.ActiveLimit, classified.Pinned.Count);
+        }
 
         ArchiveOutcome outcome;
 
-        if (plannedCount > 0)
+        if (selectedPriority.Count > 0 || selectedNormal.Count > 0)
         {
-            // 4. 仅在需要归档时逐帖取最后活跃时间（不需要归档的周期不产生任何额外请求）
-            _logger.Info("[{GuildName}({GuildId})] 步骤4/6: 普通线程 {RegularCount} 超过可用额度 {Budget}（上限 {Limit} - 置顶 {Pinned}），开始获取最后活跃时间",
+            // 5. 优先归档项排在最前，然后是普通项
+            _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 开始归档 {Priority} 个优先帖 + {Normal} 个普通线程（顺延优先帖 {Deferred} 个）",
                 context.Guild.Name, context.Guild.Id,
-                classified.Regular.Count, regularBudget, context.ActiveLimit, classified.Pinned.Count);
+                selectedPriority.Count, selectedNormal.Count, deferredPriorityCount);
 
-            var timed = await GetThreadsWithLastActivityTime(context, classified, cancellationToken);
-
-            var unreadable = timed.Count(thread => thread.Unreadable);
-            if (unreadable > 0)
-            {
-                _logger.Warning("[{GuildName}({GuildId})] 步骤4/6: {Count} 个线程拿不到最后活跃时间，本轮按最活跃处理（不会被归档）",
-                    context.Guild.Name, context.Guild.Id, unreadable);
-            }
-
-            // 5. 归档最不活跃的部分；候选只有普通线程，置顶帖完全不参与
-            _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 开始归档 {Planned} 个最不活跃的普通线程",
-                context.Guild.Name, context.Guild.Id, plannedCount);
-
-            outcome = await ArchiveExcessiveThreads(
-                    context,
-                    timed,
-                    plannedCount,
-                    active.Items.Count,
-                    classified.Pinned.Count,
-                    unreadable,
-                    cancellationToken);
+            outcome = await ArchiveSelectedThreads(
+                context,
+                selectedPriority,
+                selectedNormal,
+                active.Items.Count,
+                classified.Pinned.Count,
+                totalPlannedCount,
+                unreadable,
+                excessCount > 0,
+                deferredPriorityCount,
+                skippedPinnedPriorityCount,
+                normalSafetyLimitTriggered,
+                cancellationToken);
 
             _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 归档执行完成，共处理 {Count} 个线程",
                 context.Guild.Name, context.Guild.Id, outcome.Items.Count);
@@ -182,13 +259,15 @@ public sealed class Archiver
                 TotalActiveThreads: active.Items.Count,
                 PinnedCount: classified.Pinned.Count,
                 Items: Array.Empty<ArchiveItemResult>(),
-                HasExcessThreads: false);
+                HasExcessThreads: excessCount > 0,
+                PlannedCount: totalPlannedCount,
+                UnreadableCount: unreadable,
+                PriorityCount: 0,
+                DeferredPriorityCount: deferredPriorityCount,
+                SkippedPinnedPriorityCount: skippedPinnedPriorityCount,
+                NormalSafetyLimitTriggered: normalSafetyLimitTriggered);
 
-            _logger.Info("[{GuildName}({GuildId})] 步骤4/6: 普通线程 {RegularCount} 未超过可用额度 {Budget}（上限 {Limit} - 置顶 {Pinned}），跳过最后活跃时间获取",
-                context.Guild.Name, context.Guild.Id,
-                classified.Regular.Count, regularBudget, context.ActiveLimit, classified.Pinned.Count);
-
-            _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 无超限线程，跳过归档",
+            _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 无优先或普通归档候选，跳过归档",
                 context.Guild.Name, context.Guild.Id);
         }
 
@@ -231,29 +310,62 @@ public sealed class Archiver
 
     private ClassifiedThreads ClassifyThreadsByPinnedStatus(
         GuildContext context,
-        ActiveThreads activeThreads)
+        ActiveThreads activeThreads,
+        IReadOnlyDictionary<ulong, PriorityArchiveEntry> priorityMap)
     {
         try
         {
             var pinnedThreads = new List<ActiveThreadSnapshot>();
-            var regularThreads = new List<ActiveThreadSnapshot>();
+            var priorityThreads = new List<PriorityActiveThread>();
+            var normalThreads = new List<ActiveThreadSnapshot>();
+            var skippedPinnedPriorityCount = 0;
 
             foreach (var thread in activeThreads.Items)
             {
                 // 空列表 = 监控全部父频道（与 GuildConfig.PinnedMonitoringChannelIds 的语义一致）
                 var isMonitored = context.PinnedChannels.Count is 0
                                   || context.PinnedChannels.Contains(thread.Thread.ParentChannelId);
+
+                // 1) 置顶保护始终高于优先归档：监控频道的置顶帖直接分流到 Pinned
                 if (isMonitored && thread.Thread.Flags.HasFlag(ChannelFlags.Pinned))
                 {
+                    if (priorityMap.ContainsKey(thread.Thread.Id))
+                    {
+                        skippedPinnedPriorityCount++;
+                        _logger.Warning("[{GuildName}({GuildId})] 步骤2/6: 监控置顶帖 {ThreadId} 命中优先归档，置顶保护优先，本轮跳过优先归档",
+                            context.Guild.Name, context.Guild.Id, thread.Thread.Id);
+                    }
+
                     pinnedThreads.Add(thread);
+                    continue;
                 }
-                else
+
+                // 2) 命中优先表：非监控频道但带置顶标记时跳过优先归档，条目保留
+                if (priorityMap.TryGetValue(thread.Thread.Id, out var entry))
                 {
-                    regularThreads.Add(thread);
+                    if (thread.Thread.Flags.HasFlag(ChannelFlags.Pinned))
+                    {
+                        skippedPinnedPriorityCount++;
+                        _logger.Warning("[{GuildName}({GuildId})] 步骤2/6: 线程 {ThreadId} 命中优先归档但仍带置顶标记，置顶保护优先，本轮跳过优先归档",
+                            context.Guild.Name, context.Guild.Id, thread.Thread.Id);
+                        normalThreads.Add(thread);
+                    }
+                    else
+                    {
+                        priorityThreads.Add(new PriorityActiveThread(thread, entry));
+                    }
+
+                    continue;
                 }
+
+                normalThreads.Add(thread);
             }
 
-            return new ClassifiedThreads(pinnedThreads, regularThreads);
+            return new ClassifiedThreads(
+                pinnedThreads,
+                priorityThreads,
+                normalThreads,
+                skippedPinnedPriorityCount);
         }
         catch (Exception ex)
         {
@@ -265,10 +377,10 @@ public sealed class Archiver
 
     private async Task<IReadOnlyList<TimedThread>> GetThreadsWithLastActivityTime(
         GuildContext context,
-        ClassifiedThreads threads,
+        IReadOnlyList<ActiveThreadSnapshot> regularThreads,
         CancellationToken cancellationToken)
     {
-        var restReq = threads.Regular.Where(x => x.LastMessageAt is null).ToList();
+        var restReq = regularThreads.Where(x => x.LastMessageAt is null).ToList();
 
         List<TimedThread> result = new();
         if (restReq.Count > 0)
@@ -280,7 +392,7 @@ public sealed class Archiver
                 try
                 {
                     // _logger.Debug("[{GuildName}({GuildId})] 步骤4/6: 获取第 {Current}/{Total} 个普通线程的最后活跃时间",
-                    //     context.Guild.Name, context.Guild.Id, current, threads.Regular.Count);
+                    //     context.Guild.Name, context.Guild.Id, current, regularThreads.Count);
 
                     var lastMessageTime = await _httpRetryPolicy.ExecuteAsync(
                         token => _rateLimitedExecutor.WriteAndWaitAsync<DateTimeOffset?>(
@@ -308,7 +420,7 @@ public sealed class Archiver
             result.AddRange(await Task.WhenAll(tasks));
         }
         
-        foreach (var threadSnap in threads.Regular)
+        foreach (var threadSnap in regularThreads)
         {
             if (threadSnap.LastMessageAt is { } lastMessageAt)
             {
@@ -320,101 +432,117 @@ public sealed class Archiver
     }
 
     /// <summary>
-    /// 归档最不活跃的普通线程。
-    /// <para>
-    /// <paramref name="threads"/> 只含普通线程（置顶帖在上游已被分流），
-    /// <paramref name="plannedCount"/> 已扣掉置顶帖占用的额度，这里不再重复计算。
-    /// </para>
+    /// 执行本轮选中的优先归档项与普通归档项。优先项排在最前：
+    /// 发 REST 前会再次确认条目仍在优先表且未过期，期间被移除/过期则跳过。
     /// </summary>
-    private async Task<ArchiveOutcome> ArchiveExcessiveThreads(
+    private async Task<ArchiveOutcome> ArchiveSelectedThreads(
         GuildContext context,
-        IReadOnlyList<TimedThread> threads,
-        int plannedCount,
+        IReadOnlyList<PriorityActiveThread> priorityThreads,
+        IReadOnlyList<TimedThread> normalThreads,
         int totalActiveThreads,
         int pinnedCount,
+        int plannedCount,
         int unreadableCount,
+        bool hasExcessThreads,
+        int deferredPriorityCount,
+        int skippedPinnedPriorityCount,
+        bool normalSafetyLimitTriggered,
         CancellationToken cancellationToken)
     {
-        var candidates = threads
-            .OrderByDescending(thread => thread.LastMessageAt)
-            .ThenByDescending(thread => thread.Thread.Id)
-            .ToList();
-
-        var lastThreads = candidates
-            .TakeLast(Math.Min(plannedCount, candidates.Count))
-            .ToList();
-
-        if (lastThreads.Count == 0)
+        var priorityTasks = priorityThreads.Select(async candidate =>
         {
-            _logger.Warning("[{GuildName}({GuildId})] 步骤5/6: 本轮没有可归档候选（计划 {Planned}）",
-                context.Guild.Name, context.Guild.Id, plannedCount);
+            var thread = candidate.Snapshot.Thread;
 
-            return new ArchiveOutcome(
-                TotalActiveThreads: totalActiveThreads,
-                PinnedCount: pinnedCount,
-                Items: Array.Empty<ArchiveItemResult>(),
-                HasExcessThreads: true,
-                PlannedCount: plannedCount,
-                UnreadableCount: unreadableCount);
-        }
-
-        // 安全围栏：1000 是 Discord 活跃线程上限；如果一次要归档的数量超过缓冲区余量太多，
-        // 说明前面的计算或抓取结果异常，宁可跳过本轮。
-        var safetyLimit = (int)((ArchiveConfigLimits.LimitExclusiveMax - ArchiveConfigLimits.LimitInclusiveMin) * 1.2);
-        if (lastThreads.Count > safetyLimit)
-        {
-            _logger.Error("[{GuildName}({GuildId})] 步骤5/6: 本轮计划归档 {Count} 个线程，超过安全围栏 {Safety}，已跳过",
-                context.Guild.Name, context.Guild.Id, lastThreads.Count, safetyLimit);
-
-            return new ArchiveOutcome(
-                TotalActiveThreads: totalActiveThreads,
-                PinnedCount: pinnedCount,
-                Items: Array.Empty<ArchiveItemResult>(),
-                HasExcessThreads: true,
-                PlannedCount: plannedCount,
-                UnreadableCount: unreadableCount);
-        }
-
-        _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 计划归档 {Planned} 个，实际候选 {Actual} 个",
-            context.Guild.Name, context.Guild.Id, plannedCount, lastThreads.Count);
-
-        var archiveTasks = lastThreads.Select(async thread =>
-        {
-            try
+            // 选中到执行之间可能被 /优先归档 移除或刚好到期：发 REST 前再确认一次
+            if (!_priorityArchive.IsStillActive(context.Guild.Id, thread.Id, DateTimeOffset.UtcNow))
             {
-                await _httpRetryPolicy.ExecuteAsync(
-                    token => _rateLimitedExecutor.WriteAndWaitAsync(
-                        async _ =>
-                        {
-                            await thread.Thread.ModifyAsync(properties =>
-                            {
-                                properties.Archived = true;
-                            });
-                        },
-                        token),
-                    cancellationToken);
-
-                _logger.Info("[{GuildName}({GuildId})] 步骤5/6: -> 成功归档线程 {ThreadId} (最后活跃于: {LastActiveAt})",
-                    context.Guild.Name, context.Guild.Id, thread.Thread.Id, thread.LastMessageAt);
-
-                return new ArchiveItemResult(thread.Thread, thread.LastMessageAt, true);
+                _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 优先归档线程 {ThreadId} 在执行前已被移除或过期，跳过",
+                    context.Guild.Name, context.Guild.Id, thread.Id);
+                return (ArchiveItemResult?)null;
             }
-            catch (Exception ex)
-            {
-                _logger.Error(ex, "[{GuildName}({GuildId})] 步骤5/6: 归档线程 {ThreadId} 时发生异常",
-                    context.Guild.Name, context.Guild.Id, thread.Thread.Id);
-                return new ArchiveItemResult(thread.Thread, thread.LastMessageAt, false, ex);
-            }
+
+            return (ArchiveItemResult?)await ArchiveThreadAsync(
+                context,
+                thread,
+                candidate.Snapshot.LastMessageAt,
+                candidate.Entry,
+                cancellationToken);
         });
 
-        var results = await Task.WhenAll(archiveTasks);
+        var priorityResults = (await Task.WhenAll(priorityTasks))
+            .Where(result => result is not null)
+            .Select(result => result!)
+            .ToList();
+
+        var normalTasks = normalThreads.Select(thread =>
+            ArchiveThreadAsync(context, thread.Thread, thread.LastMessageAt, null, cancellationToken));
+
+        var normalResults = await Task.WhenAll(normalTasks);
+
+        // 优先项排在最前，然后才是普通项
+        var results = priorityResults.Concat(normalResults).ToList();
+
+        var successful = results.Count(result => result.Success);
+        var prioritySuccessful = priorityResults.Count(result => result.Success);
+
+        _logger.Info("[{GuildName}({GuildId})] 步骤5/6: 归档结果 -> 优先 {Priority} 个（成功 {PrioritySuccess}），普通 {Normal} 个，成功 {Success}，失败 {Failed}",
+            context.Guild.Name, context.Guild.Id,
+            priorityResults.Count, prioritySuccessful, normalResults.Length,
+            successful, results.Count - successful);
 
         return new ArchiveOutcome(
             TotalActiveThreads: totalActiveThreads,
             PinnedCount: pinnedCount,
             Items: results,
-            HasExcessThreads: true,
+            HasExcessThreads: hasExcessThreads,
             PlannedCount: plannedCount,
-            UnreadableCount: unreadableCount);
+            UnreadableCount: unreadableCount,
+            PriorityCount: priorityResults.Count,
+            DeferredPriorityCount: deferredPriorityCount,
+            SkippedPinnedPriorityCount: skippedPinnedPriorityCount,
+            NormalSafetyLimitTriggered: normalSafetyLimitTriggered);
+    }
+
+    private async Task<ArchiveItemResult> ArchiveThreadAsync(
+        GuildContext context,
+        RestThreadChannel thread,
+        DateTimeOffset? lastActiveAt,
+        PriorityArchiveEntry? priority,
+        CancellationToken cancellationToken)
+    {
+        var kind = priority is null ? "归档" : "优先归档";
+
+        try
+        {
+            await _httpRetryPolicy.ExecuteAsync(
+                token => _rateLimitedExecutor.WriteAndWaitAsync(
+                    async _ =>
+                    {
+                        await thread.ModifyAsync(properties =>
+                        {
+                            properties.Archived = true;
+                        });
+                    },
+                    token),
+                cancellationToken);
+
+            _logger.Info("[{GuildName}({GuildId})] 步骤5/6: -> 成功{Kind}线程 {ThreadId} (最后活跃于: {LastActiveAt})",
+                context.Guild.Name, context.Guild.Id, kind, thread.Id,
+                lastActiveAt is { } value ? value.ToString("O") : "未知");
+
+            return new ArchiveItemResult(thread, lastActiveAt, true, null, priority);
+        }
+        catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
+        {
+            _logger.Error(ex, "[{GuildName}({GuildId})] 步骤5/6: {Kind}线程 {ThreadId} 被拒绝(403)，Bot 可能缺少「管理线程 / 管理帖子」权限",
+                context.Guild.Name, context.Guild.Id, kind, thread.Id);
+            return new ArchiveItemResult(thread, lastActiveAt, false, ex, priority);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "[{GuildName}({GuildId})] 步骤5/6: {Kind}线程 {ThreadId} 时发生异常",
+                context.Guild.Name, context.Guild.Id, kind, thread.Id);
+            return new ArchiveItemResult(thread, lastActiveAt, false, ex, priority);
+        }
     }
 }

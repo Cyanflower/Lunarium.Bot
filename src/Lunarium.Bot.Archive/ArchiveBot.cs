@@ -107,6 +107,12 @@ public sealed class ArchiveBotService : IHostedService
                 typeInfo: PinnedJsonContext.Default.PinnedMonitoringDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "置顶监控缓存持久化失败"),
                 allowCorruptRebuild: true))
+            .AddSingleton(provider => new JsonDocumentStore<PriorityArchiveDocument>(
+                documentName: "PriorityArchive",
+                typeInfo: PriorityArchiveJsonContext.Default.PriorityArchiveDocument,
+                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "优先归档缓存持久化失败"),
+                allowCorruptRebuild: true))
+            .AddSingleton<PriorityArchiveService>()
             .AddSingleton<NotifierManager>()
             .AddSingleton<PinnedMonitoring>()
             .AddSingleton<ArchiveEngine>()

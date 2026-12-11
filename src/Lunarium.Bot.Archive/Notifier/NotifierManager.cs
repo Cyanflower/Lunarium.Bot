@@ -88,7 +88,11 @@ public sealed class NotifierManager : IAsyncDisposable
     # region 通知消息
 
     /// <summary>发送到该服务器的置顶告警频道；未配置频道或发送失败时返回 <c>null</c>。</summary>
-    public async Task<IUserMessage?> ToStaffChannel(MessageComponent message, ulong guildId, CancellationToken cancellationToken = default)
+    public async Task<IUserMessage?> ToStaffChannel(
+        MessageComponent message,
+        ulong guildId,
+        CancellationToken cancellationToken = default,
+        AllowedMentions? allowedMentions = null)
     {
         if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
         {
@@ -105,11 +109,11 @@ public sealed class NotifierManager : IAsyncDisposable
         try
         {
             var channel = await GetMessageChannel(guildConfig.StaffChannelId, cancellationToken);
-            return await SendToChannel(message, channel, cancellationToken);
+            return await SendToChannel(message, channel, cancellationToken, allowedMentions);
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "发送置顶告警失败: GuildId={GuildId}, ChannelId={ChannelId}",
+            _logger.Error(ex, "发送到管理频道失败: GuildId={GuildId}, ChannelId={ChannelId}",
                 guildId, guildConfig.StaffChannelId);
             return null;
         }
@@ -133,13 +137,17 @@ public sealed class NotifierManager : IAsyncDisposable
         }
     }
     
-    public async Task<IUserMessage> SendToChannel(MessageComponent message, IMessageChannel channel, CancellationToken cancellationToken)
+    public async Task<IUserMessage> SendToChannel(
+        MessageComponent message,
+        IMessageChannel channel,
+        CancellationToken cancellationToken,
+        AllowedMentions? allowedMentions = null)
     {
         return await _httpRetryPolicy.ExecuteAsync(async () =>
         {
             return await _rateLimitedExecutor.WriteAndWaitAsync(async _ =>
             {
-                return await channel.SendMessageAsync(components: message);
+                return await channel.SendMessageAsync(components: message, allowedMentions: allowedMentions);
             }, cancellationToken);
         });
     }
@@ -419,7 +427,8 @@ public sealed class NotifierManager : IAsyncDisposable
             description.AppendLine($"> ❓ 无法读取最后活跃: **{outcome.UnreadableCount}** 个（本轮按最活跃处理，不会被归档）");
         }
 
-        if (!outcome.HasExcessThreads)
+        // 只有「常规未超额且本轮没有优先归档命中」才显示绿色无需操作
+        if (!outcome.HasExcessThreads && outcome.PriorityCount == 0)
         {
             builder.WithColor(Color.Green);
             description.AppendLine($"> ✅ 剩余可用额度: **{Math.Max(0, limit - outcome.TotalActiveThreads)}**，无需归档操作");
@@ -439,41 +448,158 @@ public sealed class NotifierManager : IAsyncDisposable
             description.AppendLine($"> 📉 归档后预计活跃: **{remaining}**");
         }
 
-        builder.WithDescription(description.ToString());
-
-        var displayResults = outcome.Items.Take(24).ToList();
-        for (var index = 0; index < displayResults.Count; index++)
+        // 优先归档概览统一写在 Description，避免新增 Field 挤占 25 Field 上限
+        if (outcome.PriorityCount > 0)
         {
-            var result = displayResults[index];
-            var statusIcon = result.Success ? "✅" : "❌";
-            var statusText = result.Success ? "归档成功" : "归档失败";
-            var value = $"""
-                > - 🔗 https://discord.com/channels/{context.Guild.Id}/{result.Thread.Id}
-                > - 🕐 最后活跃: <t:{result.LastActiveAt.ToUnixTimeSeconds()}:R>
-                > - 🆔 ID: `{result.Thread.Id}`
-                """;
-
-            if (!result.Success && result.Error is not null)
-            {
-                value += $"\n> - ⚠️ {result.Error.Message.Slice(200)}";
-            }
-
-            builder.AddField($"{statusIcon} {statusText} [{index + 1}]", value, inline: false);
+            var suffix = !outcome.HasExcessThreads ? "（常规活跃度未超额）" : string.Empty;
+            description.AppendLine($"> ⚡ 优先归档命中: **{outcome.PriorityCount}** 个{suffix}");
         }
 
-        if (outcome.Items.Count > displayResults.Count)
+        if (outcome.DeferredPriorityCount > 0)
+        {
+            description.AppendLine($"> ⏭️ 优先归档顺延至下轮: **{outcome.DeferredPriorityCount}** 个");
+        }
+
+        if (outcome.SkippedPinnedPriorityCount > 0)
+        {
+            description.AppendLine($"> 📌 因置顶保护跳过优先归档: **{outcome.SkippedPinnedPriorityCount}** 个");
+        }
+
+        if (outcome.NormalSafetyLimitTriggered)
+        {
+            description.AppendLine("> 🛡️ 普通自动归档触发安全围栏已跳过（优先归档照常执行）");
+        }
+
+        builder.WithDescription(description.ToString());
+
+        // 优先项排在最前；同时限制字段数与总字符，保证永不超 25 Field / 6000 字符
+        var orderedItems = outcome.Items
+            .OrderBy(result => result.Priority is null ? 1 : 0)
+            .ToList();
+
+        const int maxFields = 24;
+        const int charBudget = 5500;
+
+        var usedChars = description.Length + 100; // 标题/页脚预留
+        var displayed = 0;
+        var priorityIndex = 0;
+        var normalIndex = 0;
+
+        foreach (var result in orderedItems)
+        {
+            if (displayed >= maxFields)
+            {
+                break;
+            }
+
+            string name;
+            string value;
+
+            if (result.Priority is { } priority)
+            {
+                priorityIndex++;
+                var statusIcon = result.Success ? "⚡" : "❌";
+                var statusText = result.Success ? "优先归档成功" : "优先归档失败";
+                name = $"{statusIcon} {statusText} [{priorityIndex}]";
+                value = BuildPriorityResultValue(context, result, priority);
+            }
+            else
+            {
+                normalIndex++;
+                var statusIcon = result.Success ? "✅" : "❌";
+                var statusText = result.Success ? "归档成功" : "归档失败";
+                name = $"{statusIcon} {statusText} [{normalIndex}]";
+                value = BuildNormalResultValue(context, result);
+            }
+
+            // +8 估算字段间额外开销
+            if (usedChars + name.Length + value.Length + 8 > charBudget)
+            {
+                break;
+            }
+
+            builder.AddField(name, value, inline: false);
+            usedChars += name.Length + value.Length + 8;
+            displayed++;
+        }
+
+        if (orderedItems.Count > displayed)
         {
             builder.AddField(
                 "📄 显示限制",
-                $"仅显示前 {displayResults.Count} 个结果，总共处理了 {outcome.Items.Count} 个线程",
+                $"仅显示前 {displayed} 个结果，总共处理了 {orderedItems.Count} 个线程",
                 inline: false);
         }
 
-        _logger.Info("[{GuildName}({GuildId})] 状态报告: 活跃={Active}, 计划归档={Planned}, 成功={Success}, 失败={Failed}, 无法读取={Unreadable}",
+        _logger.Info("[{GuildName}({GuildId})] 状态报告: 活跃={Active}, 计划归档={Planned}, 成功={Success}, 失败={Failed}, 无法读取={Unreadable}, 优先归档={Priority}, 优先顺延={Deferred}",
             context.Guild.Name, context.Guild.Id, outcome.TotalActiveThreads,
-            outcome.PlannedCount, successful, failed, outcome.UnreadableCount);
+            outcome.PlannedCount, successful, failed, outcome.UnreadableCount,
+            outcome.PriorityCount, outcome.DeferredPriorityCount);
 
         return builder.Build();
+    }
+
+    private static string BuildPriorityResultValue(
+        GuildContext context,
+        ArchiveItemResult result,
+        PriorityArchiveEntry priority)
+    {
+        var author = priority.AuthorId == 0 ? "未知" : $"<@{priority.AuthorId}>";
+        var reason = FlattenReason(priority.Reason, 80);
+        var lastActive = result.LastActiveAt is { } lastActiveAt
+            ? $"<t:{lastActiveAt.ToUnixTimeSeconds()}:R>"
+            : "未知";
+
+        var value = $"""
+            > - 🔗 https://discord.com/channels/{context.Guild.Id}/{result.Thread.Id}
+            > - 👤 作者: {author}
+            > - 📝 原因: {reason}
+            > - 🕐 最后活跃: {lastActive}
+            > - 🆔 ID: `{result.Thread.Id}`
+            """;
+
+        if (!result.Success && result.Error is not null)
+        {
+            value += $"\n> - ⚠️ {DescribeError(result.Error)}";
+        }
+
+        return value;
+    }
+
+    private static string BuildNormalResultValue(GuildContext context, ArchiveItemResult result)
+    {
+        var lastActive = result.LastActiveAt is { } lastActiveAt
+            ? $"<t:{lastActiveAt.ToUnixTimeSeconds()}:R>"
+            : "未知";
+
+        var value = $"""
+            > - 🔗 https://discord.com/channels/{context.Guild.Id}/{result.Thread.Id}
+            > - 🕐 最后活跃: {lastActive}
+            > - 🆔 ID: `{result.Thread.Id}`
+            """;
+
+        if (!result.Success && result.Error is not null)
+        {
+            value += $"\n> - ⚠️ {DescribeError(result.Error)}";
+        }
+
+        return value;
+    }
+
+    private static string DescribeError(Exception error)
+    {
+        if (error is HttpException httpException && httpException.HttpCode == HttpStatusCode.Forbidden)
+        {
+            return "缺少管理线程权限 (403)";
+        }
+
+        return error.Message.Slice(200);
+    }
+
+    private static string FlattenReason(string reason, int maxLength)
+    {
+        var flattened = (reason ?? string.Empty).ReplaceLineEndings(" ").Trim();
+        return flattened.Length == 0 ? "（未填写）" : flattened.Slice(maxLength);
     }
 
     #endregion
