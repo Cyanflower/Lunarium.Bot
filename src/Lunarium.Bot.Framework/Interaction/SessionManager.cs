@@ -172,6 +172,10 @@ public class SessionManager : IDisposable
 
     public void Dispose()
     {
+        // 先置位，清理循环的异常分支才能识别这是正常关闭；同时保证重复 Dispose 直接返回
+        if (_isDisposed) return;
+        _isDisposed = true;
+
         _cts.Cancel();
         _cts.Dispose();
         _timer.Dispose();
