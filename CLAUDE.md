@@ -23,7 +23,7 @@ dotnet build src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj
 # 构建共享库
 dotnet build src/Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj
 
-# 测试：tests/ 已清空，暂无测试项目
+# 测试：dotnet test tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj
 
 # 本地运行（CWD 必须是项目目录，配置按 CWD → 程序目录查找）
 cd src/Lunarium.Bot.Ticket

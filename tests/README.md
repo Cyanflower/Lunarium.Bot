@@ -1,0 +1,33 @@
+# tests/
+
+测试目录分三块：
+
+| 目录 | 用途 |
+| --- | --- |
+| `Lunarium.Bot.Framework.Tests/` | xunit 单元测试 + L1a 边界集成测试（文件、环回 HTTP、JSON） |
+| `agent/` | 真实 Discord 测试服的 E2E 辅助工具 |
+| `environment/` | E2E 环境夹具：测试服 ID、各 bot 的本地环境变量模板 |
+
+## 运行
+
+```bash
+dotnet test tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj
+```
+
+覆盖率（只统计 Framework，排除 Discord.Net / xunit 等依赖）：
+
+```bash
+dotnet test tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj \
+  --collect:"XPlat Code Coverage" --settings tests/coverage.runsettings
+```
+
+不要用 `dotnet test Lunarium.Bot.slnx`：解决方案里仍有无法编译的旧项目。
+
+测试项目的包版本由 `Directory.Packages.props` 单独维护；不要往 `src/Directory.Packages.props` 里加测试包。
+
+## 约定
+
+- 单元测试不依赖真实 Discord、不依赖网络。
+- L1a 集成测试可以用临时目录和本机环回端口，但 Discord 必须被替换或不在调用路径上。
+- 真实 Discord 场景放 `agent/`，默认不跑。
+- 测试代码同样禁止 `.ConfigureAwait(false)`。

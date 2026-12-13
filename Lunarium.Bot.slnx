@@ -24,4 +24,7 @@
   <Folder Name="/src/_template/">
     <Project Path="src/_template/Lunarium.Bot.Template.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj" />
+  </Folder>
 </Solution>
