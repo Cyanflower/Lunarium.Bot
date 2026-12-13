@@ -359,7 +359,7 @@ Bot 基础设施的唯一来源。按目录划分：
 
 1. Framework 的 Common / Logging 版本低于 Ticket，统一依赖版本
 2. 仓库根目录旧 SearchBot 副本仍在清理中
-3. `tests/Lunarium.Bot.Framework.Tests` 已有 Framework 单测与 L1a 集成测试；其余项目与真实 Discord E2E 待补
+3. `tests/Lunarium.Bot.Framework.Tests` 已有 Framework 单测与 L1a 集成测试，`tests/Lunarium.Bot.Proto.Tests` 覆盖 Archive 协议；其余项目与真实 Discord E2E 待补
 
 ## 9. 参考资料
 

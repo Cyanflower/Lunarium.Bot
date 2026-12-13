@@ -5,6 +5,7 @@
 | 目录 | 用途 |
 | --- | --- |
 | `Lunarium.Bot.Framework.Tests/` | xunit 单元测试 + L1a 边界集成测试（文件、环回 HTTP、JSON） |
+| `Lunarium.Bot.Proto.Tests/` | Archive 内部 RPC 协议的 JSON 往返与路由常量 |
 | `agent/` | 真实 Discord 测试服的 E2E 辅助工具 |
 | `environment/` | E2E 环境夹具：测试服 ID、各 bot 的本地环境变量模板 |
 
@@ -12,9 +13,10 @@
 
 ```bash
 dotnet test tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj
+dotnet test tests/Lunarium.Bot.Proto.Tests/Lunarium.Bot.Proto.Tests.csproj
 ```
 
-覆盖率（只统计 Framework，排除 Discord.Net / xunit 等依赖）：
+覆盖率（只统计被测仓库代码，排除 Discord.Net / xunit 等依赖）：
 
 ```bash
 dotnet test tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj \

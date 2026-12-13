@@ -26,5 +26,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj" />
+    <Project Path="tests/Lunarium.Bot.Proto.Tests/Lunarium.Bot.Proto.Tests.csproj" />
   </Folder>
 </Solution>
