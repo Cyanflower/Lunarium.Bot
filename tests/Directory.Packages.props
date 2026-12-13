@@ -1,0 +1,19 @@
+<Project>
+
+  <!--
+    测试项目的中央包版本管理（CPM）。
+    src/Directory.Packages.props 只管辖 src/ 子树，不会应用到 tests/，所以这里单独维护。
+    新增测试专用包时，先在此加 PackageVersion，否则 restore 会报 NU1010。
+  -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup Label="测试">
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageVersion Include="xunit" Version="2.9.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.4" />
+    <PackageVersion Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,21 @@
+{
+  "name": "agent",
+  "version": "1.0.0",
+  "description": "Lunarium bot E2E test agent tools",
+  "private": true,
+  "scripts": {
+    "guild:overview": "node tools/guild-overview.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "discord.js": "^14.28.1",
+    "global-agent": "^4.1.8",
+    "undici": "^6.29.2"
+  }
+}

@@ -72,8 +72,16 @@ appsettings.json
 Example/
 SourceCodeDoc/
 # Test
-Lunarium.Bot.Tests/
-tests/
+# 真实测试环境配置（可能含 token）只提交 *.env.example
+tests/environment/bot-env-config/*.env
+!tests/environment/bot-env-config/*.env.example
+tests/environment/*.env
+!tests/environment/*.env.example
+# Node 依赖（tests/agent）
+node_modules/
+# 测试 agent 的本地环境与生成产物
+tests/agent/.env
+tests/agent/guild/
 # OpsLog
 synced_logs
 # 框架库参考
