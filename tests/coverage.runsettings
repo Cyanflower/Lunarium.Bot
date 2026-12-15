@@ -6,7 +6,7 @@
         <Configuration>
           <Format>cobertura</Format>
           <!-- 只统计被测仓库代码，避免 Discord.Net / xunit 把整体覆盖率稀释到 1%。 -->
-          <Include>[Lunarium.Bot.Framework]*,[Lunarium.Bot.Proto]*</Include>
+          <Include>[Lunarium.Bot.Framework]*,[Lunarium.Bot.Proto]*,[Lunarium.Bot.Archive]*</Include>
           <Exclude>[Discord.Net.*]*,[xunit.*]*,[Lunarium.Common]*,[Lunarium.Logging]*,[Lunarium.Scheduler]*</Exclude>
           <SkipAutoProps>true</SkipAutoProps>
         </Configuration>
