@@ -233,6 +233,54 @@ public sealed class ConfigLoaderTests
         Assert.Contains(errors, error => error.Contains("ChannelId"));
     }
 
+    [Fact]
+    public void TryUpdate_OnConfigAppliedThrows_StillAppliesAndReturnsSuccess()
+    {
+        using var temp = new TempDirectory();
+        var path = temp.WriteFile("appsettings.json", ValidJson);
+        var loader = new ThrowingConfigLoader(TestLoggers.Create(), path);
+
+        var errors = loader.TryUpdate(config => config.Name = "new");
+
+        Assert.Empty(errors);
+        Assert.Equal("new", loader.Value.Name);
+        Assert.Contains("\"Name\": \"new\"", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void TryReload_OnConfigAppliedThrows_StillAppliesAndReturnsTrue()
+    {
+        using var temp = new TempDirectory();
+        var path = temp.WriteFile("appsettings.json", ValidJson);
+        var loader = new ThrowingConfigLoader(TestLoggers.Create(), path);
+
+        temp.WriteFile(
+            "appsettings.json",
+            """
+            {
+              "Name": "reloaded",
+              "ChannelId": 1,
+              "Nested": { "Limit": 5 }
+            }
+            """);
+
+        Assert.True(loader.TryReload());
+        Assert.Equal("reloaded", loader.Value.Name);
+    }
+
+    private sealed class ThrowingConfigLoader : ConfigLoader<SampleConfig>
+    {
+        public ThrowingConfigLoader(ILogger logger, string fileName)
+            : base(logger, fileName)
+        {
+        }
+
+        protected override void OnConfigApplied(SampleConfig config)
+        {
+            throw new InvalidOperationException("callback failed");
+        }
+    }
+
     private sealed class RecordingConfigLoader : ConfigLoader<SampleConfig>
     {
         public RecordingConfigLoader(ILogger logger, string fileName)

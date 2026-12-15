@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Reflection;
 
 namespace Lunarium.Bot.Framework.Configuration;
 
@@ -20,14 +21,7 @@ public static class ConfigValidation
     {
         ArgumentNullException.ThrowIfNull(config);
 
-        var results = new List<ValidationResult>();
-        Validator.TryValidateObject(
-            config,
-            new ValidationContext(config),
-            results,
-            validateAllProperties: true);
-
-        return results.Select(Format).ToList();
+        return ValidateObject(config).Select(Format).ToList();
     }
 
     /// <summary>
@@ -46,12 +40,7 @@ public static class ConfigValidation
             yield break;
         }
 
-        var results = new List<ValidationResult>();
-        Validator.TryValidateObject(
-            config,
-            new ValidationContext(config),
-            results,
-            validateAllProperties: true);
+        var results = ValidateObject(config);
 
         foreach (var result in results)
         {
@@ -83,6 +72,36 @@ public static class ConfigValidation
                 yield return new ValidationResult($"第 {index} 项必须是非0的雪花ID", [memberName]);
             }
         }
+    }
+
+    private static List<ValidationResult> ValidateObject(object config)
+    {
+        var results = new List<ValidationResult>();
+        var validationContext = new ValidationContext(config);
+
+        // Validator.TryValidateObject 在属性级校验失败时会短路 IValidatableObject.Validate，
+        // 导致一次只看到部分错误。这里拆成两步，保证属性级和对象级错误一次全部返回。
+        foreach (var property in config.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (property.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            var propertyContext = new ValidationContext(config)
+            {
+                MemberName = property.Name,
+            };
+
+            Validator.TryValidateProperty(property.GetValue(config), propertyContext, results);
+        }
+
+        if (config is IValidatableObject validatable)
+        {
+            results.AddRange(validatable.Validate(validationContext));
+        }
+
+        return results;
     }
 
     private static string Format(ValidationResult result)

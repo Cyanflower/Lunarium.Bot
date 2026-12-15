@@ -76,7 +76,11 @@ public class ConfigLoader<T> where T : class, IValidatableObject, new()
     }
 
     /// <summary>
-    /// 在磁盘当前内容的基础上应用修改，校验通过后原子写回并替换快照；任一步失败则完全回滚。
+    /// 在磁盘当前内容的基础上应用修改，校验通过后原子写回并替换快照。
+    /// <para>
+    /// 校验或写回失败时完全回滚；写回成功后 <see cref="OnConfigApplied"/> 抛出的异常
+    /// 只记录日志，不会回滚已提交的配置，也不影响本次返回值。
+    /// </para>
     /// </summary>
     /// <returns>
     /// 成功时返回空列表；失败时返回错误列表（校验错误或异常信息，详细原因已写日志）。
@@ -110,7 +114,7 @@ public class ConfigLoader<T> where T : class, IValidatableObject, new()
                 Volatile.Write(ref _value, copy);
                 _logger.Info("✅ 配置已更新并写回文件。");
 
-                OnConfigApplied(copy);
+                ApplyConfig(copy);
                 return Array.Empty<string>();
             }
             catch (Exception ex)
@@ -122,7 +126,11 @@ public class ConfigLoader<T> where T : class, IValidatableObject, new()
     }
 
     /// <summary>
-    /// 从磁盘重新加载。失败时保留旧配置（不抛异常），便于运行期热重载。
+    /// 从磁盘重新加载。加载/校验失败时保留旧配置（不抛异常），便于运行期热重载。
+    /// <para>
+    /// 重载成功后 <see cref="OnConfigApplied"/> 抛出的异常只记录日志，不会回滚新配置，
+    /// 也不影响本次返回值。
+    /// </para>
     /// </summary>
     public bool TryReload()
     {
@@ -136,7 +144,7 @@ public class ConfigLoader<T> where T : class, IValidatableObject, new()
                 Volatile.Write(ref _value, config);
                 _logger.Info("✅ 配置已重新加载，新配置已生效。");
 
-                OnConfigApplied(config);
+                ApplyConfig(config);
                 return true;
             }
             catch (Exception ex)
@@ -150,9 +158,25 @@ public class ConfigLoader<T> where T : class, IValidatableObject, new()
     /// <summary>
     /// 配置被替换（更新或重载）后的回调。派生类可借此重建派生状态
     /// （如按配置算出来的频道集合、通知下游服务刷新参数）。
+    /// <para>
+    /// 此时新配置已经提交（内存与文件均已替换）。本回调抛出的异常只会记录日志，
+    /// 不会回滚配置，也不会让 <see cref="TryUpdate"/> / <see cref="TryReload"/> 返回失败。
+    /// </para>
     /// </summary>
     protected virtual void OnConfigApplied(T config)
     {
+    }
+
+    private void ApplyConfig(T config)
+    {
+        try
+        {
+            OnConfigApplied(config);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "配置已生效，但 OnConfigApplied 回调失败；不会回滚已提交的配置。");
+        }
     }
 
     private T Load()
