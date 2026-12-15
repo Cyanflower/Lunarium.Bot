@@ -41,10 +41,27 @@ public sealed class PriorityArchiveEntry
 
     /// <summary>到期时间；<c>null</c> 表示永久。</summary>
     public DateTimeOffset? ExpireAt { get; set; }
+
+    /// <summary>复制一份可安全修改的快照。</summary>
+    public PriorityArchiveEntry Clone()
+    {
+        return new PriorityArchiveEntry
+        {
+            ThreadId = ThreadId,
+            AuthorId = AuthorId,
+            AddedBy = AddedBy,
+            AddedAt = AddedAt,
+            Reason = Reason,
+            ExpireAt = ExpireAt,
+        };
+    }
 }
 
 /// <summary><see cref="PriorityArchiveService.AddOrUpdateAsync"/> 的结果。</summary>
-public readonly record struct PriorityArchiveUpsertResult(bool IsUpdated, PriorityArchiveEntry? Previous);
+public readonly record struct PriorityArchiveUpsertResult(
+    bool IsUpdated,
+    PriorityArchiveEntry EffectiveEntry,
+    PriorityArchiveEntry? Previous);
 
 /// <summary><see cref="PriorityArchiveService.RemoveAsync"/> 的结果。</summary>
 public readonly record struct PriorityArchiveRemoveResult(bool Removed, PriorityArchiveEntry? Entry);

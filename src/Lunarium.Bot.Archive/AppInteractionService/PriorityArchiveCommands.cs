@@ -3,8 +3,6 @@ using System.Text;
 
 using Discord;
 using Discord.Interactions;
-using Discord.Net;
-using Discord.Rest;
 using Discord.WebSocket;
 
 using Lunarium.Bot.Archive.Archiver;
@@ -13,11 +11,8 @@ using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.AuthRuleEngine;
 using Lunarium.Bot.Framework.Configuration;
-using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Common.UID;
 using Lunarium.Logging;
-
-using Polly.Retry;
 
 namespace Lunarium.Bot.Archive.AppInteractionService;
 
@@ -33,29 +28,18 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
     private readonly ILogger _logger;
     private readonly ConfigLoader<ArchiveConfig> _configLoader;
     private readonly PriorityArchiveService _priorityArchive;
-    private readonly PinnedMonitoring _pinnedMonitoring;
-    private readonly NotifierManager _notifier;
-    private readonly DiscordSocketClient _client;
-    private readonly RateLimitedExecutor _rateLimitedExecutor;
-    private readonly AsyncRetryPolicy _httpRetryPolicy;
+    private readonly ArchiveOperationService _operationService;
 
     public PriorityArchiveCommands(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         PriorityArchiveService priorityArchive,
-        PinnedMonitoring pinnedMonitoring,
-        NotifierManager notifier,
-        DiscordSocketClient client,
-        RateLimitedExecutor rateLimitedExecutor)
+        ArchiveOperationService operationService)
     {
         _logger = logger.ForContext("AppInteraction.PriorityArchive");
         _configLoader = configLoader;
         _priorityArchive = priorityArchive;
-        _pinnedMonitoring = pinnedMonitoring;
-        _notifier = notifier;
-        _client = client;
-        _rateLimitedExecutor = rateLimitedExecutor;
-        _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
+        _operationService = operationService;
     }
 
     [SlashCommand("添加", "添加或更新优先归档帖子")]
@@ -114,79 +98,59 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
                 return;
             }
 
-            var threadChannel = await GetThreadChannelAsync(track, threadId);
-            if (threadChannel is null)
+            var expireAt = parsedDuration is { } validDuration
+                ? DateTimeOffset.UtcNow + validDuration
+                : (DateTimeOffset?)null;
+
+            var result = await _operationService.AddPriorityAsync(
+                guild.Id,
+                threadId,
+                Context.User.Id,
+                trimmedReason,
+                expireAt,
+                archiveImmediately: false,
+                onlyExtendExpiration: false,
+                CancellationToken.None);
+
+            if (result.StatusCode != HttpStatusCode.OK || result.EffectiveEntry is not { } entry)
             {
+                // 保持重构前的置顶保护提示文案。
+                if (result.ErrorKind == ArchiveOperationErrorKind.PinnedProtected)
+                {
+                    await FollowupAsync(
+                        components: MessagePrefab.AnyNotifier(
+                            "该帖子处于置顶状态，置顶保护的优先级高于优先归档，不能添加为优先归档",
+                            "### 置顶保护生效"),
+                        ephemeral: true);
+                    return;
+                }
+
+                if (result.ErrorKind == ArchiveOperationErrorKind.PendingAlertConflict)
+                {
+                    await FollowupAsync(
+                        components: MessagePrefab.AnyNotifier(
+                            "该帖子存在待处理的置顶监控告警，请先处理告警后再添加优先归档",
+                            "### 置顶监控生效"),
+                        ephemeral: true);
+                    return;
+                }
+
+                await ReplyOperationFailureAsync(result.Message, result.ErrorKind, "添加优先归档");
                 return;
-            }
-
-            if (threadChannel.GuildId != guild.Id)
-            {
-                await FollowupAsync(components: MessagePrefab.AuthFail("目标帖子不属于当前服务器"), ephemeral: true);
-                return;
-            }
-
-            // 置顶保护始终高于优先归档：置顶帖与待处理置顶告警都不允许加入
-            if (threadChannel.Flags.HasFlag(ChannelFlags.Pinned))
-            {
-                await FollowupAsync(
-                    components: MessagePrefab.AnyNotifier(
-                        "该帖子处于置顶状态，置顶保护的优先级高于优先归档，不能添加为优先归档",
-                        "### 置顶保护生效"),
-                    ephemeral: true);
-                return;
-            }
-
-            if (_pinnedMonitoring.HasPendingAlertForThread(guild.Id, threadChannel.Id))
-            {
-                await FollowupAsync(
-                    components: MessagePrefab.AnyNotifier(
-                        "该帖子存在待处理的置顶监控告警，请先处理告警后再添加优先归档",
-                        "### 置顶监控生效"),
-                    ephemeral: true);
-                return;
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            var entry = new PriorityArchiveEntry
-            {
-                ThreadId = threadChannel.Id,
-                AuthorId = threadChannel.OwnerId,
-                AddedBy = Context.User.Id,
-                AddedAt = now,
-                Reason = trimmedReason,
-                ExpireAt = parsedDuration is { } validDuration ? now + validDuration : null
-            };
-
-            var result = await _priorityArchive.AddOrUpdateAsync(guild.Id, entry, CancellationToken.None);
-
-            IUserMessage? auditMessage = null;
-            try
-            {
-                auditMessage = await _notifier.ToStaffChannel(
-                    NotifierComponent.PriorityArchiveAdded(guild.Id, entry, result.IsUpdated),
-                    guild.Id,
-                    cancellationToken: CancellationToken.None,
-                    allowedMentions: AllowedMentions.None);
-            }
-            catch (Exception ex)
-            {
-                track.Error(ex, "{Command} 发送审计卡片失败: GuildId={GuildId}, ThreadId={ThreadId}",
-                    "添加", guild.Id, entry.ThreadId);
             }
 
             var summary = new StringBuilder();
             summary.AppendLine(result.IsUpdated ? "已更新优先归档" : "已新增优先归档");
             summary.AppendLine($"- 帖子: <#{entry.ThreadId}>");
             summary.AppendLine($"- 作者: {(entry.AuthorId == 0 ? "未知" : $"<@{entry.AuthorId}>")}");
-            summary.AppendLine($"- 到期时间: {(entry.ExpireAt is { } expireAt ? $"<t:{expireAt.ToUnixTimeSeconds()}:F>" : "永久")}");
+            summary.AppendLine($"- 到期时间: {(entry.ExpireAt is { } expireAtValue ? $"<t:{expireAtValue.ToUnixTimeSeconds()}:F>" : "永久")}");
 
-            if (threadChannel.IsArchived)
+            if (result.WasAlreadyArchived)
             {
                 summary.AppendLine("- 该帖当前已归档，到期前若重新活跃将被优先归档");
             }
 
-            if (guildConfig.StaffChannelId == 0 || auditMessage is null)
+            if (guildConfig.StaffChannelId == 0 || !result.AuditCardSent)
             {
                 summary.AppendLine("⚠️ 未配置管理频道（或发送失败），未发送审计卡片");
             }
@@ -238,37 +202,34 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
             }
 
             // 移除只查本地记录，不请求 Discord 校验帖子是否存在，也不解除归档
-            var result = await _priorityArchive.RemoveAsync(guild.Id, threadId, CancellationToken.None);
+            var result = await _operationService.RemovePriorityAsync(
+                guild.Id,
+                threadId,
+                Context.User.Id,
+                CancellationToken.None);
 
-            if (!result.Removed || result.Entry is null)
+            if (result.StatusCode != HttpStatusCode.OK || result.RemovedEntry is not { } entry)
             {
-                await FollowupAsync(
-                    components: MessagePrefab.AnyNotifier("该帖子不在优先归档列表中", "### 未找到"),
-                    ephemeral: true);
+                if (result.ErrorKind == ArchiveOperationErrorKind.NotFound)
+                {
+                    await FollowupAsync(
+                        components: MessagePrefab.AnyNotifier(
+                            result.Message ?? "该帖子不在优先归档列表中",
+                            "### 未找到"),
+                        ephemeral: true);
+                    return;
+                }
+
+                await ReplyOperationFailureAsync(result.Message, result.ErrorKind, "移除优先归档");
                 return;
-            }
-
-            IUserMessage? auditMessage = null;
-            try
-            {
-                auditMessage = await _notifier.ToStaffChannel(
-                    NotifierComponent.PriorityArchiveRemoved(guild.Id, result.Entry, Context.User.Id),
-                    guild.Id,
-                    cancellationToken: CancellationToken.None,
-                    allowedMentions: AllowedMentions.None);
-            }
-            catch (Exception ex)
-            {
-                track.Error(ex, "{Command} 发送审计卡片失败: GuildId={GuildId}, ThreadId={ThreadId}",
-                    "移除", guild.Id, threadId);
             }
 
             var summary = new StringBuilder();
             summary.AppendLine("已移除优先归档");
-            summary.AppendLine($"- 帖子: <#{result.Entry.ThreadId}>");
+            summary.AppendLine($"- 帖子: <#{entry.ThreadId}>");
             summary.AppendLine("- 该操作仅移除优先归档记录，不会解除帖子当前的归档状态");
 
-            if (guildConfig.StaffChannelId == 0 || auditMessage is null)
+            if (guildConfig.StaffChannelId == 0 || !result.AuditCardSent)
             {
                 summary.AppendLine("⚠️ 未配置管理频道（或发送失败），未发送审计卡片");
             }
@@ -352,50 +313,25 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
         return guildConfig;
     }
 
-    private async Task<RestThreadChannel?> GetThreadChannelAsync(TrackScope track, ulong threadId)
+    private async Task ReplyOperationFailureAsync(
+        string? message,
+        ArchiveOperationErrorKind errorKind,
+        string action)
     {
-        try
-        {
-            var channel = await _httpRetryPolicy.ExecuteAsync(
-                token => _rateLimitedExecutor.WriteAndWaitAsync<RestChannel?>(
-                    async _ => await _client.Rest.GetChannelAsync(threadId),
-                    token),
-                CancellationToken.None);
+        var reason = string.IsNullOrWhiteSpace(message) ? $"{action}失败" : message;
 
-            if (channel is not RestThreadChannel thread)
-            {
-                await FollowupAsync(
-                    components: MessagePrefab.AnyFail("目标频道不是帖子（线程）", "### 输入无效"),
-                    ephemeral: true);
-                return null;
-            }
+        var component = errorKind switch
+        {
+            ArchiveOperationErrorKind.InvalidInput => MessagePrefab.AnyFail(reason, "### 输入无效"),
+            ArchiveOperationErrorKind.NotFound => MessagePrefab.AnyFail(reason, "### 未找到"),
+            ArchiveOperationErrorKind.GuildMismatch => MessagePrefab.AuthFail(reason),
+            ArchiveOperationErrorKind.Forbidden => MessagePrefab.AnyFail(reason, "### 鉴权失败"),
+            ArchiveOperationErrorKind.PinnedProtected => MessagePrefab.AnyNotifier(reason, "### 置顶保护生效"),
+            ArchiveOperationErrorKind.PendingAlertConflict => MessagePrefab.AnyNotifier(reason, "### 置顶监控生效"),
+            _ => MessagePrefab.FunctionFail(reason),
+        };
 
-            return thread;
-        }
-        catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
-        {
-            track.Warning("获取帖子失败(404): ThreadId={ThreadId}", threadId);
-            await FollowupAsync(
-                components: MessagePrefab.AnyFail("找不到该帖子，可能已被删除或无权访问", "### 未找到"),
-                ephemeral: true);
-            return null;
-        }
-        catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
-        {
-            track.Warning("获取帖子被拒绝(403): ThreadId={ThreadId}", threadId);
-            await FollowupAsync(
-                components: MessagePrefab.AnyFail("Bot 无权访问该帖子，请检查频道权限", "### 鉴权失败"),
-                ephemeral: true);
-            return null;
-        }
-        catch (Exception ex)
-        {
-            track.Error(ex, "获取帖子信息失败: ThreadId={ThreadId}", threadId);
-            await FollowupAsync(
-                components: MessagePrefab.FunctionFail("获取帖子信息失败"),
-                ephemeral: true);
-            return null;
-        }
+        await FollowupAsync(components: component, ephemeral: true);
     }
 
     private HashSet<ulong> BuildBypassSet()

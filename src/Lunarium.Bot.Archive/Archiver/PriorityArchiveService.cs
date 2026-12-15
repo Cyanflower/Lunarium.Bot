@@ -42,29 +42,63 @@ public sealed class PriorityArchiveService : IAsyncDisposable
             _guilds.Count, _guilds.Values.Sum(bucket => bucket.Count));
     }
 
-    /// <summary>新增或覆盖一条优先归档记录（同一 <see cref="PriorityArchiveEntry.ThreadId"/> 覆盖更新）。</summary>
+    /// <summary>
+    /// 新增或覆盖一条优先归档记录（同一 <see cref="PriorityArchiveEntry.ThreadId"/> 覆盖更新）。
+    /// </summary>
+    /// <param name="guildId">服务器 Id。</param>
+    /// <param name="entry">待写入的记录。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="onlyExtendExpiration">
+    /// 为 <c>true</c> 时只延长不缩短：若既有记录尚未过期且到期时间更晚（或为永久），保留原到期时间。
+    /// </param>
     public async Task<PriorityArchiveUpsertResult> AddOrUpdateAsync(
         ulong guildId,
         PriorityArchiveEntry entry,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool onlyExtendExpiration = false)
     {
         PriorityArchiveEntry? previous;
+        PriorityArchiveEntry effective;
 
         lock (_gate)
         {
+            var now = DateTimeOffset.UtcNow;
+
             if (!_guilds.TryGetValue(guildId, out var bucket))
             {
                 bucket = new Dictionary<ulong, PriorityArchiveEntry>();
                 _guilds[guildId] = bucket;
             }
 
+            // 已过期记录视为新增，调用方不应把它当作“更新”。
             bucket.TryGetValue(entry.ThreadId, out previous);
-            bucket[entry.ThreadId] = entry;
+            if (previous is not null
+                && previous.ExpireAt is { } previousExpireAt
+                && previousExpireAt <= now)
+            {
+                previous = null;
+            }
+
+            if (onlyExtendExpiration && previous is not null)
+            {
+                // null 表示永久，优先级最高；否则保留更晚的到期时间。
+                if (previous.ExpireAt is null
+                    || (entry.ExpireAt is { } newExpireAt && previous.ExpireAt > newExpireAt))
+                {
+                    entry.ExpireAt = previous.ExpireAt;
+                }
+            }
+
+            // 内部只保存私有副本，返回的也是快照，避免调用方改到内存状态而绕过持久化。
+            var stored = entry.Clone();
+            bucket[entry.ThreadId] = stored;
+            effective = stored.Clone();
+            previous = previous?.Clone();
             SaveLocked();
         }
 
         await _store.FlushAsync();
-        return new PriorityArchiveUpsertResult(previous is not null, previous);
+        return new PriorityArchiveUpsertResult(previous is not null, effective, previous);
     }
 
     /// <summary>移除一条优先归档记录。</summary>
@@ -79,8 +113,9 @@ public sealed class PriorityArchiveService : IAsyncDisposable
         lock (_gate)
         {
             if (_guilds.TryGetValue(guildId, out var bucket)
-                && bucket.TryGetValue(threadId, out entry))
+                && bucket.TryGetValue(threadId, out var existing))
             {
+                entry = existing.Clone();
                 bucket.Remove(threadId);
                 if (bucket.Count == 0)
                 {
@@ -120,7 +155,9 @@ public sealed class PriorityArchiveService : IAsyncDisposable
                 SaveLocked();
             }
 
-            return new Dictionary<ulong, PriorityArchiveEntry>(bucket);
+            return bucket.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.Clone());
         }
     }
 
@@ -151,6 +188,7 @@ public sealed class PriorityArchiveService : IAsyncDisposable
             return query
                 .OrderByDescending(entry => entry.AddedAt)
                 .ThenByDescending(entry => entry.ThreadId)
+                .Select(entry => entry.Clone())
                 .ToList();
         }
     }

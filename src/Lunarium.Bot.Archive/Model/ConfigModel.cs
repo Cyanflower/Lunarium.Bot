@@ -172,11 +172,30 @@ public sealed class DeployerConfig : IValidatableObject
     /// </summary>
     public bool AllowModifyByInteraction { get; set; }
 
+    /// <summary>
+    /// 是否启动内部 HTTP RPC 服务端（仅监听 <c>127.0.0.1</c>）。
+    /// <para>
+    /// 默认 <c>false</c>，兼容已有配置文件。鉴权 Token 不写入配置，
+    /// 由 <c>ArchiveRpcServer</c> 从环境变量 <c>ARCHIVE_RPC_TOKEN</c> 读取。
+    /// </para>
+    /// </summary>
+    public bool EnableRpcServer { get; set; }
+
+    /// <summary>内部 HTTP RPC 服务端监听端口，默认 52001。</summary>
+    public int RpcPort { get; set; } = 52001;
+
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
         foreach (var result in ConfigValidation.CheckIdList(DeployerIds, nameof(DeployerIds)))
         {
             yield return result;
+        }
+
+        if (EnableRpcServer && RpcPort is < 1024 or > 65535)
+        {
+            yield return new ValidationResult(
+                $"必须在 1024 到 65535 之间，当前值为 {RpcPort}",
+                [nameof(RpcPort)]);
         }
     }
 }

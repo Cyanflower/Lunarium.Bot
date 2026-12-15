@@ -182,7 +182,8 @@ public static class NotifierComponent
     /// <summary>优先归档新增/更新审计卡片。</summary>
     public static MessageComponent PriorityArchiveAdded(ulong guildId, PriorityArchiveEntry entry, bool updated)
     {
-        var author = entry.AuthorId == 0 ? "未知" : $"<@{entry.AuthorId}>";
+        var author = FormatUser(entry.AuthorId);
+        var actor = FormatUser(entry.AddedBy, "系统/未知");
         var reason = Flatten(entry.Reason, 200);
         var expire = entry.ExpireAt is { } expireAt
             ? $"<t:{expireAt.ToUnixTimeSeconds()}:R>"
@@ -196,7 +197,7 @@ public static class NotifierComponent
             ### {(updated ? "已更新优先归档" : "已新增优先归档")}
             - 帖子: <#{entry.ThreadId}>
             - 作者: {author}
-            - 操作人: <@{entry.AddedBy}>
+            - 操作人: {actor}
             - 原因: {reason}
             - 到期: {expire}
             """);
@@ -208,7 +209,8 @@ public static class NotifierComponent
     /// <summary>优先归档移除审计卡片（仅移除记录，不解除归档状态）。</summary>
     public static MessageComponent PriorityArchiveRemoved(ulong guildId, PriorityArchiveEntry entry, ulong actorId)
     {
-        var author = entry.AuthorId == 0 ? "未知" : $"<@{entry.AuthorId}>";
+        var author = FormatUser(entry.AuthorId);
+        var actor = FormatUser(actorId, "系统/未知");
         var expire = entry.ExpireAt is { } expireAt
             ? $"<t:{expireAt.ToUnixTimeSeconds()}:R>"
             : "永久";
@@ -222,7 +224,7 @@ public static class NotifierComponent
             ### 已移除优先归档
             - 帖子: <#{entry.ThreadId}>
             - 作者: {author}
-            - 操作人: <@{actorId}>
+            - 操作人: {actor}
             - 原因: {reason}
             - 原到期: {expire}
             - 说明: 仅移除优先归档记录，不解除帖子当前的归档状态
@@ -292,6 +294,201 @@ public static class NotifierComponent
             container.WithTextDisplay(entries.Count == 0 ? "当前没有有效的优先归档" : body);
         }).Build();
     }
+
+    /// <summary>锁帖新增/更新审计卡片。</summary>
+    public static MessageComponent ThreadLocked(ulong guildId, ThreadLockEntry entry, bool updated)
+    {
+        var author = FormatUser(entry.AuthorId);
+        var actor = FormatUser(entry.LockedBy, "系统/未知");
+        var reason = Flatten(entry.Reason, 200);
+        var expire = entry.ExpireAt is { } expireAt
+            ? $"<t:{expireAt.ToUnixTimeSeconds()}:F>"
+            : "永久";
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("锁帖");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### {(updated ? "已更新锁帖" : "已锁定帖子")}
+            - 帖子: <#{entry.ThreadId}>
+            - 作者: {author}
+            - 操作人: {actor}
+            - 原因: {reason}
+            - 自动解锁: {expire}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay(entry.ExpireAt is null
+                ? $"-# 永久锁帖，不会自动解锁 | 服务器: {guildId}"
+                : $"-# 到期后自动解锁并保持归档 | 服务器: {guildId}");
+        }).Build();
+    }
+
+    /// <summary>手动解锁审计卡片（含帖子已删除时清理本地记录的提示）。</summary>
+    public static MessageComponent ThreadUnlocked(
+        ulong guildId,
+        ulong threadId,
+        ulong authorId,
+        ulong actorId,
+        bool wasLocked,
+        bool keepArchived,
+        string? previousReason,
+        bool threadNotFound = false)
+    {
+        var author = FormatUser(authorId);
+        var actor = FormatUser(actorId, "系统/未知");
+        var reason = Flatten(previousReason ?? string.Empty, 200);
+        var status = threadNotFound
+            ? "帖子不存在或已删除，已清理本地锁帖记录"
+            : wasLocked
+                ? "已解除锁定"
+                : "该帖原本未处于锁定状态";
+        var archive = wasLocked
+            ? (keepArchived ? "保持归档" : "不保持归档")
+            : "未改动";
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("锁帖");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### 已处理解锁
+            - 帖子: <#{threadId}>
+            - 作者: {author}
+            - 操作人: {actor}
+            - 结果: {status}
+            - 归档: {archive}
+            - 原锁帖原因: {reason}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {guildId}");
+        }).Build();
+    }
+
+    /// <summary>到期自动解锁成功卡片。</summary>
+    public static MessageComponent ThreadAutoUnlocked(ulong guildId, ThreadLockEntry entry, bool wasLocked)
+    {
+        var author = FormatUser(entry.AuthorId);
+        var actor = FormatUser(entry.LockedBy, "系统/未知");
+        var reason = Flatten(entry.Reason, 200);
+        var result = wasLocked
+            ? "已解除锁定并保持归档"
+            : "帖子已不再处于锁定状态，仅清理本地记录";
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("锁帖");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### 到期自动解锁
+            - 帖子: <#{entry.ThreadId}>
+            - 作者: {author}
+            - 原锁定人: {actor}
+            - 原因: {reason}
+            - 结果: {result}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {guildId}");
+        }).Build();
+    }
+
+    /// <summary>到期自动解锁连续失败、停止重试的告警卡片。</summary>
+    public static MessageComponent ThreadAutoUnlockFailed(
+        ulong guildId,
+        ThreadLockEntry entry,
+        int attempts,
+        string errorDetail)
+    {
+        var author = FormatUser(entry.AuthorId);
+        var actor = FormatUser(entry.LockedBy, "系统/未知");
+        var reason = Flatten(entry.Reason, 200);
+        var detail = Flatten(errorDetail, 200);
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("锁帖");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### ⚠️ 到期自动解锁失败
+            - 帖子: <#{entry.ThreadId}>
+            - 作者: {author}
+            - 原锁定人: {actor}
+            - 原因: {reason}
+            - 连续失败: {attempts} 次（已停止重试）
+            - 错误: {detail}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 请手动检查该帖并解除锁定 | 服务器: {guildId}");
+        }).Build();
+    }
+
+    /// <summary>
+    /// 锁帖列表（只读，含尚未完成自动解锁的到期记录）。
+    /// 单条 TextDisplay 最多 20 条，且总字符不超过 3600。
+    /// </summary>
+    public static MessageComponent ThreadLockList(
+        string guildName,
+        IReadOnlyList<ThreadLockEntry> entries,
+        DateTimeOffset now,
+        ulong? authorId = null)
+    {
+        const int maxItems = 20;
+        const int maxChars = 3600;
+        const int reservedForOmitted = 48;
+
+        var sb = new StringBuilder();
+        var shown = 0;
+
+        foreach (var entry in entries)
+        {
+            if (shown >= maxItems)
+            {
+                break;
+            }
+
+            var author = entry.AuthorId == 0 ? "未知" : $"<@{entry.AuthorId}>";
+            var reason = Flatten(entry.Reason, 60);
+            var expire = entry.ExpireAt is not { } expireAt
+                ? "永久"
+                : expireAt <= now
+                    ? "待自动解锁"
+                    : $"<t:{expireAt.ToUnixTimeSeconds()}:R>";
+            var line = $"- <#{entry.ThreadId}> | 作者 {author} | 解锁 {expire} | {reason}\n";
+
+            if (sb.Length + line.Length > maxChars - reservedForOmitted)
+            {
+                break;
+            }
+
+            sb.Append(line);
+            shown++;
+        }
+
+        if (entries.Count > shown)
+        {
+            sb.AppendLine($"-# 其余 {entries.Count - shown} 条已省略");
+        }
+
+        var body = sb.ToString();
+        if (body.Length > maxChars)
+        {
+            body = body[..maxChars];
+        }
+
+        var scope = authorId is { } id ? $"作者 <@{id}> 的" : string.Empty;
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("锁帖");
+            container.WithSeparator();
+            container.WithTextDisplay($"### {guildName} {scope}锁帖 {entries.Count} 条");
+            container.WithSeparator();
+            container.WithTextDisplay(entries.Count == 0 ? "当前没有有效的锁帖记录" : body);
+        }).Build();
+    }
+
+    private static string FormatUser(ulong userId, string fallback = "未知")
+        => userId == 0 ? fallback : $"<@{userId}>";
 
     private static string Flatten(string reason, int maxLength)
     {

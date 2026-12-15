@@ -32,6 +32,7 @@ public sealed class Archiver
     private readonly NotifierManager _notifier;
     private readonly PinnedMonitoring _pinnedMonitoring;
     private readonly PriorityArchiveService _priorityArchive;
+    private readonly ArchiveOperationService _operationService;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
 
     public Archiver(
@@ -41,7 +42,8 @@ public sealed class Archiver
         RateLimitedExecutor rateLimitedExecutor,
         NotifierManager notifier,
         PinnedMonitoring pinnedMonitoring,
-        PriorityArchiveService priorityArchive)
+        PriorityArchiveService priorityArchive,
+        ArchiveOperationService operationService)
     {
         _logger = logger.ForContext("Archiver");
         _configLoader = configLoader;
@@ -50,6 +52,7 @@ public sealed class Archiver
         _notifier = notifier;
         _pinnedMonitoring = pinnedMonitoring;
         _priorityArchive = priorityArchive;
+        _operationService = operationService;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
     }
 
@@ -147,6 +150,11 @@ public sealed class Archiver
 
             await _pinnedMonitoring.NotifyChangesAsync(context.Guild.Id, reconcileResult, cancellationToken);
         }
+
+        // 3.5 处理到期的临时锁帖：内部完整兜底，失败不影响后续归档步骤。
+        await _operationService.ProcessExpiredLocksAsync(context.Guild.Id, cancellationToken);
+        _logger.Info("[{GuildName}({GuildId})] 步骤3.5/6: 到期锁帖巡检完成",
+            context.Guild.Name, context.Guild.Id);
 
         // 4. 置顶帖与归档彻底分流：置顶帖不进归档候选，只用来扣减普通线程的可用额度。
         //    可用额度 = 上限 - 置顶帖数（置顶帖本就占着 limit 里的名额），

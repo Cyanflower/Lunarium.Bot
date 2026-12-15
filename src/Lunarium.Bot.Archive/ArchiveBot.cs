@@ -21,6 +21,7 @@ using Lunarium.Bot.Archive.AppInteractionService;
 using Lunarium.Bot.Archive.Archiver;
 using ArchiveEngine = Lunarium.Bot.Archive.Archiver.Archiver;
 using Lunarium.Bot.Archive.Notifier;
+using Lunarium.Bot.Archive.Rpc;
 using Lunarium.Common.Caching;
 
 using FrameworkNotifier = Lunarium.Bot.Framework.Notifier;
@@ -41,6 +42,7 @@ public sealed class ArchiveBotService : IHostedService
     private readonly FrameworkNotifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly ArchiverManager _archiverManager;
+    private readonly ArchiveRpcServer _rpcServer;
     private bool _isFirstTime = true;
     
     // 构造函数
@@ -64,6 +66,7 @@ public sealed class ArchiveBotService : IHostedService
         _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
         // ==== 业务部分 ====
         _archiverManager = _privateServices.GetRequiredService<ArchiverManager>();
+        _rpcServer = _privateServices.GetRequiredService<ArchiveRpcServer>();
         _logger.Info("✅ ArchiveBot 服务初始化完成。");
     }
 
@@ -112,11 +115,20 @@ public sealed class ArchiveBotService : IHostedService
                 typeInfo: PriorityArchiveJsonContext.Default.PriorityArchiveDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "优先归档缓存持久化失败"),
                 allowCorruptRebuild: true))
+            .AddSingleton(provider => new JsonDocumentStore<ThreadLockDocument>(
+                documentName: "ThreadLock",
+                typeInfo: ThreadLockJsonContext.Default.ThreadLockDocument,
+                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "临时锁帖缓存持久化失败"),
+                allowCorruptRebuild: true))
             .AddSingleton<PriorityArchiveService>()
+            .AddSingleton<ThreadLockService>()
             .AddSingleton<NotifierManager>()
             .AddSingleton<PinnedMonitoring>()
+            .AddSingleton<ArchiveOperationService>()
+            .AddSingleton<IArchiveOperations>(provider => provider.GetRequiredService<ArchiveOperationService>())
             .AddSingleton<ArchiveEngine>()
             .AddSingleton<ArchiverManager>()
+            .AddSingleton<ArchiveRpcServer>()
             // 构建 DI
             .BuildServiceProvider();
         
@@ -159,6 +171,9 @@ public sealed class ArchiveBotService : IHostedService
 
         _healthMonitoring.RemoveConnectEventHandler();
 
+        // 先停止 RPC 并排空在途请求，再停止归档与 Discord 客户端。
+        await _rpcServer.StopAsync(CancellationToken.None);
+
         await _archiverManager.StopAsync(CancellationToken.None);
 
         await _client.StopAsync();
@@ -184,6 +199,18 @@ public sealed class ArchiveBotService : IHostedService
 
                 // 启动归档调度（内部会先启动通知器，再进入周期循环）
                 await _archiverManager.StartAsync(CancellationToken.None);
+
+                // 归档调度就绪后再开放内部 RPC，避免 RPC 先于归档链路可用。
+                // RPC 启动失败不应阻断归档主流程与命令同步。
+                try
+                {
+                    _rpcServer.Start();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "启动内部 RPC 服务端失败，归档主流程继续运行");
+                }
+
                 _isFirstTime = false;
 
                 // 首次登录：把已加载的斜杠命令同步到各部署服务器
