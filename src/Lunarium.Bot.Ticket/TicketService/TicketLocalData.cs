@@ -10,7 +10,7 @@ namespace Lunarium.Bot.Ticket.TicketService;
 /// <para>目录结构（相对 <see cref="AppContext.BaseDirectory"/>）：</para>
 /// <code>
 /// storage/
-/// ├── TicketId.json                    发号器（CacheStore 维护）
+/// ├── TicketId.json                    发号器（KeyValueStore 维护）
 /// ├── tickets/ticket-0001/ticket.json  活跃工单
 /// └── archive/ticket-0001/ticket.json  归档工单（归档时整体移动）
 /// </code>
@@ -158,7 +158,7 @@ public sealed class TicketLocalData
 
     /// <summary>
     /// 活跃与归档目录中出现过的最大工单号；没有工单时返回 0。
-    /// 启动时用于与发号器对账（CacheStore 防抖落盘可能丢最后一次自增）。
+    /// 启动时用于与发号器对账（KeyValueStore 防抖落盘可能丢最后一次自增）。
     /// </summary>
     public int GetMaxTicketId()
     {

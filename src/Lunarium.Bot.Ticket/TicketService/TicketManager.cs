@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 
 using Lunarium.Bot.Ticket.Model;
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Ticket.TicketService;
@@ -37,7 +37,7 @@ public class TicketManager : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly TicketLocalData _localData;
     private readonly TicketCooldownStore _cooldowns;
-    private readonly CacheStore _cacheStore;
+    private readonly KeyValueStore _cacheStore;
     private readonly TicketId _ticketId = new();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly ConcurrentDictionary<int, TicketData> _byId = new();
@@ -91,7 +91,7 @@ public class TicketManager : IAsyncDisposable
             }
         }
 
-        // 发号器对账：CacheStore 是防抖落盘，崩溃可能丢最后一次自增 → 以磁盘最大号为准
+        // 发号器对账：KeyValueStore 是防抖落盘，崩溃可能丢最后一次自增 → 以磁盘最大号为准
         var maxId = _localData.GetMaxTicketId();
         if (maxId > _ticketId.LastTicketId)
         {
@@ -139,7 +139,7 @@ public class TicketManager : IAsyncDisposable
 
             var newId = _ticketId.Next();
 
-            // 立刻刷盘：CacheStore 默认 5 秒防抖，崩溃会回退计数器 → 工单号复用
+            // 立刻刷盘：KeyValueStore 默认 5 秒防抖，崩溃会回退计数器 → 工单号复用
             _cacheStore.Set<int>("TicketId", newId);
             await _cacheStore.FlushAsync();
 
