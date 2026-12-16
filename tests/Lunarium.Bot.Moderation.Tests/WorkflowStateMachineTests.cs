@@ -1,0 +1,475 @@
+using System.Net;
+using System.Text.Json.Serialization.Metadata;
+using Discord;
+using Lunarium.Bot.AI;
+using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.LocalHttp;
+using Lunarium.Bot.Moderation.Detection;
+using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Moderation.Triage;
+using Lunarium.Bot.Moderation.Workflow;
+using Lunarium.Bot.Proto.Archive;
+using Lunarium.Common.Storage;
+using Lunarium.Logging;
+
+namespace Lunarium.Bot.Moderation.Tests;
+
+public sealed class WorkflowStateMachineTests
+{
+    private const ulong GuildId = 10001;
+    private const ulong ForumId = 20001;
+    private const ulong ReviewChannelId = 30001;
+    private const ulong AuditLogChannelId = 30002;
+    private const ulong PublicityChannelId = 30003;
+
+    [Fact]
+    public async Task EscalateThenRepeatedTrigger_MergesIntoExistingPendingCaseWithoutSecondAiCall()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var aiCalls = 0;
+            await using var h = CreateWorkflowHarness(dir, (_, _) =>
+            {
+                aiCalls++;
+                return Task.FromResult(new TriageVerdict
+                {
+                    Decision = TriageDecision.Escalate,
+                    Confidence = TriageConfidence.High,
+                    Summary = "跨贴扫楼确认需审批",
+                });
+            });
+
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, threadId: 5001, msgId: 6001, userId: 42, ownerId: 999, content: "顶", t0);
+            SeedCachedMessage(h.Cache, threadId: 5002, msgId: 6002, userId: 42, ownerId: 999, content: "dd", t0.AddSeconds(10));
+
+            // 第 1 次触发 -> 调 AI -> 创建 PendingReview，并在审批频道 + 日志频道各发 1 张卡
+            var accepted1 = await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpCrossThreadSweep, [5001], [6001], t0),
+                CancellationToken.None);
+            Assert.True(accepted1);
+            Assert.Equal(1, aiCalls);
+            Assert.Equal(1, h.Gateway.SentCards.Count(c => c.ChannelId == ReviewChannelId));
+            Assert.Equal(1, h.Gateway.SentCards.Count(c => c.ChannelId == AuditLogChannelId));
+
+            var pending = h.CaseStore.FindPendingCase(GuildId, 42);
+            Assert.NotNull(pending);
+            Assert.Equal(ModerationCaseStatus.PendingReview, pending.Status);
+            Assert.Single(pending.InvolvedThreadIds);
+
+            // 第 2 次同用户触发 -> 直接原地合并进已有 Pending 单据，不重调 AI、不新发卡、仅原地 Edit 刷新
+            var accepted2 = await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpSameThreadRepeat, [5002], [6002], t0.AddSeconds(15)),
+                CancellationToken.None);
+            Assert.True(accepted2);
+            Assert.Equal(1, aiCalls); // 未重调 AI
+            Assert.Equal(1, h.Gateway.SentCards.Count(c => c.ChannelId == ReviewChannelId)); // 未刷屏发新卡
+            Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == ReviewChannelId && e.MessageId == pending.ReviewMessageId);
+            Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == AuditLogChannelId && e.MessageId == pending.AuditLogMessageId);
+
+            var merged = h.CaseStore.GetCase(pending.CaseId)!;
+            Assert.Equal(2, merged.InvolvedThreadIds.Count);
+            Assert.Equal(2, merged.TriggeredRules.Count);
+            Assert.Equal(2, merged.EvidenceSnapshots.Count);
+            Assert.Contains(merged.OperationLogs, l => l.Action == "合并新触发证据");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task AiDismiss_Enforces10MinCooldown_BreaksOnDifferentRule_AndAllowsStaffReopenThenDismiss()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var aiCalls = 0;
+            await using var h = CreateWorkflowHarness(dir, (_, _) =>
+            {
+                aiCalls++;
+                return Task.FromResult(new TriageVerdict
+                {
+                    Decision = TriageDecision.Dismiss,
+                    Confidence = TriageConfidence.High,
+                    Summary = "正常互动放行",
+                });
+            });
+
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, 5001, 6001, 77, 999, "哈哈", t0);
+
+            // 1. AI 放行 -> 仅往 AuditLogChannelId 发灰卡，不打扰 ReviewChannelId
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(77, false, ModerationRuleKind.NonOpSameThreadRepeat, [5001], [6001], t0),
+                CancellationToken.None));
+            Assert.Equal(1, aiCalls);
+            Assert.DoesNotContain(h.Gateway.SentCards, c => c.ChannelId == ReviewChannelId);
+            Assert.Single(h.Gateway.SentCards, c => c.ChannelId == AuditLogChannelId);
+
+            var dismissedCase = h.CaseStore.GetCase(1)!;
+            Assert.Equal(ModerationCaseStatus.DismissedByAi, dismissedCase.Status);
+
+            // 2. 同规则 2 分钟内再触发 -> 被 10 分钟静默冷却拦截
+            Assert.False(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(77, false, ModerationRuleKind.NonOpSameThreadRepeat, [5001], [6001], t0.AddMinutes(2)),
+                CancellationToken.None));
+            Assert.Equal(1, aiCalls);
+
+            // 3. 换不同规则 -> 打破冷却重新预审
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(77, false, ModerationRuleKind.NonOpCrossThreadSweep, [5001], [6001], t0.AddMinutes(3)),
+                CancellationToken.None));
+            Assert.Equal(2, aiCalls);
+
+            // 4. 管理员点灰卡上的「⬆️ 人工捞回转审」-> 转 PendingReview + 发审批卡 + 刷新灰卡
+            var reopened = await h.Workflow.ReopenAiDismissedAsync(dismissedCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.True(reopened.Accepted);
+            Assert.Equal(ModerationCaseStatus.PendingReview, reopened.Case!.Status);
+            Assert.Single(h.Gateway.SentCards, c => c.ChannelId == ReviewChannelId);
+            Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == AuditLogChannelId && e.MessageId == dismissedCase.AuditLogMessageId);
+
+            // 5. 管理员判「❌ 误报忽略」-> DismissedByStaff + 刷新双卡 + 不记账
+            var staffDismissed = await h.Workflow.DismissByStaffAsync(dismissedCase.CaseId, actorId: 9002, CancellationToken.None);
+            Assert.True(staffDismissed.Accepted);
+            Assert.Equal(ModerationCaseStatus.DismissedByStaff, staffDismissed.Case!.Status);
+            Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 77, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task ManualPunish_CustomOverride_RevokeWithUntimeoutAndCardSync_AndManualReset()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            await using var h = CreateWorkflowHarness(dir, (_, _) => Task.FromResult(new TriageVerdict
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.High,
+                Summary = "OP 恶意自顶",
+            }));
+
+            // 1. /风控 处罚 手动跳级第 3 档 + 自定义永久锁帖 -> 建单、执行、发终态双卡与脱敏公示
+            var manual = await h.Workflow.CreateAndExecuteManualCaseAsync(
+                guildId: GuildId,
+                targetUserId: 555,
+                targetDisplayName: "EvasionUser",
+                actorId: 9001,
+                tier: 3,
+                reason: "反规避刻意卡字数顶帖",
+                involvedThreadIds: [7001],
+                applyOpThreadPenalty: true,
+                customTimeoutMinutes: 12 * 60,
+                disableTimeout: false,
+                customThreadAction: ThreadEnforcementAction.ThreadLock,
+                customThreadDurationMinutes: null,
+                customThreadPermanent: true,
+                cancellationToken: CancellationToken.None);
+
+            Assert.True(manual.Accepted);
+            Assert.Equal(ModerationCaseStatus.Executed, manual.Case!.Status);
+            Assert.Equal(1, h.Rpc.LockCalls);
+            Assert.Single(h.Gateway.PublicityPayloads);
+            Assert.Single(h.Gateway.SentCards, c => c.ChannelId == ReviewChannelId);
+            Assert.Single(h.Gateway.SentCards, c => c.ChannelId == AuditLogChannelId);
+            var recordId = manual.Case.Execution!.LedgerRecordId!.Value;
+
+            // 2. /风控 撤销（含解除禁言）-> 软撤销账本 + 解除禁言 + 联动把原 ModCase 刷新至 Revoked
+            var revoked = await h.Workflow.RevokeRecordAsync(
+                GuildId, recordId, actorId: 9002, reason: "核实为误判", removeTimeout: true, CancellationToken.None);
+            Assert.True(revoked.Success);
+            Assert.Contains("已同步解除", revoked.TimeoutNote);
+            Assert.Equal(1, h.Gateway.RemoveTimeoutCalls);
+
+            var caseAfterRevoke = h.CaseStore.GetCase(manual.Case.CaseId)!;
+            Assert.Equal(ModerationCaseStatus.Revoked, caseAfterRevoke.Status);
+            Assert.Contains(caseAfterRevoke.OperationLogs, l => l.Action == "撤销记录");
+            Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == ReviewChannelId && e.MessageId == caseAfterRevoke.ReviewMessageId);
+            Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == AuditLogChannelId && e.MessageId == caseAfterRevoke.AuditLogMessageId);
+
+            // 3. 自动触发 -> ApproveCustomAsync（跳级第 2 档）-> /风控 清零
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, 7002, 8002, 555, 555, "up", t0);
+            await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(555, isOp: true, ModerationRuleKind.OpHighFreqSelfBump, [7002], [8002], t0),
+                CancellationToken.None);
+            var pending = h.CaseStore.FindPendingCase(GuildId, 555)!;
+
+            var customApproved = await h.Workflow.ApproveCustomAsync(
+                caseId: pending.CaseId,
+                actorId: 9003,
+                tier: 2,
+                customReason: "管理核实跳级",
+                customTimeoutMinutes: null,
+                disableTimeout: false,
+                customThreadAction: null,
+                customThreadDurationMinutes: null,
+                customThreadPermanent: false,
+                cancellationToken: CancellationToken.None);
+            Assert.True(customApproved.Accepted);
+            Assert.Equal(ModerationCaseStatus.Executed, customApproved.Case!.Status);
+            Assert.Equal(1, h.Rpc.PriorityAddCalls);
+            Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 555, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+
+            await h.Workflow.ResetUserLedgerAsync(GuildId, 555, actorId: 9003, reason: "特赦清零");
+            Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 555, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void SeedCachedMessage(
+        ForumMessageCache cache, ulong threadId, ulong msgId, ulong userId, ulong ownerId, string content, DateTimeOffset at)
+    {
+        var meta = new CachedThreadMeta
+        {
+            ThreadId = threadId,
+            GuildId = GuildId,
+            ForumChannelId = ForumId,
+            ForumName = "测试区",
+            Title = $"帖{threadId}",
+            OwnerId = ownerId,
+            CreatedAt = at.AddHours(-1),
+            UpdatedAt = at,
+        };
+        var msg = MessageAnalyzer.Analyze(new RawMessageInput
+        {
+            MessageId = msgId,
+            GuildId = GuildId,
+            ForumChannelId = ForumId,
+            ThreadId = threadId,
+            AuthorId = userId,
+            AuthorDisplayName = $"User{userId}",
+            CreatedAt = at,
+            Content = content,
+        });
+        cache.RecordMessage(msg, meta, new RuleThresholds());
+    }
+
+    private static DetectionTrigger MakeTrigger(
+        ulong userId,
+        bool isOp,
+        ModerationRuleKind rule,
+        List<ulong> threads,
+        List<ulong> messages,
+        DateTimeOffset at) => new()
+    {
+        GuildId = GuildId,
+        UserId = userId,
+        UserDisplayName = $"User{userId}",
+        IsOpViolation = isOp,
+        MatchedRules = [rule],
+        InvolvedThreadIds = threads,
+        EvidenceMessageIds = messages,
+        TriggerThreadId = threads[0],
+        TriggerMessageId = messages[0],
+        DetectedAt = at,
+        Summary = $"{rule.DescribeForStaff()} 触发",
+    };
+
+    private static WorkflowHarness CreateWorkflowHarness(
+        string dir,
+        Func<AiAgentRequest, CancellationToken, Task<TriageVerdict>> aiHandler)
+    {
+        var logger = new LoggerBuilder().SetLoggerName($"WfTest-{Guid.NewGuid():N}").Build();
+        var cfgPath = Path.Combine(dir, "wf-config.json");
+        File.WriteAllText(cfgPath, $$"""
+            {
+              "DeployerConfig": {
+                "DeployerIds": [1],
+                "MaintainerId": 1,
+                "StatusChannelId": 1,
+                "ArchiveRpcBaseUrl": "http://127.0.0.1:52001/",
+                "EnableAiTriage": true,
+                "AiModel": "deepseek-flash",
+                "AiReasoningEffort": "Low"
+              },
+              "DeployGuildConfig": {
+                "{{GuildId}}": {
+                  "MonitorForumChannelIds": [{{ForumId}}],
+                  "StaffRoleIds": [10],
+                  "ExemptRoleIds": [],
+                  "ReviewChannelId": {{ReviewChannelId}},
+                  "AuditLogChannelId": {{AuditLogChannelId}},
+                  "PublicityChannelId": {{PublicityChannelId}}
+                }
+              }
+            }
+            """);
+
+        var configLoader = new ConfigLoader<ModerationConfig>(logger, cfgPath);
+        var msgStore = new DocumentStore<MessageWindowDocument>("WfMsg", ModerationJsonContext.Relaxed.MessageWindowDocument, ex => logger.Error(ex, "err"), true, dir);
+        var ledgerStore = new DocumentStore<ViolationLedgerDocument>("WfLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "err"), true, dir);
+        var caseStoreDoc = new DocumentStore<ModerationCaseDocument>("WfCase", ModerationJsonContext.Relaxed.ModerationCaseDocument, ex => logger.Error(ex, "err"), true, dir);
+
+        var cache = new ForumMessageCache(logger, msgStore);
+        var ruleEngine = new RuleDetectionEngine(cache);
+        var ghostTracker = new GhostBumpTracker(logger, cache, ruleEngine, new NoOpAuditor());
+        var ledger = new ViolationLedgerService(logger, ledgerStore);
+        var caseStore = new ModerationCaseStore(logger, caseStoreDoc);
+        var rpc = new CountingArchiveRpc();
+        var gateway = new RecordingDiscordGateway();
+        var triage = new ModerationTriageService(logger, configLoader, new StubAiRunner(aiHandler), cache, ledger);
+        var executor = new EnforcementExecutor(logger, caseStore, ledger, rpc, gateway);
+        var workflow = new ModerationWorkflowService(logger, configLoader, cache, ruleEngine, ghostTracker, triage, ledger, caseStore, executor, gateway);
+
+        return new WorkflowHarness(logger, msgStore, ledgerStore, caseStoreDoc, cache, ledger, caseStore, rpc, gateway, workflow);
+    }
+
+    private static string CreateTempDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lunarium-mod-wf-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void TryDeleteDir(string dir)
+    {
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private sealed class NoOpAuditor : IGhostDeleteAuditor
+    {
+        public Task<DeleteActorKind> ResolveDeleteActorAsync(ulong guildId, ulong threadId, ulong authorId, DateTimeOffset deletedAt, CancellationToken cancellationToken) =>
+            Task.FromResult(DeleteActorKind.Self);
+    }
+
+    private sealed class StubAiRunner(Func<AiAgentRequest, CancellationToken, Task<TriageVerdict>> handler) : IAiAgentRunner
+    {
+        public bool IsAvailable => true;
+
+        public async Task<AiAgentResult<T>> RunAsync<T>(AiAgentRequest request, JsonTypeInfo<T> outputTypeInfo, CancellationToken cancellationToken = default)
+        {
+            var verdict = await handler(request, cancellationToken);
+            return new AiAgentResult<T>
+            {
+                Output = (T)(object)verdict,
+                RawText = "{}",
+                TotalUsage = new AiUsage { InputTokens = 50, OutputTokens = 20 },
+                TurnsUsed = 1,
+                Traces = [],
+                Model = "deepseek-flash",
+                Duration = TimeSpan.FromMilliseconds(5),
+            };
+        }
+    }
+
+    private sealed class CountingArchiveRpc : IArchiveRpcClient
+    {
+        public int PriorityAddCalls { get; private set; }
+        public int LockCalls { get; private set; }
+
+        public Task<RpcCallResult<PriorityArchiveAddResponse>> AddPriorityArchiveAsync(PriorityArchiveAddRequest request, CancellationToken cancellationToken = default)
+        {
+            PriorityAddCalls++;
+            return Task.FromResult(new RpcCallResult<PriorityArchiveAddResponse>(true, HttpStatusCode.OK, new PriorityArchiveAddResponse()));
+        }
+
+        public Task<RpcCallResult<SimpleArchiveResponse>> RemovePriorityArchiveAsync(PriorityArchiveRemoveRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new RpcCallResult<SimpleArchiveResponse>(true, HttpStatusCode.OK, new SimpleArchiveResponse()));
+
+        public Task<RpcCallResult<ThreadLockResponse>> LockThreadAsync(ThreadLockRequest request, CancellationToken cancellationToken = default)
+        {
+            LockCalls++;
+            return Task.FromResult(new RpcCallResult<ThreadLockResponse>(true, HttpStatusCode.OK, new ThreadLockResponse()));
+        }
+
+        public Task<RpcCallResult<ThreadUnlockResponse>> UnlockThreadAsync(ThreadUnlockRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new RpcCallResult<ThreadUnlockResponse>(true, HttpStatusCode.OK, new ThreadUnlockResponse()));
+    }
+
+    private sealed class RecordingDiscordGateway : IDiscordEnforcementGateway
+    {
+        private ulong _nextMsgId = 900000;
+
+        public List<(ulong ChannelId, ulong MessageId)> SentCards { get; } = [];
+        public List<(ulong ChannelId, ulong MessageId)> EditedCards { get; } = [];
+        public List<PublicityPayload> PublicityPayloads { get; } = [];
+        public int RemoveTimeoutCalls { get; private set; }
+
+        public Task<(bool Sent, string? Error)> SendDmReminderAsync(DmReminderPayload payload, CancellationToken cancellationToken) =>
+            Task.FromResult((true, (string?)null));
+
+        public Task<(bool Success, string? Error)> ApplyTimeoutAsync(ulong guildId, ulong userId, TimeSpan duration, string auditReason, CancellationToken cancellationToken) =>
+            Task.FromResult((true, (string?)null));
+
+        public Task<(bool Success, string? Error)> RemoveTimeoutAsync(ulong guildId, ulong userId, string auditReason, CancellationToken cancellationToken)
+        {
+            RemoveTimeoutCalls++;
+            return Task.FromResult((true, (string?)null));
+        }
+
+        public Task<(ulong MessageId, string? Error)> SendPublicityAsync(ulong channelId, PublicityPayload payload, CancellationToken cancellationToken)
+        {
+            PublicityPayloads.Add(payload);
+            return Task.FromResult((++_nextMsgId, (string?)null));
+        }
+
+        public Task<(ulong MessageId, string? Error)> SendCardAsync(ulong channelId, MessageComponent card, CancellationToken cancellationToken)
+        {
+            var id = ++_nextMsgId;
+            SentCards.Add((channelId, id));
+            return Task.FromResult((id, (string?)null));
+        }
+
+        public Task<bool> EditCardAsync(ulong channelId, ulong messageId, MessageComponent card, CancellationToken cancellationToken)
+        {
+            EditedCards.Add((channelId, messageId));
+            return Task.FromResult(true);
+        }
+
+        public Task<ulong> FetchThreadOwnerIdAsync(ulong threadId, CancellationToken cancellationToken) =>
+            Task.FromResult(0UL);
+    }
+
+    private sealed class WorkflowHarness(
+        ILogger logger,
+        DocumentStore<MessageWindowDocument> msgStore,
+        DocumentStore<ViolationLedgerDocument> ledgerStore,
+        DocumentStore<ModerationCaseDocument> caseStoreDoc,
+        ForumMessageCache cache,
+        ViolationLedgerService ledger,
+        ModerationCaseStore caseStore,
+        CountingArchiveRpc rpc,
+        RecordingDiscordGateway gateway,
+        ModerationWorkflowService workflow) : IAsyncDisposable
+    {
+        public ForumMessageCache Cache { get; } = cache;
+        public ViolationLedgerService Ledger { get; } = ledger;
+        public ModerationCaseStore CaseStore { get; } = caseStore;
+        public CountingArchiveRpc Rpc { get; } = rpc;
+        public RecordingDiscordGateway Gateway { get; } = gateway;
+        public ModerationWorkflowService Workflow { get; } = workflow;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Workflow.DisposeAsync();
+            await Cache.DisposeAsync();
+            await Ledger.DisposeAsync();
+            await CaseStore.DisposeAsync();
+            await msgStore.DisposeAsync();
+            await ledgerStore.DisposeAsync();
+            await caseStoreDoc.DisposeAsync();
+            if (logger is IAsyncDisposable disposable)
+            {
+                await disposable.DisposeAsync();
+            }
+        }
+    }
+}
