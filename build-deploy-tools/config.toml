@@ -1,12 +1,11 @@
 # build-deploy-tools/config.toml
 
-# 连接走 ~/.ssh/config 的 BotCenterVPS-Proxy：
-#   107.172.30.66:2222，User=cyanflower
-#   ProxyCommand = nc -X connect -x 127.0.0.1:7897 %h %p
-# 前提：本机 127.0.0.1:7897 有可用代理，且 nc 是 OpenBSD netcat（支持 -X）。
-# 若该网络可直连 22 端口，可临时改用 ssh_host = "BotCenterVPS"。
+# 连接走 ~/.ssh/config 的 BotCenterVPS-Jump：
+#   107.172.30.66:22，User=cyanflower，ProxyJump Lunarium-Orbit
+# 实测 Orbit → BotCenterVPS 约 3 ms、零丢包，比直连稳定。
+# 备选：BotCenterVPS（直连 22）、BotCenterVPS-Proxy（经本机 7897 代理，22 被阻断时用）。
 [host.BotCenterVPS]
-ssh_host = "BotCenterVPS-Proxy"
+ssh_host = "BotCenterVPS-Jump"
 remote_lum_base_path = "/home/cyanflower/services/cyanflower/Lunarium.Bot"
 # 远端是用户级 systemd：~/.config/systemd/user + systemctl --user（loginctl linger 已开）
 systemd_scope = "user"
@@ -15,6 +14,12 @@ systemd_scope = "user"
 configuration = "Release"
 staging_root = "build-deploy-tools/.staging"
 exclude = ["appsettings.json", "appsettings.health.json"]
+
+[backup]
+# 备份目录：<remote_dir>/<dir>/（每个项目各自独立）
+dir = "deploy-backup"
+# 二进制与每类 appsettings JSON 配置各自保留最近 N 份
+keep = 2
 
 [projects.Ticket]
 host = "BotCenterVPS"

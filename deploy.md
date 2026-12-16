@@ -42,6 +42,11 @@ Host BotCenterVPS-Proxy
   ProxyCommand nc -X connect -x 127.0.0.1:7897 %h %p
 ```
 
+仓库的 `build-deploy-tools/config.toml` 当前使用 `BotCenterVPS-Jump`（`ProxyJump Lunarium-Orbit`，
+经 Orbit 中转，Orbit → BotCenterVPS 约 3 ms）；`BotCenterVPS`（22 直连）与
+`BotCenterVPS-Proxy`（22 经本机 7897 代理）作为备选。下文 bash 示例仍用
+`BotCenterVPS-Proxy`，实际执行时可换成你使用的别名。
+
 要求：
 
 1. 本机 `127.0.0.1:7897` 有可用代理（Clash / Mihomo 的 mixed 端口）。
@@ -99,6 +104,7 @@ ssh BotCenterVPS-Proxy '
 ```
 appsettings.json / appsettings.jsonc      ← 服务器真实配置（绝不覆盖）
 Logs/  storage/  data/  KeyValueStore/  DocumentStore/  sqllog/  Resources/  dist/   ← 运行时数据
+deploy-backup/                             ← 旧二进制与 JSON 配置备份（deploy.py 维护，保留最近 2 份）
 .bundle/                                   ← 单文件解压缓存
 ```
 
@@ -159,19 +165,26 @@ CLI 自动完成（`local_artifact.exclude`）。
 
 ### Step 3 备份现行产物（回滚点）
 
+CLI：`push` / `deploy` 会在推送前自动把远端旧二进制与 `appsettings*.json(c)` 配置归档到
+`<部署目录>/deploy-backup/`，每类只保留最近 `backup.keep` 份（默认 2）；内容未变化不会重复备份，
+备份失败会中止推送。无需手工执行。
+
+纯 bash 路径等价命令：
+
 ```bash
 REMOTE=/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
+BD="$REMOTE/deploy-backup"
 TS=$(date +%Y%m%d_%H%M%S)
-ssh BotCenterVPS-Proxy "cp -p $REMOTE/Lunarium.Bot.Ticket $REMOTE/Lunarium.Bot.Ticket.bak_$TS"
+ssh BotCenterVPS-Proxy "mkdir -p $BD && cp -p $REMOTE/Lunarium.Bot.Ticket $BD/Lunarium.Bot.Ticket.bak_$TS && ls -1 $BD/Lunarium.Bot.Ticket.bak_* | sort -r | tail -n +3 | xargs -r rm -f --"
 ```
 
-复制正在运行的二进制是安全的（运行中的进程持有旧 inode）。**保留最近 1–2 份即可**，别无限堆积。
+复制正在运行的二进制是安全的（运行中的进程持有旧 inode）；**不要提前 `mv` 走当前二进制**，否则推送失败时 `ExecStart` 会悬空。
 
 ### Step 4 推送
 
 ```bash
 ssh BotCenterVPS-Proxy "mkdir -p $REMOTE"
-rsync -avz --partial --info=progress2 --chmod=F755 \
+rsync -av --partial --info=progress2 --chmod=F755 \
       "$STAGING/" "BotCenterVPS-Proxy:$REMOTE/"
 ```
 
@@ -233,19 +246,26 @@ ssh BotCenterVPS-Proxy 'journalctl --user -u lunariumbot-ticket --since "2 minut
 
 ## 6. 回滚
 
+CLI：`python3 build-deploy-tools/deploy.py rollback Ticket`（取 `deploy-backup` 最新一份二进制，原子替换并重启 + 健康判定）
+
+纯 bash：
+
 ```bash
 ssh BotCenterVPS-Proxy '
   D=/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
-  BAK=$(ls -t $D/Lunarium.Bot.Ticket.bak_* | head -1)
-  cp -p "$BAK" $D/Lunarium.Bot.Ticket
+  BAK=$(ls -1 "$D/deploy-backup/Lunarium.Bot.Ticket.bak_"* | sort -r | head -1)
+  cp -p "$BAK" "$D/.rollback.tmp"
+  mv -f "$D/.rollback.tmp" "$D/Lunarium.Bot.Ticket"
   systemctl --user restart lunariumbot-ticket
   sleep 3; systemctl --user is-active lunariumbot-ticket
 '
 ```
 
+必须用「临时文件 + `mv`」覆盖，直接 `cp` 覆盖运行中的二进制会 `ETXTBSY`。
+
 回滚后仍需执行 §4 Step 7 的完整健康判定。
 
-回滚**不会**恢复 `appsettings*`（本流程从不覆盖它），也不会恢复运行时数据。
+回滚**不会**自动恢复 `appsettings*` 或运行时数据；`deploy-backup/` 中的 JSON 配置备份仅留档，需要时手动取用。
 
 ---
 
@@ -278,7 +298,7 @@ ssh BotCenterVPS-Proxy '
 推送: rsync rc=0，传输 <n> 字节
 重启: systemctl --user restart 耗时 <n>s，MainPID <old>→<new>，NRestarts=<n>
 健康: active / 就绪日志已出现 / 自重启以来 0 条 error
-回滚点: <部署目录>/Lunarium.Bot.Ticket.bak_<ts>
+回滚点: <部署目录>/deploy-backup/Lunarium.Bot.Ticket.bak_<ts>
 残留风险: <无 / 具体说明>
 ```
 

@@ -6,13 +6,17 @@
     python3 build-deploy-tools/deploy.py                 # 交互式菜单
     python3 build-deploy-tools/deploy.py deploy Ticket   # 构建 + 推送 + 重启
     python3 build-deploy-tools/deploy.py status Ticket
+    python3 build-deploy-tools/deploy.py rollback Ticket # 用最新备份回滚并重启
     python3 build-deploy-tools/deploy.py --dry-run deploy Ticket
 
 设计要点（都是踩过的坑，不要"优化"掉）：
   * rsync 绝不加 --delete：远端部署目录同时也是运行时数据目录
-    （appsettings.json / Logs / storage / .bundle）。
+    （appsettings.json / Logs / storage / deploy-backup / .bundle）。
   * rsync 绝不加 --inplace：原地覆写正在运行的可执行文件会 ETXTBSY。
     默认的"临时文件 + rename"只会换目录项，老进程继续持有旧 inode。
+  * 推送前自动把远端旧二进制与 appsettings JSON 配置备份到
+    <remote_dir>/<backup.dir>/，每类只留最近 backup.keep 份（默认 deploy-backup / 2）；
+    备份失败会中止推送，避免丢回滚点。
   * 远端路径一律用绝对路径，不能用 ~：它和 systemd 单元里的路径必须逐字一致。
   * 重启超时 >= 程序 ShutdownTimeout + 30s（单元里 TimeoutStopSec=150）。
   * 远端是用户级 systemd（[host.*] 里 systemd_scope = "user"）时，所有 systemctl /
@@ -37,6 +41,14 @@ from pathlib import Path
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOL_DIR.parent
 DEFAULT_CONFIG = TOOL_DIR / "config.toml"
+
+# 随部署一起归档的服务器 JSON 配置（不含 *.template.*）
+BACKUP_CONFIG_FILES = (
+    "appsettings.json",
+    "appsettings.jsonc",
+    "appsettings.health.json",
+    "appsettings.health.jsonc",
+)
 
 # SSH 连接复用：把 ssh / rsync / 校验 / systemctl 的握手合成一次
 SSH_CONTROL = ["-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/lunarium-ssh-%C",
@@ -121,6 +133,8 @@ class Settings:
     configuration: str
     staging_root: Path
     exclude: list[str]
+    backup_dir: str = "deploy-backup"
+    backup_keep: int = 2
 
 
 @dataclass(frozen=True)
@@ -158,10 +172,19 @@ def load_config(path: Path) -> Config:
         raise ConfigError("配置里没有任何 [host.*] 段")
 
     local = raw.get("local_artifact", {})
+    backup = raw.get("backup", {})
+    backup_dir = str(backup.get("dir", "deploy-backup")).strip()
+    if not backup_dir or "/" in backup_dir or "\\" in backup_dir or backup_dir in (".", ".."):
+        raise ConfigError("[backup].dir 必须是部署目录下的单个目录名")
+    backup_keep = backup.get("keep", 2)
+    if not isinstance(backup_keep, int) or isinstance(backup_keep, bool) or backup_keep < 1:
+        raise ConfigError("[backup].keep 必须是 >= 1 的整数")
     settings = Settings(
         configuration=local.get("configuration", "Release"),
         staging_root=(REPO_ROOT / local.get("staging_root", "build-deploy-tools/.staging")).resolve(),
         exclude=list(local.get("exclude", [])),
+        backup_dir=backup_dir,
+        backup_keep=backup_keep,
     )
 
     projects: dict[str, Project] = {}
@@ -343,6 +366,83 @@ def detect_artifact(folder: Path) -> Path | None:
 # =============================================================================
 
 
+def _backup_remote(cfg: Config, proj: Project, artifact_name: str,
+                   local_sha: str, *, dry_run: bool) -> bool:
+    """推送前在远端归档旧二进制与 JSON 配置，并按保留份数清理。"""
+    backup_dir = f"{proj.remote_dir}/{cfg.settings.backup_dir}"
+    keep = cfg.settings.backup_keep
+    configs = " ".join(shlex.quote(name) for name in BACKUP_CONFIG_FILES)
+    q_remote = shlex.quote(proj.remote_dir)
+    q_backup = shlex.quote(backup_dir)
+    q_artifact = shlex.quote(artifact_name)
+    q_sha = shlex.quote(local_sha)
+    script = f"""
+set -e
+mkdir -p {q_remote} {q_backup}
+cd {q_remote}
+
+backup_if_changed() {{
+  file="$1"
+  base="$2"
+  [ -f "$file" ] || return 0
+  latest=$(ls -1 -- {q_backup}/"$base.bak_"* 2>/dev/null | sort | tail -n 1 || true)
+  if [ -n "$latest" ] && cmp -s -- "$file" "$latest"; then
+    return 0
+  fi
+  name="$base.bak_$(date +%Y%m%d_%H%M%S)"
+  dest={q_backup}/"$name"
+  while [ -e "$dest" ]; do
+    name="${{name}}_1"
+    dest={q_backup}/"$name"
+  done
+  cp -p -- "$file" "$dest"
+  echo "BACKUP $name"
+}}
+
+prune_backups() {{
+  base="$1"
+  find {q_backup} -maxdepth 1 -type f -name "$base.bak_*" -printf '%f\\n' \
+    | sort -r | tail -n +{keep + 1} \
+    | while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        rm -f -- {q_backup}/"$name"
+        echo "PRUNE $name"
+      done
+}}
+
+if [ -f {q_artifact} ]; then
+  remote_sha=$(sha256sum -- {q_artifact} | awk '{{print $1}}')
+  if [ "$remote_sha" != {q_sha} ]; then
+    backup_if_changed {q_artifact} {q_artifact}
+  fi
+fi
+
+for f in {configs}; do
+  backup_if_changed "$f" "$f"
+done
+
+prune_backups {q_artifact}
+for f in {configs}; do
+  prune_backups "$f"
+done
+"""
+    step(f"备份远端旧产物与配置（{cfg.settings.backup_dir}，保留 {keep} 份）")
+    rc, out = ssh_run(proj.host, script, timeout=120, dry_run=dry_run)
+    if rc != 0:
+        fail(f"远端备份/清理失败（rc={rc}）")
+        if out.strip():
+            info(out.strip())
+        return False
+    if not dry_run:
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if lines:
+            for line in lines:
+                info(line)
+        else:
+            info("无需备份（远端产物与配置均未变化）")
+    return True
+
+
 def do_push(cfg: Config, proj: Project, *, dry_run: bool) -> bool:
     step(f"推送到 {proj.host.ssh_host}:{proj.remote_dir}")
     folder = staging_dir(cfg, proj)
@@ -351,12 +451,23 @@ def do_push(cfg: Config, proj: Project, *, dry_run: bool) -> bool:
         fail(f"暂存目录没有可用产物: {folder}（先跑 build）")
         return False
 
+    if dry_run:
+        local = "<dry-run-sha256>"
+        artifact_name = proj.assembly
+    else:
+        assert artifact is not None
+        local = _sha256(artifact)
+        artifact_name = artifact.name
+
     rc, _ = ssh_run(proj.host, f"mkdir -p {shlex.quote(proj.remote_dir)}", dry_run=dry_run)
     if rc != 0:
         fail(f"远端创建目录失败（rc={rc}）")
         return False
 
-    rc = run_stream(["rsync", "-avz", "--partial", "--info=progress2", "--chmod=F755",
+    if not _backup_remote(cfg, proj, artifact_name, local, dry_run=dry_run):
+        return False
+
+    rc = run_stream(["rsync", "-av", "--partial", "--info=progress2", "--chmod=F755",
                      "-e", "ssh " + " ".join(SSH_CONTROL),
                      f"{folder}/", f"{proj.host.ssh_host}:{proj.remote_dir}/"],
                     timeout=1800, dry_run=dry_run)
@@ -368,7 +479,6 @@ def do_push(cfg: Config, proj: Project, *, dry_run: bool) -> bool:
         return True
 
     assert artifact is not None
-    local = _sha256(artifact)
     rc, out = ssh_run(proj.host, f"sha256sum {shlex.quote(proj.remote_dir + '/' + artifact.name)}")
     remote = out.split()[0] if rc == 0 and out.split() else ""
     if remote != local:
@@ -448,6 +558,48 @@ def _tail_journal(proj: Project, lines: int = 40) -> None:
     warn("最近日志:")
     ssh_stream(proj.host, f"{journalctl(proj.host)} -u {proj.service} -n {lines} --no-pager -o short-iso",
                timeout=30)
+
+
+def do_rollback(cfg: Config, proj: Project, *, dry_run: bool) -> bool:
+    step(f"回滚 {proj.name}（使用 {cfg.settings.backup_dir} 最新备份）")
+    backup_dir = f"{proj.remote_dir}/{cfg.settings.backup_dir}"
+    target = f"{proj.remote_dir}/{proj.assembly}"
+    q_backup = shlex.quote(backup_dir)
+    q_target = shlex.quote(target)
+    q_prefix = shlex.quote(proj.assembly + ".bak_")
+    tmp = f"{target}.rollback.tmp"
+    script = f"""
+set -e
+[ -d {q_backup} ] || exit 3
+cd {q_backup}
+latest=$(ls -1 -- {q_prefix}* 2>/dev/null | sort -r | head -n 1 || true)
+[ -n "$latest" ] || exit 4
+echo "LATEST=$latest"
+tmp={shlex.quote(tmp)}
+cp -p -- "$latest" "$tmp"
+mv -f -- "$tmp" {q_target}
+cmp -s -- {q_target} "$latest" || exit 5
+"""
+    rc, out = ssh_run(proj.host, script, timeout=120, dry_run=dry_run)
+    if not dry_run:
+        if rc == 3:
+            fail(f"备份目录不存在: {backup_dir}")
+            return False
+        if rc == 4:
+            fail(f"没有可用的回滚备份（{proj.assembly}.bak_*）")
+            return False
+        if rc == 5:
+            fail("回滚后校验失败（目标文件与备份不一致）")
+            return False
+        if rc != 0:
+            fail(f"回滚替换失败（rc={rc}）")
+            if out.strip():
+                info(out.strip())
+            return False
+        latest = next((line.split("=", 1)[1].strip() for line in out.splitlines()
+                       if line.startswith("LATEST=")), "?")
+        ok(f"已恢复备份: {latest}")
+    return do_restart(proj, dry_run=dry_run)
 
 
 SYSTEM_UNIT_TEMPLATE = """\
@@ -632,6 +784,7 @@ ACTIONS = {
     "build": "只构建到暂存目录",
     "push": "构建 + 推送 + 校验（不重启）",
     "deploy": "构建 + 推送 + 校验 + 重启",
+    "rollback": "用 deploy-backup 最新备份回滚二进制并重启",
     "restart": "只重启远端服务",
     "status": "查看远端服务与产物状态",
     "logs": "查看远端最近日志",
@@ -661,6 +814,8 @@ def run_action(cfg: Config, proj: Project, action: str, args: argparse.Namespace
 
     if action == "restart":
         return EXIT_OK if do_restart(proj, dry_run=args.dry_run) else EXIT_RESTART
+    if action == "rollback":
+        return EXIT_OK if do_rollback(cfg, proj, dry_run=args.dry_run) else EXIT_RESTART
     if action == "status":
         return EXIT_OK if do_status(cfg, proj) else EXIT_RESTART
     if action == "logs":
