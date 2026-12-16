@@ -106,7 +106,7 @@ new ServiceCollection()
     .BuildServiceProvider();
 ```
 
-- `ConfigLoader<T>`、`CacheStore` 等被业务服务依赖的对象必须注册在业务单例**之前**
+- `ConfigLoader<T>`、`KeyValueStore` 等被业务服务依赖的对象必须注册在业务单例**之前**
 - `InteractionService` 的模块加载与交互执行都要传 `_privateServices`，保证命令模块能解析到业务服务
 - 私有容器用 `BuildServiceProvider()` 创建，`StopAsync` 中显式 `DisposeAsync`
 
@@ -255,7 +255,7 @@ Bot 基础设施的唯一来源。按目录划分：
 | Logger | `Lunarium.Logging`、`.Hosting`、`.Configuration`、`.Http` | `~/Projects/Lunarium.Logging` |
 | Scheduler | `Lunarium.Scheduler` | `~/Projects/Lunarium.Scheduler` |
 
-- **Common**：零外部依赖、AOT 兼容。模块：`Lunarium.Common`（`Alphabet`）、`.UID`（`LocalSnowflake` / `NanoId`）、`.Debounce`（`DirtyDebouncer` / `CtsDebouncer` / 工厂）、`.Caching`（`CacheStore` / `JsonDocumentStore`）、`.Net`（`ProxyUrl` / `EnvUrl`）、`EnvVar`
+- **Common**：零外部依赖、AOT 兼容。模块：`Lunarium.Common`（`Alphabet`）、`.UID`（`LocalSnowflake` / `NanoId`）、`.Debounce`（`DirtyDebouncer` / `CtsDebouncer` / 工厂）、`.Storage`（`KeyValueStore` / `DocumentStore<T>`）、`.Caching`（`LruCache` / `FifoCache` / `LfuCache`）、`.Collections`（`RingBuffer<T>`）、`.Net`（`ProxyUrl` / `EnvUrl`）、`EnvVar`
 - **Logger**：`Lunarium.Logging` 命名空间；`Hosting` 提供 Host / MEL 桥接，`Configuration` 提供 `appsettings.json` 热更新，`Http` 提供 Seq / Loki Sink
 - **Scheduler**：`Lunarium.Scheduler`，基于 Cronos，支持 DI 创建任务、同步 / 异步任务、按时区调度
 
@@ -334,9 +334,9 @@ Bot 基础设施的唯一来源。按目录划分：
 
 - **DataCenter**：PostgreSQL + Dapper；`DBMigrations/*.pgsql` 启动时自动迁移；schema 用触发器维护一致性
 - **Ticket**：本地文件（`storage/`）+ 归档 ZIP；无数据库
-- **Archive**：状态报告消息 id 落 `CacheStore`（重启后认领并原地编辑）
+- **Archive**：状态报告消息 id 落 `KeyValueStore`（重启后认领并原地编辑）
 
-新项目没有强制 ORM 要求；需要关系型数据时参考 DataCenter，简单状态优先本地文件 + `CacheStore` / `JsonDocumentStore`。
+新项目没有强制 ORM 要求；需要关系型数据时参考 DataCenter，简单状态优先本地文件 + `KeyValueStore` / `DocumentStore<T>`。
 
 ## 7. vendored Discord.Net
 

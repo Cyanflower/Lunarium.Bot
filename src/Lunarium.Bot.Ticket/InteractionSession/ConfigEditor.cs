@@ -1,7 +1,6 @@
 using Discord;
 using Discord.WebSocket;
 using Lunarium.Bot.Framework.Interaction;
-using Lunarium.Common.Caching;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Bot.Framework;
 

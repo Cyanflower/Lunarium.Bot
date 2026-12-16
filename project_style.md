@@ -123,7 +123,7 @@
 
 ## 7. 持久化
 
-### 7.1 用 `JsonDocumentStore<T>` + 源生成 `JsonSerializerContext`
+### 7.1 用 `DocumentStore<T>` + 源生成 `JsonSerializerContext`
 
 - **原因**：原子写盘 + 防抖；AOT/裁剪下必须走 `JsonTypeInfo` 重载。
 

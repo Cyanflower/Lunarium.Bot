@@ -98,7 +98,7 @@ ssh BotCenterVPS-Proxy '
 
 ```
 appsettings.json / appsettings.jsonc      ← 服务器真实配置（绝不覆盖）
-Logs/  storage/  data/  CacheStore/  sqllog/  Resources/  dist/   ← 运行时数据
+Logs/  storage/  data/  KeyValueStore/  DocumentStore/  sqllog/  Resources/  dist/   ← 运行时数据
 .bundle/                                   ← 单文件解压缓存
 ```
 
