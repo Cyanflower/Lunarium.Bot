@@ -68,7 +68,9 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<InMemoryAiKeyProvider>();
         services.TryAddSingleton<IAiKeyProvider>(sp => sp.GetRequiredService<InMemoryAiKeyProvider>());
         services.TryAddSingleton<IAiKeyConfigurator>(sp => sp.GetRequiredService<InMemoryAiKeyProvider>());
+        services.TryAddSingleton<DeepSeekResponsesTransport>();
         services.TryAddSingleton<IAiClient, DeepSeekResponsesClient>();
+        services.TryAddSingleton<IAiAgentRunner, DeepSeekAgentRunner>();
 
         return services;
     }

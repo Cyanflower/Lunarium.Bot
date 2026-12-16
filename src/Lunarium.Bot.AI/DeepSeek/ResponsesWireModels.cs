@@ -14,7 +14,13 @@ internal sealed class ResponsesRequest
     public string? Instructions { get; init; }
 
     [JsonPropertyName("input")]
-    public required List<InputItem> Input { get; init; }
+    public required List<ResponsesInputItem> Input { get; init; }
+
+    [JsonPropertyName("tools")]
+    public List<ResponsesFunctionTool>? Tools { get; init; }
+
+    [JsonPropertyName("tool_choice")]
+    public string? ToolChoice { get; init; }
 
     [JsonPropertyName("reasoning")]
     public required ReasoningOptions Reasoning { get; init; }
@@ -29,16 +35,83 @@ internal sealed class ResponsesRequest
     public double? Temperature { get; init; }
 }
 
-internal sealed class InputItem
+internal sealed class ResponsesFunctionTool
 {
     [JsonPropertyName("type")]
-    public string Type { get; init; } = "message";
+    public string Type { get; init; } = "function";
+
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+
+    [JsonPropertyName("description")]
+    public required string Description { get; init; }
+
+    [JsonPropertyName("parameters")]
+    public JsonElement? Parameters { get; init; }
+}
+
+/// <summary>
+///     Responses API <c>input</c> 数组的统一条目。
+///     配合 <see cref="JsonIgnoreCondition.WhenWritingNull" />，可精确序列化为
+///     <c>message</c> / <c>reasoning</c> / <c>function_call</c> / <c>function_call_output</c>。
+/// </summary>
+internal sealed class ResponsesInputItem
+{
+    [JsonPropertyName("type")]
+    public required string Type { get; init; }
 
     [JsonPropertyName("role")]
-    public string Role { get; init; } = "user";
+    public string? Role { get; init; }
 
     [JsonPropertyName("content")]
-    public required List<InputContent> Content { get; init; }
+    public List<InputContent>? Content { get; init; }
+
+    [JsonPropertyName("call_id")]
+    public string? CallId { get; init; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+
+    [JsonPropertyName("arguments")]
+    public string? Arguments { get; init; }
+
+    [JsonPropertyName("output")]
+    public string? Output { get; init; }
+
+    public static ResponsesInputItem UserMessage(string text) => new()
+    {
+        Type = "message",
+        Role = "user",
+        Content = [new InputContent { Type = "input_text", Text = text }],
+    };
+
+    public static ResponsesInputItem AssistantMessage(string text) => new()
+    {
+        Type = "message",
+        Role = "assistant",
+        Content = [new InputContent { Type = "output_text", Text = text }],
+    };
+
+    public static ResponsesInputItem Reasoning(List<InputContent> parts) => new()
+    {
+        Type = "reasoning",
+        Content = parts,
+    };
+
+    public static ResponsesInputItem FunctionCall(string callId, string name, string arguments) => new()
+    {
+        Type = "function_call",
+        CallId = callId,
+        Name = name,
+        Arguments = arguments,
+    };
+
+    public static ResponsesInputItem FunctionCallOutput(string callId, string output) => new()
+    {
+        Type = "function_call_output",
+        CallId = callId,
+        Output = output,
+    };
 }
 
 internal sealed class InputContent
@@ -72,6 +145,12 @@ internal sealed class TextFormat
 
     [JsonPropertyName("schema")]
     public JsonElement? Schema { get; init; }
+}
+
+internal sealed class ToolErrorPayload
+{
+    [JsonPropertyName("error")]
+    public required string Error { get; init; }
 }
 
 // ─────────────────────────── 响应 ───────────────────────────
@@ -120,6 +199,9 @@ internal sealed class OutputItem
     [JsonPropertyName("type")]
     public string? Type { get; init; }
 
+    [JsonPropertyName("id")]
+    public string? Id { get; init; }
+
     [JsonPropertyName("role")]
     public string? Role { get; init; }
 
@@ -128,6 +210,15 @@ internal sealed class OutputItem
 
     [JsonPropertyName("content")]
     public List<OutputContent>? Content { get; init; }
+
+    [JsonPropertyName("call_id")]
+    public string? CallId { get; init; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+
+    [JsonPropertyName("arguments")]
+    public string? Arguments { get; init; }
 }
 
 internal sealed class OutputContent

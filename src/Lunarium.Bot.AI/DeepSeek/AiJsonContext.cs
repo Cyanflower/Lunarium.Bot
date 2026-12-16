@@ -10,6 +10,7 @@ namespace Lunarium.Bot.AI.DeepSeek;
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(ResponsesRequest))]
 [JsonSerializable(typeof(ResponsesResponse))]
+[JsonSerializable(typeof(ToolErrorPayload))]
 internal sealed partial class AiJsonContext : JsonSerializerContext
 {
     /// <summary>
