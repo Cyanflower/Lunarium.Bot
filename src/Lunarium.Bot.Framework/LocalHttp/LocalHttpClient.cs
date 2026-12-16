@@ -76,6 +76,12 @@ public sealed class LocalHttpClient : IDisposable
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
+
+        if (!string.IsNullOrWhiteSpace(options.AuthToken))
+        {
+            // 启动时即做严格 Header 校验，非法字符/换行在此处 fail-fast，而不是等到首次发请求才炸。
+            _httpClient.DefaultRequestHeaders.Add(LocalHttpHeaders.AuthToken, options.AuthToken);
+        }
     }
 
     /// <summary>发送 <c>POST</c>（JSON 请求体）并解析 JSON 响应。</summary>
@@ -103,7 +109,6 @@ public sealed class LocalHttpClient : IDisposable
             Content = content,
         };
 
-        AddAuthHeader(message);
         return await SendAsync(message, responseTypeInfo, cancellationToken);
     }
 
@@ -117,7 +122,6 @@ public sealed class LocalHttpClient : IDisposable
         ArgumentNullException.ThrowIfNull(responseTypeInfo);
 
         using var message = new HttpRequestMessage(HttpMethod.Get, BuildUri(path));
-        AddAuthHeader(message);
         return await SendAsync(message, responseTypeInfo, cancellationToken);
     }
 
@@ -213,14 +217,6 @@ public sealed class LocalHttpClient : IDisposable
             _logger.Warning(
                 ex, "本地 HTTP 请求失败: {Method} {Uri}", message.Method, message.RequestUri);
             return new RpcCallResult<TRes>(false, null, default, $"HTTP 请求失败: {ex.Message}");
-        }
-    }
-
-    private void AddAuthHeader(HttpRequestMessage message)
-    {
-        if (!string.IsNullOrWhiteSpace(_options.AuthToken))
-        {
-            message.Headers.Add(LocalHttpHeaders.AuthToken, _options.AuthToken);
         }
     }
 
