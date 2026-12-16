@@ -26,6 +26,7 @@ public partial class DatabaseService
         FROM posts_main
         WHERE
             is_deleted = FALSE
+            AND is_valid = TRUE
             AND attachment_urls IS NOT NULL
             AND attachment_urls != '[]'
             AND attachment_urls != 'null';
