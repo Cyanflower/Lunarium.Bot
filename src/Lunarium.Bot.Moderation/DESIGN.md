@@ -1,0 +1,559 @@
+# `Lunarium.Bot.Moderation` & `Lunarium.Bot.AI` Agent 扩展 — 设计定稿
+
+> 定稿日期：2026-12-16
+> 规则依据：[论坛防刷屏与反恶意顶帖规则.md](../../Reference/论坛防刷屏与反恶意顶帖规则.md)、[论坛防刷屏规则_数据分析.md](../../Reference/论坛防刷屏规则_数据分析.md)
+> 参考实现：`Lunarium.Bot.Archive`（RPC 服务端与持久化规范）、`Lunarium.Bot.Ticket`（审核卡片状态流转与操作记录）、`Lunarium.Bot.AI`（DeepSeek Responses 客户端）
+
+---
+
+## 1. 目标与架构定位
+
+### 1.1 核心原则
+
+1. **职责解耦**：
+   - `Lunarium.Bot.Moderation` 为独立 Bot 进程，负责论坛消息监控、规则检测、LLM 预审调查、审计卡片流转、管理指令、提醒/禁言执行、违规账本与对外脱敏公示。
+   - `Lunarium.Bot.Archive` 继续独占 `ManageThreads` 权限，作为帖子归档/锁帖生命周期的唯一事实源；`Moderation` 通过本机 HTTP RPC（`127.0.0.1` + `LocalHttpClient` + `Lunarium.Bot.Proto.Archive`）下发优先归档与锁帖指令。
+   - **完全独立采集**：不耦合 `foresight_v2` 数据库，直接通过 Discord Gateway 实时采集白名单论坛频道消息，获得真实的 `thread.OwnerId`、`Attachments`、`Stickers`、`MessageSnapshots` 与 `AuditLog`。
+2. **人工最终拍板（铁律）**：
+   - 规则触发与 LLM 预审**永远不自动执行**任何提醒、禁言、归档、锁帖、记账或公示。
+   - 触发后的唯一自动路径是：**入队 LLM 预审 → 按结论发审批卡片 / 审计日志**。一切实质处罚仅在管理员点击审批卡片按钮或执行 `/风控 处罚` 命令后发生。
+3. **公示信息保护**：
+   - 对外处罚公示卡片（`PublicityChannelId`）**严格脱敏**：不展示任何管理员/操作人信息、不展示内部单号或 AI 调查细节、**不挂具体涉事帖子链接**。
+   - 第 1 次违规的「提醒」以系统/版务组名义尝试 DM 发送，不暴露操作管理员；DM 失败时不公开回退，仅在管理卡片上注明 DM 失败。
+
+### 1.2 系统拓扑
+
+```mermaid
+flowchart LR
+    DG["Discord Gateway (MessageContent + AllUnprivileged)"] --> Det["采集缓存与规则引擎"]
+    Det -->|"命中规则 / 幽灵观察到期"| Triage["AI 预审 Agent 队列"]
+    Triage <-->|"只读工具 (4个)"| Cache["24h 滑动内存缓存 + 账本"]
+    Triage <-->|"Responses API + Tools"| AI["Lunarium.Bot.AI (IAiAgentRunner)"]
+    Triage -->|"Dismiss (High/Medium)"| AuditCh["AuditLogChannelId (灰卡 + 捞回按钮)"]
+    Triage -->|"Escalate / AI 降级"| ReviewCh["ReviewChannelId (待审卡片)"]
+    Triage -->|"全量留痕"| AuditCh
+    Staff["管理员点击按钮 / /风控 处罚"] --> Exec["EnforcementExecutor (幂等步骤执行)"]
+    Exec -->|"第 1 档 DM / 第 2~6 档 Timeout"| DiscordRest["Discord REST"]
+    Exec -->|"OP 优先归档 / 锁帖 (LocalHttpClient)"| Archive["Lunarium.Bot.Archive RPC"]
+    Exec -->|"写入 & 7 天清零重算"| Ledger["ViolationLedger"]
+    Exec -->|"第 2~6 档脱敏公示"| PubCh["PublicityChannelId"]
+```
+
+### 1.3 Discord 意图与权限要求
+
+| 项目 | 要求 | 用途 |
+|---|---|---|
+| Gateway Intents | `GatewayIntents.AllUnprivileged \| GatewayIntents.MessageContent` | 读取论坛帖消息正文、附件、贴纸、回复与删除事件（不需要 `GuildMembers`） |
+| `ViewChannel` / `ReadMessageHistory` | 必须 | 读取白名单论坛帖子及元信息 |
+| `SendMessages` / `SendMessagesInThreads` | 必须 | 发审批卡、审计日志卡、脱敏公示卡 |
+| `ModerateMembers` | 必须 | 执行 / 撤销 Discord 禁言（Timeout） |
+| `ViewAuditLog` | 强烈推荐 | 区分幽灵顶帖是「OP 自删」还是「管理员删帖」；缺省时自动降级并在卡片标注 |
+
+---
+
+## 2. Part 1：`Lunarium.Bot.AI` 多轮 Tool-Calling Agent 扩展
+
+### 2.1 设计原则
+
+- **零破坏兼容**：现有 [IAiClient.cs](../Lunarium.Bot.AI/Abstractions/IAiClient.cs) 保持「无状态、单次、非流式」定位不变，`Lunarium.Bot.Ticket` 等调用方无需任何修改。
+- **独立 Agent 抽象**：在 `Lunarium.Bot.AI` 新增同级接口 `IAiAgentRunner`，底层复用 `DeepSeekResponsesClient` 的 HTTP 客户端、Key 提供器、重试策略、错误映射与 `AiSchema` 导出器。
+- **严格适配 DeepSeek `/responses` 协议**（以 [create-response.md](../../Reference/deepseek-api-ref/ref/api/create-response.md) 与 [thinking_mode.md](../../Reference/deepseek-api-ref/ref/guides/thinking_mode.md) 为准）：
+  - Responses API 无状态，每轮由客户端回传完整 `input` 历史项；
+  - **关键协议约束**：请求携带 `tools` 且开启思考模式（`Effort != None`）时，每轮响应返回的 `reasoning` output item **必须原样回传**到下一轮 `input` 中，否则服务端返回 `400`；
+  - 保持 `instructions` 与 `tools` 定义每轮恒定，充分利用 DeepSeek 自动 Prefix KV Cache。
+
+### 2.2 新增公开抽象（`src/Lunarium.Bot.AI/Agent/`）
+
+```csharp
+namespace Lunarium.Bot.AI;
+
+/// <summary>供 Agent 调用的单个函数工具定义。</summary>
+public sealed class AiToolDefinition
+{
+    public required string Name { get; init; }
+    public required string Description { get; init; }
+    public required JsonNode ParametersSchema { get; init; }
+    public required Func<JsonElement, CancellationToken, Task<string>> ExecuteAsync { get; init; }
+
+    /// <summary>强类型构造：自动用 AiSchema.Export 导出参数 Schema 并反序列化参数。</summary>
+    public static AiToolDefinition Create<TArgs>(
+        string name,
+        string description,
+        JsonTypeInfo<TArgs> argsTypeInfo,
+        Func<TArgs, CancellationToken, Task<string>> handler);
+}
+
+/// <summary>多轮 Tool-Calling Agent 请求。</summary>
+public sealed record AiAgentRequest
+{
+    /// <summary>恒定系统指令（放规则全文与调查要求，命中前缀缓存）。</summary>
+    public required string Instructions { get; init; }
+
+    /// <summary>本次任务的动态输入（触发摘要、嫌疑人 ID 等）。</summary>
+    public required string Input { get; init; }
+
+    /// <summary>允许模型调用的工具集合（名称唯一，符合 ^[a-zA-Z0-9_-]{1,128}$）。</summary>
+    public required IReadOnlyList<AiToolDefinition> Tools { get; init; }
+
+    public string? Model { get; init; }
+    public AiReasoningEffort Effort { get; init; } = AiReasoningEffort.Low;
+    public int MaxTurns { get; init; } = 6;
+    public TimeSpan TotalTimeout { get; init; } = TimeSpan.FromSeconds(45);
+    public int MaxToolOutputChars { get; init; } = 12_000;
+    public int? MaxOutputTokens { get; init; } = 2048;
+    public double? Temperature { get; init; }
+}
+
+/// <summary>单次工具调用轨迹（供审计与排障）。</summary>
+public sealed record AiAgentToolTrace(
+    int Turn,
+    string ToolName,
+    string CallId,
+    string ArgumentsSummary,
+    bool Succeeded,
+    int OutputLength,
+    TimeSpan Duration);
+
+/// <summary>Agent 运行完成后的结构化结果。</summary>
+public sealed record AiAgentResult<T>
+{
+    public required T Output { get; init; }
+    public required string RawText { get; init; }
+    public required AiUsage TotalUsage { get; init; }
+    public required int TurnsUsed { get; init; }
+    public required IReadOnlyList<AiAgentToolTrace> Traces { get; init; }
+    public required string Model { get; init; }
+    public required TimeSpan Duration { get; init; }
+    public bool ForcedFinalTurn { get; init; }
+}
+
+/// <summary>支持多轮工具调用并以结构化 JSON 收口的 AI Agent 运行器。</summary>
+public interface IAiAgentRunner
+{
+    bool IsAvailable { get; }
+
+    Task<AiAgentResult<T>> RunAsync<T>(
+        AiAgentRequest request,
+        JsonTypeInfo<T> outputTypeInfo,
+        CancellationToken cancellationToken = default);
+}
+```
+
+### 2.3 `ResponsesWireModels` 与循环执行逻辑
+
+1. **Wire 层扩展（`DeepSeek/ResponsesWireModels.cs` & `AiJsonContext.cs`）**：
+   - `ResponsesRequest` 新增可选字段：`Tools`（`List<ResponsesTool>?`）、`ToolChoice`（`object?`，写 `"auto"` / `"none"`），`Input` 改为 `List<ResponsesInputItem>`。
+   - `ResponsesInputItem` 统一承载 4 种 `type`（配合 `JsonIgnoreCondition.WhenWritingNull`）：
+     - `message`：`Role` + `Content`（`input_text` / `output_text`）
+     - `reasoning`：`Content`（`reasoning_text`）
+     - `function_call`：`CallId` + `Name` + `Arguments`
+     - `function_call_output`：`CallId` + `Output`
+   - `OutputItem` 补充 `Id`、`CallId`、`Name`、`Arguments`，解析 `message` / `reasoning` / `function_call`。
+   - 抽出内部传输类 `DeepSeekResponsesTransport`（负责 Key 读取、HTTP 发送、429/5xx 指数退避重试、单次超时），供 `DeepSeekResponsesClient` 与 `DeepSeekAgentRunner` 共用。
+
+2. **多轮循环与护栏（`DeepSeekAgentRunner`）**：
+   - 总超时由 `CancellationTokenSource.CreateLinkedTokenSource(ct)` + `CancelAfter(request.TotalTimeout)` 统一兜底。
+   - 每轮请求携带固定 `Instructions`、`Tools`、`Text = json_schema(outputTypeInfo)` 与 `ToolChoice = "auto"`。
+   - 收到响应后：
+     - 累加本轮 `AiUsage`（`InputTokens`、`CachedInputTokens`、`OutputTokens`、`ReasoningTokens`）。
+     - 若 `Output` 包含 `function_call`：
+       1. 将本轮响应中的 `reasoning` items、`message` items（若有）、`function_call` items 按原顺序追加回 `input`。
+       2. 逐个执行工具：未知工具名、参数 JSON 非法、或工具抛异常时，捕获并构造 `{"error": "..."}` 作为 `function_call_output` 回喂模型，不炸整个流程；返回文本超过 `MaxToolOutputChars` 时截断并附加 `"...[已截断]"`。
+       3. 把所有 `function_call_output` items 追加进 `input`，进入下一轮。
+     - 若 `Output` 不含 `function_call`：提取 `output_text` 并按 `outputTypeInfo` 反序列化返回 `AiAgentResult<T>`。
+   - **强制收口**：若跑满 `MaxTurns` 时最后一轮仍输出了 `function_call`，先执行工具回填 `function_call_output`，再额外追加一轮 `ToolChoice = "none"`（仍保留 `Tools` 数组以维持 KV Cache 前缀与思考模式兼容），强制产出最终结构化 JSON。
+   - **DI 注册**：`AddLunariumAi(...)` 内自动追加 `services.TryAddSingleton<IAiAgentRunner, DeepSeekAgentRunner>()`。
+
+---
+
+## 3. Part 2：`Lunarium.Bot.Moderation` 核心设计
+
+### 3.1 配置模型（`Model/ConfigModel.cs`）
+
+遵循 `ConfigLoader<ModerationConfig>` + `IValidatableObject` + `UnmappedMemberHandling.Disallow`；**所有密钥仅来自环境变量**，不入配置文件：
+- `MODERATION_BOT_TOKEN`（必填）：Moderation Bot Token
+- `DEEPSEEK_API_KEY`（可选）：AI 预审 API Key（缺省时自动走降级直推人工）
+- `ARCHIVE_RPC_TOKEN`（可选）：调用 `Lunarium.Bot.Archive` RPC 的 `X-Internal-Token`
+
+```csharp
+public sealed class ModerationConfig : IValidatableObject
+{
+    public DeployerConfig DeployerConfig { get; set; } = new();
+    public Dictionary<ulong, GuildConfig> DeployGuildConfig { get; set; } = new();
+}
+
+public sealed class DeployerConfig : IValidatableObject
+{
+    public List<ulong> DeployerIds { get; set; } = [];
+    [SnowflakeId]
+    public ulong MaintainerId { get; set; }
+    [SnowflakeId]
+    public ulong StatusChannelId { get; set; }
+    public bool AllowModifyByInteraction { get; set; }
+
+    /// <summary>本机 Archive RPC 地址，必须为环回地址。</summary>
+    public string ArchiveRpcBaseUrl { get; set; } = "http://127.0.0.1:52001/";
+
+    /// <summary>是否启用 LLM 预审 Agent。</summary>
+    public bool EnableAiTriage { get; set; } = true;
+
+    /// <summary>预审使用的模型名。</summary>
+    public string AiModel { get; set; } = "deepseek-flash";
+
+    /// <summary>预审思考力度（None / Low / High / Max），默认 Low。</summary>
+    public string AiReasoningEffort { get; set; } = "Low";
+}
+
+public sealed class GuildConfig : IValidatableObject
+{
+    /// <summary>需要监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
+    public List<ulong> MonitorForumChannelIds { get; set; } = [];
+
+    /// <summary>管理身份组 ID（可执行审单按钮与 /风控 命令，且自动豁免消息检测）。</summary>
+    public List<ulong> StaffRoleIds { get; set; } = [];
+
+    /// <summary>额外豁免检测的身份组 ID（例如官方协管/活动账号）。</summary>
+    public List<ulong> ExemptRoleIds { get; set; } = [];
+
+    /// <summary>管理待审卡片频道（只收需要管理员点按钮处理的卡片）。</summary>
+    [SnowflakeId]
+    public ulong ReviewChannelId { get; set; }
+
+    /// <summary>
+    /// 全量风控审计日志频道（无论 AI 放行或上报均记录；可与 ReviewChannelId 相同，0 表示不单独输出日志流）。
+    /// </summary>
+    public ulong AuditLogChannelId { get; set; }
+
+    /// <summary>对外脱敏处罚公示频道（第 2 档及以上推送；0 表示不发送公示）。</summary>
+    public ulong PublicityChannelId { get; set; }
+
+    /// <summary>/风控 斜杠命令允许使用的管理频道（0 表示不限频道）。</summary>
+    public ulong StaffCommandChannelId { get; set; }
+
+    /// <summary>规则参数（均有默认值，对齐规则文档）。</summary>
+    public RuleThresholds Thresholds { get; set; } = new();
+}
+
+public sealed class RuleThresholds : IValidatableObject
+{
+    public int MinSubstantiveChars { get; set; } = 5;
+    public int BurstMergeMinutes { get; set; } = 2;
+    public int NonOpRepeatWindowMinutes { get; set; } = 60;
+    public int NonOpRepeatMinCount { get; set; } = 3;
+    public int CrossThreadWindowMinutes { get; set; } = 10;
+    public int CrossThreadMinThreads { get; set; } = 4;
+    public int OpSelfBumpWindowHours { get; set; } = 24;
+    public int OpSelfBumpMinCount { get; set; } = 5;
+    /// <summary>OP 自顶中「前一条是他人发言」视为对话豁免的时间窗口（分钟），默认 10。</summary>
+    public int OpOtherReplyExemptMinutes { get; set; } = 10;
+    public int GhostDeleteMaxAgeMinutes { get; set; } = 30;
+    public int GhostFollowupWaitMinutes { get; set; } = 10;
+    public int GhostBumpWindowHours { get; set; } = 24;
+    public int GhostBumpMinCount { get; set; } = 2;
+    public int CleanResetDays { get; set; } = 7;
+}
+```
+
+---
+
+### 3.2 文本归一化、低信息量判定与 24h 滑动缓存
+
+#### 3.2.1 实质内容与低信息量判定（`Detection/MessageAnalyzer.cs`）
+
+对白名单论坛帖内的每条非 Bot、非豁免用户消息，计算 `AnalyzedMessage`：
+
+1. **实质附件 / 转发优先放行**：
+   - 若存在任意附件的 `ContentType` 不以 `image/gif` 开头（且文件名不以 `.gif` 结尾），**或** `MessageSnapshots.Count > 0`（Discord 转发消息），直接标记 `HasSubstantiveMedia = true` → **非低信息量**，且 `StrictKey = null`（不计入同贴重复刷屏）。
+2. **纯 GIF 识别**：
+   - 仅含 `.gif` 附件，或正文除去空白后仅剩 `tenor.com` / `giphy.com` / `klipy.com/gifs` / `*.gif` 链接（以及对应 Embed），视为纯 GIF（有效字数 = 0）。
+3. **可见有效字数 `VisibleCharCount`**：
+   - 依次剔除：Discord 自定义表情 `<a?:[A-Za-z0-9_]+:[0-9]+>` → 纯 GIF 链接 → Unicode Emoji（按 `Rune` / 文本元素覆盖表情区段、变体选择符 `U+FE0F` 与 ZWJ `U+200D` 序列）→ 所有标点符号（`CharUnicodeInfo` Punctuation / Symbol）与空白字符。
+   - 剩余文本长度（按 `Rune` 数）为 `VisibleCharCount`；满足 `!HasSubstantiveMedia && VisibleCharCount < MinSubstantiveChars(5)` 时为单条低信息量。
+4. **`StrictKey`（精确重复键）**：
+   - 若 `HasSubstantiveMedia == true`，`StrictKey = null`。
+   - 否则对原始 `Content` 做：Unicode NFKC → 小写 → `<a?:name:id>` 替换为 `:name:` → 折叠连续空白并 `Trim`。
+   - 若结果为空且 `StickerIds.Count > 0`，取 `sticker:` + 排序后贴纸 ID 拼接；若仍为空且存在纯 GIF URL，取归一化 URL；仍为空则 `StrictKey = null`。
+   - 直接保存归一化文本（截断上限 256 字符）用于严格相等比对，零哈希碰撞。
+5. **Reply 豁免**：
+   - `IsReplyToOther = ReferencedMessageId is not null && ReferencedAuthorId is not null && ReferencedAuthorId != AuthorId`（自己回复自己**不豁免**）。
+
+#### 3.2.2 24 小时滑动缓存（`Detection/ForumMessageCache.cs`）
+
+- 内存按 `GuildId` 维护双索引：
+  - `ThreadTimeline`（`Dictionary<ulong, ThreadWindow>`）：每帖最近 24h 消息有序列表（含已删消息原文快照、`DeletedAt`、`LifeSeconds`、`DeleteActorKind`）及 `ThreadMeta`（`ForumChannelId`、`ForumName`、`Title`、`OwnerId`、`CreatedAt`）。
+  - `UserTimeline`（`Dictionary<ulong, List<CachedForumMessage>>`）：每用户最近 24h 跨帖发言记录。
+- `OwnerId` 获取：优先取 `SocketThreadChannel.OwnerId`；若为 0 则走 `RateLimitedExecutor` + `DiscordRetryPolicy` 调一次 REST 补齐并缓存到 `ThreadMeta`。
+- 维护与落盘：
+  - 后台 `PeriodicTimer` 每 10 分钟清理超过 24h（外加 1h 冗余）的历史记录，并清理已完成/超时的 `PendingGhostCheck`；
+  - 每 10 分钟及优雅停机时将近 24h 窗口 + `PendingGhostCheck` 轻度持久化到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），保证 Bot 重启不丢失 OP 24h 计数、正在等待的 10 分钟幽灵观察以及 AI 可查上下文。
+
+---
+
+### 3.3 四条检测规则与防抖合并（`Detection/RuleDetectionEngine.cs`）
+
+| 规则枚举 | 适用身份 | 触发条件 | 关键边界处理 |
+|---|---|---|---|
+| `NonOpSameThreadRepeat` | 非 OP | 同帖 1h 内，连续（中间无他人发言）、非 Reply 他人、非实质附件，同一 `StrictKey` 累计 **≥ 3 条** | 只要帖内出现其他作者消息，游程立即断开重新起算 |
+| `NonOpCrossThreadSweep` | 非 OP | 10 分钟内，在 **≥ 4 个不同帖子**发送低信息量消息（非 Reply 他人） | 同贴连发只记 1 个帖子；触发时收集窗口内全部涉事帖与消息 |
+| `OpHighFreqSelfBump` | OP | 名下所有帖子合并，24h 内在无他人回复插入的情况下，累计 **≥ 5 次**低信息量顶帖 | ① 同帖内前一条是他人发言且距今 ≤ 10 分钟时该条豁免，超过 10 分钟冷场后再自顶计入；② 同帖 2 分钟内连续发言合并为 1 个 burst，若合并后有效字数 ≥ 5（或含实质附件）则**撤销**该 burst 的低信息量计数；③ 触发前对同帖 2 分钟活跃 burst 可设短等待或直接把最新完整上下文交给 LLM 复核 |
+| `OpGhostBump` | OP | 在名下帖子发消息后 **≤ 30 分钟内**删除，且删除后 **10 分钟内**未在同帖补发实质更新（有效字数 ≥ 5 或非 GIF 附件且未被删），24h 内累计 **≥ 2 次** | ① `MessageDeleted` 命中缓存中的 30m 内 OP 消息后，延迟 1.5s 查 Discord Audit Log（`ActionType.MessageDeleted`）确认非管理员删帖（无 `ViewAuditLog` 权限则记为 `DeleteActor = Unknown`）；② 注册持久化 `PendingGhostCheck(Deadline = DeletedAt + 10m)`；③ 期间同帖收到 OP 实质内容立即取消；④ 到期后确认记 1 次幽灵顶帖，窗口达 2 次即触发 |
+
+**防抖与去重（防止扫楼/连刷轰炸 LLM 与管理频道）**：
+1. 若同 `(GuildId, UserId)` **已存在 `PendingReview` 状态的 `ModerationCase`**：
+   - 不再重复调用 LLM、不新开单据；
+   - 直接把新增命中的规则、新增涉事帖子 ID 和新证据消息合并写入该单据，并做 5 秒防抖后原地刷新审批卡片。
+2. 若同 `(GuildId, UserId)` **正在 `AiTriaging` 队列中**：新事件并入该用户的待审快照，避免并发跑多份 Agent。
+3. 若同 `(GuildId, UserId)` 刚被 AI 判 `Dismiss`：对同一规则设 10 分钟静默冷却（若触发了**不同规则**或新增计数翻倍则打破冷却重新预审）。
+
+---
+
+### 3.4 LLM 预审 Agent 流水线（`Triage/ModerationTriageService.cs`）
+
+- **异步解耦队列**：通过有界 `Channel<TriageJob>` + 最大并发 3 的后台 Worker 执行，绝不阻塞 Discord Gateway 线程。
+- **4 个纯缓存只读工具**（全部读取 `ForumMessageCache` 与 `ViolationLedgerService`，零 Discord REST 调用）：
+  1. `get_thread_context(thread_id, around_message_id?, limit?)`：返回该帖缓存内前后文（默认最多 30 条），含时间差、作者角色标签（`[OP]` / `[嫌疑人]` / `[他人]`）、Reply 指向、附件/贴纸摘要、已删标记与存活秒数。
+  2. `get_user_recent_messages(user_id, window_hours?, thread_id?)`：返回嫌疑人近 24h 在监控论坛内全部消息与删除记录（最多 50 条），直观呈现跨帖扫楼或多帖自顶模式。
+  3. `get_thread_meta(thread_id)`：返回所属论坛分区名、帖子标题、OP ID、发帖时间。
+  4. `get_user_violation_history(user_id)`：返回当前有效违规次数、7 天清零倒计时、历史处罚与撤销记录。
+- **结构化输出 `TriageVerdict`**（源生成 `JsonTypeInfo<TriageVerdict>`）：
+  ```csharp
+  public enum TriageDecision { Escalate, Dismiss }
+  public enum TriageConfidence { High, Medium, Low }
+
+  public sealed record TriageVerdict
+  {
+      public required TriageDecision Decision { get; init; }
+      public required TriageConfidence Confidence { get; init; }
+      /// <summary>给管理员看的简明现场结论（≤ 300 字）。</summary>
+      public required string Summary { get; init; }
+      /// <summary>是否观察到反规避特征（卡字数、凑废话、发后秒删等）。</summary>
+      public bool AntiEvasionSuspected { get; init; }
+      /// <summary>反规避补充说明（无则为 null）。</summary>
+      public string? AntiEvasionNote { get; init; }
+      /// <summary>AI 圈定的涉事帖子 ID 列表（仅允许来自缓存真实数据，服务端二次校验）。</summary>
+      public List<ulong> InvolvedThreadIds { get; init; } = [];
+      /// <summary>AI 圈定的核心证据消息 ID 列表（服务端二次校验）。</summary>
+      public List<ulong> KeyEvidenceMessageIds { get; init; } = [];
+  }
+  ```
+- **安全护栏与降级**：
+  - `EnableAiTriage == false`、API Key 缺失、超时或任何 `AiException`：自动降级为 `Escalate`，标记 `AiFallback = true` 并说明原因，照常推管理审批卡片。
+  - 若 AI 返回 `Dismiss` 但 `Confidence == Low`：策略自动强制升格为 `Escalate`（宁可多让管理看一眼，不漏判模糊样本）。
+  - AI 输出的 `InvolvedThreadIds` 与 `KeyEvidenceMessageIds` 均与规则触发集合做交集/白名单校验，防止模型幻觉编造不存在的 ID。
+
+---
+
+### 3.5 单据模型、卡片状态流转与操作日志（参考 `Lunarium.Bot.Ticket`）
+
+#### 3.5.1 持久化单据 `ModerationCase`（`DocumentStore<ModerationCaseDocument>`）
+
+单号格式 `Mod-00001`（全局递增，参考 `Ticket-00001`）：
+
+```csharp
+public enum ModerationCaseStatus
+{
+    DismissedByAi,    // 灰色：AI 放行（仅在 AuditLogChannelId，带「人工捞回转审」按钮）
+    PendingReview,    // 蓝色：等待管理员审批（在 ReviewChannelId，带执行/自定义/忽略/证据按钮）
+    Executing,        // 过渡态（内存锁 + 落盘，防止双人并发重复点）
+    Executed,         // 绿色：全部步骤执行成功（终态，保留操作记录与「查看完整证据」）
+    PartialFailed,    // 橙色：部分步骤失败（带「重试失败步骤」与「标记人工接管」按钮）
+    DismissedByStaff, // 深灰：管理员判误报忽略（终态）
+    Revoked,          // 暗黄：已通过 /风控 撤销 回滚（终态）
+}
+```
+
+关键持久化字段：
+- 基本信息：`CaseId`、`GuildId`、`TargetUserId`、`TargetDisplayName`、`IsOpViolation`、`Source`（`AutoDetected` / `ManualCommand`）、`CreatedAt`、`LastUpdatedAt`
+- 规则与证据：`TriggeredRules`、`InvolvedThreadIds`、`EvidenceSnapshots`（保留消息原文/时间/存活秒数/附件摘要，删帖后仍可查证）
+- AI 预审快照：`TriageResult`（含 `Verdict`、`AiFallback`、`FallbackReason`、`ToolTraceSummary`、`TokenUsageSummary`）
+- 频道与消息定位快照（防后续改配置找不回旧卡片）：
+  - `ReviewChannelId` / `ReviewMessageId`
+  - `AuditLogChannelId` / `AuditLogMessageId`
+  - `PublicityChannelId` / `PublicityMessageId`
+- 执行计划与断点状态 `CaseExecutionState`：
+  - `AppliedTier`（1~6）、`EffectiveReason`、`CustomTimeoutOverride`、`CustomThreadActionOverride`（`None / PriorityArchive / ThreadLock`）、`CustomThreadDurationOverride`
+  - `UserActionStep`（状态 + DM 失败警告标志 + 禁言到期时间）
+  - `ThreadSteps`（每涉事帖独立跟踪：`ThreadId`、`Action`、`SequenceId = $"mod-{caseId}-t-{threadId}"`、`Status`、`Detail`）
+  - `LedgerRecordId`（已写入账本的记录 ID，防重试重复记账）
+  - `PublicitySent`
+- 完整操作记录 `List<CaseOperationLog>`：每次状态流转、证据合并、按钮审批、失败重试、人工捞回、撤销均追加 `(Timestamp, ActorId, Action, Detail)`，在卡片上渲染操作日志区块。
+
+#### 3.5.2 状态流转图
+
+```mermaid
+stateDiagram-v2
+    [*] --> DismissedByAi : "AI 判放行 (High/Medium)"
+    [*] --> PendingReview : "AI 判上报 / Low 置信度 / AI 降级"
+    [*] --> Executing : "/风控 处罚 手动建单"
+
+    DismissedByAi --> PendingReview : "管理点 [人工捞回转审]"
+    PendingReview --> PendingReview : "同用户新触发 -> 原地合并证据"
+    PendingReview --> DismissedByStaff : "管理点 [误报忽略]"
+    PendingReview --> Executing : "管理点 [按建议执行] / [自定义/跳级 Modal]"
+
+    Executing --> Executed : "全部步骤完成"
+    Executing --> PartialFailed : "禁言或某帖 Archive RPC 失败"
+
+    PartialFailed --> Executing : "管理点 [重试失败步骤]"
+    PartialFailed --> Executed : "管理点 [标记人工接管]"
+
+    Executed --> Revoked : "/风控 撤销"
+```
+
+#### 3.5.3 卡片控件与交互设计
+
+所有组件与模态框使用三段式 `CustomId`（`mod:<action>:<caseId>`），并在交互模块标注 `ignoreGroupNames: true`；**每次回调入口必跑 `RuleEngine` 二次鉴权**（`RequireInGuild` → `MaintainerBypass` → `RequireRole(StaffRoleIds)`），并按 `CaseId` 加异步互斥锁防并发双击。
+
+1. **待审卡片（`PendingReview`，`ReviewChannelId`）**：
+   - 内容：单号 `Mod-xxxxx` + 嫌疑人 `<@UserId>` + 身份（OP / 非 OP）+ 当前有效违规次数与 7 天清零信息 + 触发规则 + 涉事帖列表 + 精简证据预览 + AI 预审结论（含反规避提示或降级提示）+ 推荐档位与将执行的动作预览。
+   - 按钮行：
+     - `✅ 按建议执行（第 N 档）`（`Success`）：按当前推荐档位与规则阶梯一键执行。
+     - `⚙️ 自定义 / 跳级执行`（`Primary`）：弹出 **Modal**，支持填写：
+       - 目标档位（1~6，默认预填推荐档位）
+       - 自定义处罚原因（可选，留空沿用规则原因 + AI 摘要）
+       - 自定义禁言时长（可选，如 `12h`、`3d`、`0` 表示不禁言，留空按档位默认）
+       - 自定义帖子处理（可选，格式如 `优先归档 7d` / `锁帖 72h` / `不处理`，留空按 OP 档位默认）
+     - `❌ 误报忽略`（`Danger`）：一键置为 `DismissedByStaff`，记录操作人。
+     - `🔍 完整证据`（`Secondary`）：ephemeral 展示全部证据原文快照、跳转链接、幽灵删除存活秒数与 AI 工具调查轨迹。
+2. **AI 放行灰卡（`DismissedByAi`，`AuditLogChannelId`）**：
+   - 精简展示单号、用户、触发规则、AI 放行理由与工具调用摘要；
+   - 按钮行：`⬆️ 人工捞回转审` + `🔍 完整证据`。点击捞回后状态流转为 `PendingReview`，往 `ReviewChannelId` 发送正式待审卡片，并原地把灰卡更新为「已被 `<@admin>` 转入人工审核」。
+3. **部分失败橙卡（`PartialFailed`）**：
+   - 逐项列出每一步结果（例如「✅ 禁言 12h 成功」「✅ 帖 A 优先归档成功」「❌ 帖 B RPC 超时」）；
+   - 按钮行：`🔄 重试失败步骤`（复用同一 `SequenceId` 安全重跑未成功项）+ `✅ 标记人工接管` + `🔍 完整证据`。
+4. **终态卡片（`Executed` / `DismissedByStaff` / `Revoked`）**：
+   - 原地替换，移除所有写操作按钮（仅保留 `🔍 完整证据`）；
+   - 展示审批人、生效档位、原因、DM 提醒结果（如「⚠️ DM 失败：用户已关闭私信，未发送公开提醒」）、逐帖 Archive RPC 结果及完整操作时间线；若 `AuditLogChannelId != ReviewChannelId`，同步刷新日志频道中的状态卡。
+
+---
+
+### 3.6 处罚阶梯、执行器与脱敏公示
+
+#### 3.6.1 处罚阶梯映射表
+
+| 档位 | 非 OP 处罚 | OP 附加处罚（全部涉事 OP 帖） | 脱敏公示 |
+|---|---|---|---|
+| 第 1 档 | DM 提醒（失败仅在管理卡注明）+ 记账 | 优先归档 6h（`ArchiveImmediately=true`, `OnlyExtendExpiration=true`） | 不公示 |
+| 第 2 档 | 禁言 1h + 记账 | 优先归档 12h | 公示 |
+| 第 3 档 | 禁言 6h + 记账 | 优先归档 24h | 公示 |
+| 第 4 档 | 禁言 12h + 记账 | 优先归档 48h | 公示 |
+| 第 5 档 | 禁言 18h + 记账 | 归档并锁帖 24h（`OnlyExtendExpiration=true`） | 公示 |
+| 第 6 档及以上 | 禁言 24h + 记账 + 管理卡高亮人工复核 | 归档并锁帖 72h + 管理卡提示评估取消发帖权限 | 公示 |
+
+#### 3.6.2 违规账本与 7 天清零（`Ledger/ViolationLedgerService.cs`）
+
+- 持久化到 `DocumentStore<ViolationLedgerDocument>`，保存全量 `ViolationRecord`（撤销或清零均软标记，保留审计溯源）。
+- **有效次数纯函数重算**：
+  - 取该用户 `IsRevoked == false` 且 `ExecutedAt > LastManualResetAt` 的全部记录按 `ExecutedAt` 升序扫描；
+  - 若相邻两条间隔 `> CleanResetDays(7d)`，前面的计数清零从后一条重新起算；
+  - 若最新一条距当前时间 `> CleanResetDays(7d)`，当前有效次数 = 0；
+  - 下次推荐档位 = `Math.Min(6, ActiveStreakCount + 1)`；若活跃链条中曾出现管理员跳级处罚（`EffectiveTier > ActiveStreakCount`），在管理审批卡片额外提示「最近一次曾跳级至第 X 档」供参考。
+
+#### 3.6.3 脱敏处罚公示卡片（`PublicityChannelId`）
+
+- **信息保护约束**：
+  - 严禁出现任何管理员 ID / 名称；
+  - 严禁出现内部审计单号（`Mod-xxxxx`）、AI 预审文字与工具轨迹；
+  - **严禁出现具体涉事帖子链接 `<#ThreadId>`**。
+- 展示内容示例：
+  - 标题：`### 论坛秩序处罚公示`
+  - 被处罚用户：`<@TargetUserId>`
+  - 违规类型：对外规范名称（如「非 OP 同贴重复刷屏」「非 OP 跨贴连续扫楼」「OP 高频恶意自顶」「OP 幽灵顶帖」「反规避违规」）
+  - 处罚内容：`禁言 6 小时` +（若有 OP 附加处罚）`涉事帖子（3 个）已优先归档 24 小时` / `涉事帖子（1 个）已归档并锁帖 24 小时`
+  - 备注：当前 7 日内累计第 N 次违规；连续 7 天无新违规后计数自动清零（第 1~5 档附下次升级提醒）。
+
+---
+
+### 3.7 管理斜杠命令（`/风控`）
+
+统一走 `RuleEngine`：`RequireInChannel(StaffCommandChannelId)`（配置非 0 时）→ `MaintainerBypass` → `RequireRole(StaffRoleIds)`。
+
+| 命令 | 参数 | 行为 |
+|---|---|---|
+| `/风控 查询` | `<用户>` | ephemeral 展示当前有效违规次数、距离 7 天清零剩余时间、近期处罚/撤销/清零记录及关联单号 |
+| `/风控 处罚` | `<用户> <档位(1~6)> <原因> [涉事帖子] [OP附加处罚] [自定义禁言时长] [自定义帖处理] [自定义帖时长]` | 创建 `Source = ManualCommand` 的 `ModerationCase` 并直接走 `EnforcementExecutor`：支持多帖（空格/逗号分隔 ID/提及/链接）、支持覆盖禁言时长与优先归档/锁帖时长（覆盖反规避条款）；完成后往 `ReviewChannelId` / `AuditLogChannelId` 留终态卡，按档位发脱敏公示 |
+| `/风控 撤销` | `<记录ID> <原因> [解除禁言=false]` | 软撤销账本记录并重算有效次数；可选同步解除 Discord 禁言；若关联 `ModCase`，原地刷新原审单卡片至 `Revoked` 并追加撤销日志（不自动解档帖子，提示可配合 `/锁帖 解锁` / `/优先归档 移除`） |
+| `/风控 清零` | `<用户> <原因>` | 更新该用户的 `LastManualResetAt`（不硬删历史记录），清零当前有效违规计数，并在日志频道留痕 |
+
+---
+
+## 4. 工程目录与代码规范约束
+
+### 4.1 项目目录规划
+
+```text
+src/
+├── Lunarium.Bot.AI/
+│   ├── Agent/                              # [新增] IAiAgentRunner, AiToolDefinition, AiAgentRequest, AiAgentResult
+│   ├── DeepSeek/
+│   │   ├── DeepSeekResponsesTransport.cs   # [新增] 复用的 HTTP + 重试 + Key 传输层
+│   │   ├── DeepSeekAgentRunner.cs          # [新增] 多轮工具调用与思考模式 reasoning 回传实现
+│   │   ├── DeepSeekResponsesClient.cs      # [微调] 复用 Transport，IAiClient 行为不变
+│   │   ├── ResponsesWireModels.cs          # [扩展] 支持 tools / tool_choice / function_call / reasoning 输入输出
+│   │   └── AiJsonContext.cs                # [扩展] 注册新增 Wire 类型
+│   └── DependencyInjection/
+│       └── ServiceCollectionExtensions.cs  # [扩展] 自动注册 IAiAgentRunner
+└── Lunarium.Bot.Moderation/                # [新增项目]
+    ├── Lunarium.Bot.Moderation.csproj
+    ├── DESIGN.md
+    ├── Program.cs
+    ├── LogConfigurator.cs
+    ├── ModerationBot.cs
+    ├── appsettings.template.json
+    ├── Model/
+    │   ├── ConfigModel.cs
+    │   ├── ModerationCaseModel.cs
+    │   ├── ViolationLedgerModel.cs
+    │   ├── MessageCacheModel.cs
+    │   └── ModerationJsonContext.cs
+    ├── Detection/
+    │   ├── MessageAnalyzer.cs              # 低信息量、纯 GIF/附件/转发、StrictKey、2 分钟 burst 合并
+    │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DocumentStore 定期/停机持久化
+    │   ├── GhostBumpTracker.cs             # 30m 删除捕获 + AuditLog 校验 + 10m 持久化观察器
+    │   └── RuleDetectionEngine.cs          # 4 条规则 + 防抖/Pending 合并
+    ├── Triage/
+    │   ├── ModerationTriagePrompts.cs      # 恒定系统指令（含规则全文）
+    │   ├── ModerationTriageTools.cs        # 4 个纯缓存只读工具
+    │   ├── TriageVerdict.cs                # 结构化裁决模型
+    │   └── ModerationTriageService.cs      # 有界队列 Worker + AI 调用 + 降级兜底
+    ├── Enforcement/
+    │   ├── PunishmentTierTable.cs          # 6 档处罚阶梯映射与自定义覆盖解析
+    │   ├── ArchiveRpcClient.cs             # 封装 LocalHttpClient + ArchiveProtoRoutes
+    │   ├── ViolationLedgerService.cs       # 违规账本 + 7 天清零纯函数重算
+    │   ├── ModerationCaseStore.cs          # 持久化单据仓库 + 单据级互斥锁
+    │   └── EnforcementExecutor.cs          # 幂等步骤执行器 + 断点重试 + 脱敏公示
+    ├── Component/
+    │   ├── ModerationCardBuilder.cs        # 审批卡 / AI 放行灰卡 / 终态卡 / 完整证据 / 脱敏公示卡
+    │   └── ModerationModalBuilder.cs       # 自定义理由 / 跳级执行 Modal
+    └── AppInteraction/
+        ├── StaffGuard.cs                   # 统一 RuleEngine 规则构造
+        ├── ModerationButtonModule.cs       # 按钮 & Modal 交互（ignoreGroupNames: true + 二次鉴权）
+        └── ModerationCommands.cs           # /风控 查询 | 处罚 | 撤销 | 清零
+```
+
+### 4.2 仓库编码铁律（[project_style.md](../../project_style.md)）
+
+- 全项目禁止 `.ConfigureAwait(false)`；
+- 日志异常始终作为第一个参数且必须带定位键（`GuildId` / `CaseId` / `UserId` / `ThreadId`）；
+- 所有 Discord REST 调用一律走 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig`；
+- 所有持久化落盘（`DocumentStore<T>`）遵守「锁内构文档 + `Set`、锁外 `FlushAsync`」；
+- 所有组件/模态交互均标注 `ignoreGroupNames: true` 并做 `RuleEngine` 二次鉴权；
+- `appsettings.json` 不入库，仅维护 `appsettings.template.json`；
+- 优雅停机顺序：停止接收 Gateway 事件 → 排空 Triage / Enforcement 在途任务 → 刷新持久化（CaseStore / Ledger / MessageCache / GhostTracker）→ 停止 Discord 客户端 → 释放私有 DI 容器。
+
+---
+
+## 5. 分阶段实施路线
+
+1. **Phase 1 — `Lunarium.Bot.AI` Agent 扩展与测试**
+   - 实现 `IAiAgentRunner`、`DeepSeekResponsesTransport`、`DeepSeekAgentRunner` 与 `ResponsesWireModels` 扩展；
+   - 补全 `tests/` 单元测试（多轮工具调用、思考模式 `reasoning` 回传、工具异常自恢复、超过 `MaxTurns` 的 `tool_choice="none"` 强制收口、前缀结构校验），确认 `Lunarium.Bot.Ticket` 编译零回归。
+2. **Phase 2 — `Lunarium.Bot.Moderation` 检测与缓存核心**
+   - 搭建项目骨架、`ConfigModel`、`MessageAnalyzer`、`ForumMessageCache`、`GhostBumpTracker`、`RuleDetectionEngine`；
+   - 编写覆盖全边界的单元测试（非 GIF 附件/转发豁免、Klipy/Tenor GIF、纯贴纸 `StrictKey`、2 分钟连发回溯撤销、10 分钟冷场自顶、30m 删帖 + 10m 补发豁免、Pending 单合并去重）。
+3. **Phase 3 — AI 预审、账本与幂等执行器**
+   - 实现 4 个纯缓存工具、`ModerationTriageService`、`ViolationLedgerService`（7 天清零 & 撤销重算）、`ArchiveRpcClient`、`ModerationCaseStore` 与 `EnforcementExecutor`；
+   - 端到端冒烟验证：AI 降级、`PartialFailed` 复用同一 `SequenceId` 幂等重试、对接真实 `ArchiveRpcServer` 联调。
+4. **Phase 4 — 卡片流转、按钮/Modal 交互与 `/风控` 命令**
+   - 实现 `ModerationCardBuilder` / `ModerationModalBuilder`、`ModerationButtonModule`、`ModerationCommands` 与 `ModerationBot` 生命周期；
+   - 接入 `Lunarium.Bot.slnx`（如确认），全量 `0 Warning / 0 Error` 编译 + 测试全绿。

@@ -1,0 +1,629 @@
+using System.Text;
+using Discord;
+using Lunarium.Bot.Framework;
+using Lunarium.Bot.Framework.Interaction;
+using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Model;
+
+namespace Lunarium.Bot.Moderation.Component;
+
+/// <summary>
+/// 风控全套 Discord Components V2 卡片构建器：
+/// 审批卡片（含状态流转与操作日志）、AI 放行灰卡（含捞回按钮）、日志状态卡、
+/// 完整证据详情卡、第 1 档 DM 提醒卡、对外严格脱敏处罚公示卡及 /风控 查询卡。
+/// </summary>
+public static class ModerationCardBuilder
+{
+    public const string Scope = "mod";
+    public const string ActionApprove = "approve";
+    public const string ActionCustom = "custom";
+    public const string ActionDismiss = "dismiss";
+    public const string ActionEvidence = "evidence";
+    public const string ActionReopen = "reopen";
+    public const string ActionRetry = "retry";
+    public const string ActionResolve = "resolve";
+    public const string ActionCustomSubmit = "custom_submit";
+
+    /// <summary>管理审批频道卡片（按单据状态原地流转）。</summary>
+    public static MessageComponent BuildReviewCard(
+        ModerationCase modCase,
+        UserViolationStatus? currentUserStatus)
+    {
+        var recommendedTier = currentUserStatus?.RecommendedTier ?? 1;
+        var activeCount = currentUserStatus?.ActiveStreakCount ?? 0;
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(ResolveColor(modCase.Status));
+            container.WithTextDisplay($"## 🛡️ 论坛风控审计 | {modCase}");
+            container.WithSeparator();
+            container.WithTextDisplay(BuildHeaderBlock(modCase, activeCount, recommendedTier, currentUserStatus));
+            container.WithSeparator();
+            container.WithTextDisplay(BuildEvidencePreviewBlock(modCase));
+
+            if (modCase.Triage is not null)
+            {
+                container.WithSeparator();
+                container.WithTextDisplay(BuildTriageBlock(modCase.Triage));
+            }
+
+            if (modCase.Execution is not null)
+            {
+                container.WithSeparator();
+                container.WithTextDisplay(BuildExecutionResultBlock(modCase.Execution));
+            }
+
+            if (modCase.OperationLogs.Count > 0)
+            {
+                container.WithSeparator();
+                container.WithTextDisplay(BuildOperationLogBlock(modCase.OperationLogs));
+            }
+
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {modCase.GuildId} | 最后更新: <t:{modCase.LastUpdatedAt.ToUnixTimeSeconds()}:R>");
+
+            AppendActionButtons(container, modCase, recommendedTier);
+        }).Build();
+    }
+
+    /// <summary>AI 判放行后发往审计日志频道的灰卡（支持人工捞回转审）。</summary>
+    public static MessageComponent BuildAiDismissedLogCard(ModerationCase modCase, ulong? reopenedByActorId = null)
+    {
+        var isReopened = reopenedByActorId is not null || modCase.Status != ModerationCaseStatus.DismissedByAi;
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(isReopened ? Color.Blue : Color.LightGrey);
+            container.WithTextDisplay($"## 🛡️ 风控审计记录 | {modCase}");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### {(isReopened ? "⬆️ 已人工捞回转审" : "⚪ AI 预审放行（未推送待审）")}
+            - 用户: <@{modCase.TargetUserId}> ({Flatten(modCase.TargetDisplayName, 40)})
+            - 身份: {(modCase.IsOpViolation ? "OP（帖子作者）" : "非 OP（回帖用户）")}
+            - 触发规则: {FormatRules(modCase.TriggeredRules)}
+            - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 6)}
+            """);
+
+            if (modCase.Triage is { } triage)
+            {
+                container.WithSeparator();
+                container.WithTextDisplay($"""
+                ### 🤖 AI 放行依据（置信度：{triage.Confidence}）
+                > {Flatten(triage.Summary, 300)}
+                -# 调查轨迹: {Flatten(triage.ToolTraceSummary ?? "无", 200)}
+                """);
+            }
+
+            if (reopenedByActorId is { } actor)
+            {
+                container.WithSeparator();
+                container.WithTextDisplay($"- 已由 {FormatActor(actor)} 转入管理审批频道处理");
+            }
+
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {modCase.GuildId} | 记录时间: <t:{modCase.LastUpdatedAt.ToUnixTimeSeconds()}:R>");
+
+            container.WithActionRow(row =>
+            {
+                if (!isReopened)
+                {
+                    row.WithButton(
+                        label: "⬆️ 人工捞回转审",
+                        customId: CustomId.CreateIdString(Scope, ActionReopen, modCase.CaseId.ToString()),
+                        style: ButtonStyle.Primary);
+                }
+
+                row.WithButton(
+                    label: "🔍 完整证据",
+                    customId: CustomId.CreateIdString(Scope, ActionEvidence, modCase.CaseId.ToString()),
+                    style: ButtonStyle.Secondary);
+            });
+        }).Build();
+    }
+
+    /// <summary>独立日志频道中的风控状态追踪卡（随单据状态原地刷新）。</summary>
+    public static MessageComponent BuildAuditStatusCard(ModerationCase modCase)
+    {
+        var lastLog = modCase.OperationLogs.LastOrDefault();
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(ResolveColor(modCase.Status));
+            container.WithTextDisplay($"## 🛡️ 风控状态记录 | {modCase}");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### {FormatStatusLabel(modCase.Status)}
+            - 用户: <@{modCase.TargetUserId}>
+            - 规则: {FormatRules(modCase.TriggeredRules)}
+            - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 6)}
+            - 来源: {(modCase.Source == ModerationCaseSource.ManualCommand ? "管理手动处罚" : "自动检测 + 审单")}
+            {(modCase.Execution is { } exec ? $"- 生效档位: 第 {exec.AppliedTier} 档（账本 {(exec.LedgerRecordId is { } rid ? ViolationRecord.FormatId(rid) : "未记账")}）" : string.Empty)}
+            {(lastLog is not null ? $"- 最新操作: {FormatActor(lastLog.ActorId)} · {lastLog.Action}（{Flatten(lastLog.Detail, 120)}）" : string.Empty)}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {modCase.GuildId} | 更新于 <t:{modCase.LastUpdatedAt.ToUnixTimeSeconds()}:R>");
+            container.WithActionRow(row =>
+            {
+                row.WithButton(
+                    label: "🔍 完整证据",
+                    customId: CustomId.CreateIdString(Scope, ActionEvidence, modCase.CaseId.ToString()),
+                    style: ButtonStyle.Secondary);
+            });
+        }).Build();
+    }
+
+    /// <summary>ephemeral 完整证据详情卡（供管理员核查原文快照、删除存活秒数与 AI 工具轨迹）。</summary>
+    public static MessageComponent BuildEvidenceDetailCard(ModerationCase modCase)
+    {
+        const int maxChars = 3400;
+        var sb = new StringBuilder();
+
+        sb.AppendLine($"**涉事帖子（{modCase.InvolvedThreadIds.Count}）**：{FormatThreadMentions(modCase.InvolvedThreadIds, 15)}");
+        sb.AppendLine();
+
+        var shown = 0;
+        foreach (var ev in modCase.EvidenceSnapshots)
+        {
+            if (shown >= 15)
+            {
+                break;
+            }
+
+            var text = string.IsNullOrWhiteSpace(ev.Content)
+                ? (ev.MediaSummary is not null ? $"[{ev.MediaSummary}]" : "[空文本]")
+                : Flatten(ev.Content, 140);
+            if (ev.MediaSummary is not null && !string.IsNullOrWhiteSpace(ev.Content))
+            {
+                text += $" [{ev.MediaSummary}]";
+            }
+
+            var delInfo = ev.DeletedAt is not null
+                ? $" · 🗑️发后{ev.LifeSeconds ?? 0}s删({ev.DeleteActorKind})"
+                : string.Empty;
+
+            var jumpUrl = $"https://discord.com/channels/{modCase.GuildId}/{ev.ThreadId}/{ev.MessageId}";
+            var line = $"- <t:{ev.CreatedAt.ToUnixTimeSeconds()}:T> <#{ev.ThreadId}> [跳转]({jumpUrl}){delInfo}\n  > {text}\n";
+
+            if (sb.Length + line.Length > maxChars - 350)
+            {
+                break;
+            }
+
+            sb.Append(line);
+            shown++;
+        }
+
+        if (modCase.EvidenceSnapshots.Count > shown)
+        {
+            sb.AppendLine($"-# 其余 {modCase.EvidenceSnapshots.Count - shown} 条证据已省略");
+        }
+
+        if (modCase.Triage is { } triage)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"**AI 调查轨迹**：{Flatten(triage.ToolTraceSummary ?? "无", 240)}");
+            if (!string.IsNullOrWhiteSpace(triage.TokenSummary))
+            {
+                sb.AppendLine($"-# Token: {triage.TokenSummary} | 轮次: {triage.TurnsUsed}");
+            }
+        }
+
+        var body = sb.ToString();
+        if (body.Length > maxChars)
+        {
+            body = body[..maxChars];
+        }
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(ResolveColor(modCase.Status));
+            container.WithTextDisplay($"### 🔍 完整证据 | {modCase}");
+            container.WithSeparator();
+            container.WithTextDisplay(body);
+        }).Build();
+    }
+
+    /// <summary>发往用户的第 1 档 DM 提醒卡（以系统名义发送，不暴露任何管理员信息）。</summary>
+    public static MessageComponent BuildDmReminderCard(DmReminderPayload payload)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"你在论坛中的近期发言触发了社区秩序规则：**{payload.PrimaryRule.DescribeForPublicity()}**。");
+        sb.AppendLine($"- 说明: {Flatten(payload.Reason, 240)}");
+        sb.AppendLine("- 本次处理: **提醒 + 记入违规记录**（第 1 次）");
+
+        if (!string.IsNullOrWhiteSpace(payload.ThreadPenaltySummary))
+        {
+            sb.AppendLine($"- 涉事帖子处理: {payload.ThreadPenaltySummary}");
+        }
+
+        sb.AppendLine($"- 升级提示: {payload.NextEscalationHint}");
+        sb.AppendLine($"- 清零机制: 自本次记录起连续 {payload.CleanResetDays} 天无新违规，违规次数将自动清零。");
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(Color.Gold);
+            container.WithTextDisplay("### 📌 论坛秩序提醒");
+            container.WithSeparator();
+            container.WithTextDisplay(sb.ToString());
+            container.WithSeparator();
+            container.WithTextDisplay("-# 本消息由社区风控系统自动发送；如有异议请通过社区工单申诉。");
+        }).Build();
+    }
+
+    /// <summary>
+    /// 对外处罚公示卡片（严格信息保护）：
+    /// 严禁包含任何管理员/操作人、内部单号、AI 调查过程及具体涉事帖子链接。
+    /// </summary>
+    public static MessageComponent BuildPublicityCard(PublicityPayload payload)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"- 处理对象: <@{payload.UserId}>");
+        sb.AppendLine($"- 违规类型: {payload.PrimaryRule.DescribeForPublicity()}");
+
+        var penalties = new List<string>(2);
+        if (payload.TimeoutMinutes is { } timeoutMins)
+        {
+            penalties.Add($"禁言 {PunishmentTierTable.FormatMinutes(timeoutMins)}");
+        }
+
+        if (payload.ThreadAction != ThreadEnforcementAction.None && payload.AffectedThreadCount > 0)
+        {
+            penalties.Add(
+                $"涉事帖子（{payload.AffectedThreadCount} 个）已{PunishmentTierTable.FormatThreadAction(payload.ThreadAction)} {PunishmentTierTable.FormatDurationOrPermanent(payload.ThreadDurationMinutes)}");
+        }
+
+        sb.AppendLine($"- 处罚措施: {(penalties.Count == 0 ? "违规记录" : string.Join("；", penalties))}");
+        sb.AppendLine($"- 累计情况: 当前周期内第 {payload.ActiveStreakCount} 次违规（{payload.NextEscalationHint}）");
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(Color.Orange);
+            container.WithTextDisplay("### 📢 论坛秩序处罚公示");
+            container.WithSeparator();
+            container.WithTextDisplay(sb.ToString());
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 连续 {payload.CleanResetDays} 天无新违规后违规次数自动清零。");
+        }).Build();
+    }
+
+    /// <summary><c>/风控 查询</c> 展示卡片。</summary>
+    public static MessageComponent BuildUserQueryCard(
+        string guildName,
+        ulong userId,
+        UserViolationStatus status,
+        int cleanResetDays)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"- 目标用户: <@{userId}>");
+        sb.AppendLine($"- 当前有效违规次数: **{status.ActiveStreakCount} 次**（下次推荐按 **第 {status.RecommendedTier} 档** 处理）");
+
+        if (status.LastEffectiveTier is { } lastTier && lastTier > status.ActiveStreakCount)
+        {
+            sb.AppendLine($"- 跳级记录: 最近一次生效处罚曾跳级至 **第 {lastTier} 档**");
+        }
+
+        sb.AppendLine(status.ResetsAt is { } resetsAt
+            ? $"- 预计自动清零: <t:{resetsAt.ToUnixTimeSeconds()}:F>（<t:{resetsAt.ToUnixTimeSeconds()}:R>，连续 {cleanResetDays} 天无新违规）"
+            : "- 预计自动清零: 当前无活跃违规计数");
+
+        if (status.LastManualReset is { } manualReset)
+        {
+            sb.AppendLine($"- 最近手工清零: <t:{manualReset.ResetAt.ToUnixTimeSeconds()}:R> by {FormatActor(manualReset.ActorId)}（{Flatten(manualReset.Reason, 80)}）");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("**近期记录（最多 10 条）**：");
+
+        if (status.RecentRecords.Count == 0)
+        {
+            sb.AppendLine("暂无违规记录");
+        }
+        else
+        {
+            foreach (var r in status.RecentRecords)
+            {
+                var revokedTag = r.IsRevoked ? " ~~[已撤销]~~" : string.Empty;
+                var caseTag = r.CaseId is { } cid ? $" ({ModerationCase.FormatId(cid)})" : string.Empty;
+                var timeoutTag = r.TimeoutMinutes is { } m ? $"禁言{PunishmentTierTable.FormatMinutes(m)}" : "仅提醒";
+                var threadTag = string.IsNullOrWhiteSpace(r.ThreadActionsSummary) ? string.Empty : $" + {r.ThreadActionsSummary}";
+                sb.AppendLine(
+                    $"- `{ViolationRecord.FormatId(r.RecordId)}`{caseTag} <t:{r.ExecutedAt.ToUnixTimeSeconds()}:d> | 第{r.EffectiveTier}档 ({timeoutTag}{threadTag}) | {Flatten(r.Reason, 60)}{revokedTag}");
+            }
+        }
+
+        var body = sb.ToString();
+        if (body.Length > 3600)
+        {
+            body = body[..3600];
+        }
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(Color.Blue);
+            container.WithTextDisplay($"### 📋 风控档案 | {guildName}");
+            container.WithSeparator();
+            container.WithTextDisplay(body);
+        }).Build();
+    }
+
+    private static string BuildHeaderBlock(
+        ModerationCase modCase,
+        int activeCount,
+        int recommendedTier,
+        UserViolationStatus? status)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"### {FormatStatusLabel(modCase.Status)}");
+        sb.AppendLine($"- 嫌疑用户: <@{modCase.TargetUserId}> ({Flatten(modCase.TargetDisplayName, 40)})");
+        sb.AppendLine($"- 身份类型: {(modCase.IsOpViolation ? "OP（帖子作者）" : "非 OP（回帖用户）")}");
+        sb.AppendLine($"- 触发规则: {FormatRules(modCase.TriggeredRules)}");
+        sb.AppendLine($"- 涉事帖子（{modCase.InvolvedThreadIds.Count}）: {FormatThreadMentions(modCase.InvolvedThreadIds, 6)}");
+
+        if (modCase.Status == ModerationCaseStatus.PendingReview)
+        {
+            var spec = PunishmentTierTable.GetSpec(recommendedTier);
+            var userAction = spec.TimeoutMinutes is { } mins ? $"禁言 {PunishmentTierTable.FormatMinutes(mins)}" : "DM 提醒 + 记账";
+            var opExtra = modCase.IsOpViolation
+                ? $" + 涉事帖 {PunishmentTierTable.FormatThreadAction(spec.OpThreadAction)} {PunishmentTierTable.FormatDurationOrPermanent(spec.OpThreadDurationMinutes)}"
+                : string.Empty;
+
+            sb.AppendLine($"- 历史有效违规: **{activeCount} 次** → 建议 **第 {recommendedTier} 档**（{userAction}{opExtra}）");
+            if (status?.LastEffectiveTier is { } lastTier && lastTier > activeCount)
+            {
+                sb.AppendLine($"- ⚠️ 该用户本周期曾被跳级处罚至第 {lastTier} 档");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string BuildEvidencePreviewBlock(ModerationCase modCase)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"### 📝 证据摘要（共 {modCase.EvidenceSnapshots.Count} 条）");
+        sb.AppendLine($"- 触发概述: {Flatten(modCase.TriggerSummary, 220)}");
+
+        foreach (var ev in modCase.EvidenceSnapshots.Take(4))
+        {
+            var snippet = string.IsNullOrWhiteSpace(ev.Content)
+                ? (ev.MediaSummary is not null ? $"[{ev.MediaSummary}]" : "[空]")
+                : Flatten(ev.Content, 70);
+            var del = ev.DeletedAt is not null ? $" (🗑️{ev.LifeSeconds ?? 0}s删/{ev.DeleteActorKind})" : string.Empty;
+            sb.AppendLine($"> <#{ev.ThreadId}> <t:{ev.CreatedAt.ToUnixTimeSeconds()}:T>{del}: {snippet}");
+        }
+
+        if (modCase.EvidenceSnapshots.Count > 4)
+        {
+            sb.AppendLine($"-# 还有 {modCase.EvidenceSnapshots.Count - 4} 条证据，请点「🔍 完整证据」查看");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string BuildTriageBlock(TriageSnapshot triage)
+    {
+        if (triage.AiFallback)
+        {
+            return $"""
+            ### 🤖 AI 预审：⚠️ 已降级转人工
+            > {Flatten(triage.FallbackReason ?? "AI 预审不可用", 220)}
+            """;
+        }
+
+        var sb = new StringBuilder();
+        var badge = triage.EscalatedDueToLowConfidence
+            ? "⚠️ 低置信度强制转审"
+            : $"置信度 {triage.Confidence}";
+        sb.AppendLine($"### 🤖 AI 预审意见（{badge}）");
+        sb.AppendLine($"> {Flatten(triage.Summary, 300)}");
+
+        if (triage.AntiEvasionSuspected)
+        {
+            sb.AppendLine($"- 🚨 **疑似反规避**：{Flatten(triage.AntiEvasionNote ?? "建议管理员核查是否跳级处罚", 180)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(triage.ToolTraceSummary))
+        {
+            sb.AppendLine($"-# 调查轨迹: {Flatten(triage.ToolTraceSummary, 180)}");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string BuildExecutionResultBlock(CaseExecutionState exec)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"### ⚖️ 执行详情（第 {exec.AppliedTier} 档）");
+        sb.AppendLine($"- 原因: {Flatten(exec.EffectiveReason, 200)}");
+
+        if (!string.IsNullOrWhiteSpace(exec.CustomOverrideNote))
+        {
+            sb.AppendLine($"- 自定义覆盖: {exec.CustomOverrideNote}");
+        }
+
+        sb.AppendLine($"- 用户侧: {FormatStepBadge(exec.UserStep.Status)} {exec.UserStep.Detail ?? "待执行"}");
+
+        if (exec.UserStep.DmFailed)
+        {
+            sb.AppendLine("- ⚠️ **DM 提醒发送失败**（未发送公开回退提醒，仅记账留痕）");
+        }
+
+        if (exec.AppliedTier >= 6)
+        {
+            sb.AppendLine("- 🚨 **第 6 档人工复核提醒**：请管理组评估是否取消发帖权限、累加时长或封禁");
+        }
+
+        if (exec.ThreadSteps.Count > 0)
+        {
+            sb.AppendLine($"- 涉事帖 Archive RPC（{exec.ThreadSteps.Count} 帖）：");
+            foreach (var step in exec.ThreadSteps.Take(8))
+            {
+                sb.AppendLine($"  - <#{step.ThreadId}> {FormatStepBadge(step.Status)} {Flatten(step.Detail ?? "待执行", 120)}");
+            }
+
+            if (exec.ThreadSteps.Count > 8)
+            {
+                sb.AppendLine($"  - -# 其余 {exec.ThreadSteps.Count - 8} 帖请点「完整证据」查看");
+            }
+        }
+
+        sb.AppendLine($"- 违规账本: {(exec.LedgerRecordId is { } rid ? $"`{ViolationRecord.FormatId(rid)}`" : "未写入")}");
+
+        if (exec.PublicitySent)
+        {
+            sb.AppendLine("- 处罚公示: ✅ 已发送脱敏公示");
+        }
+        else if (!string.IsNullOrWhiteSpace(exec.PublicityError))
+        {
+            sb.AppendLine($"- 处罚公示: ❌ {Flatten(exec.PublicityError, 120)}");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string BuildOperationLogBlock(IReadOnlyList<CaseOperationLog> logs)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("### 📜 操作记录");
+        foreach (var log in logs.TakeLast(6))
+        {
+            sb.AppendLine($"- <t:{log.Timestamp.ToUnixTimeSeconds()}:T> {FormatActor(log.ActorId)} · **{log.Action}**：{Flatten(log.Detail, 120)}");
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendActionButtons(
+        ContainerBuilder container,
+        ModerationCase modCase,
+        int recommendedTier)
+    {
+        var idText = modCase.CaseId.ToString();
+
+        switch (modCase.Status)
+        {
+            case ModerationCaseStatus.PendingReview:
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: $"按建议执行（第 {recommendedTier} 档）",
+                        customId: CustomId.CreateIdString(Scope, ActionApprove, idText),
+                        style: ButtonStyle.Success,
+                        emote: new Emoji("✅"));
+                    row.WithButton(
+                        label: "自定义 / 跳级",
+                        customId: CustomId.CreateIdString(Scope, ActionCustom, idText),
+                        style: ButtonStyle.Primary,
+                        emote: new Emoji("⚙️"));
+                    row.WithButton(
+                        label: "误报忽略",
+                        customId: CustomId.CreateIdString(Scope, ActionDismiss, idText),
+                        style: ButtonStyle.Danger,
+                        emote: new Emoji("❌"));
+                    row.WithButton(
+                        label: "完整证据",
+                        customId: CustomId.CreateIdString(Scope, ActionEvidence, idText),
+                        style: ButtonStyle.Secondary,
+                        emote: new Emoji("🔍"));
+                });
+                break;
+
+            case ModerationCaseStatus.PartialFailed:
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "重试失败步骤",
+                        customId: CustomId.CreateIdString(Scope, ActionRetry, idText),
+                        style: ButtonStyle.Primary,
+                        emote: new Emoji("🔄"));
+                    row.WithButton(
+                        label: "标记人工接管结案",
+                        customId: CustomId.CreateIdString(Scope, ActionResolve, idText),
+                        style: ButtonStyle.Success,
+                        emote: new Emoji("✅"));
+                    row.WithButton(
+                        label: "完整证据",
+                        customId: CustomId.CreateIdString(Scope, ActionEvidence, idText),
+                        style: ButtonStyle.Secondary,
+                        emote: new Emoji("🔍"));
+                });
+                break;
+
+            case ModerationCaseStatus.Executed:
+            case ModerationCaseStatus.DismissedByStaff:
+            case ModerationCaseStatus.Revoked:
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "完整证据",
+                        customId: CustomId.CreateIdString(Scope, ActionEvidence, idText),
+                        style: ButtonStyle.Secondary,
+                        emote: new Emoji("🔍"));
+                });
+                break;
+        }
+    }
+
+    private static Color ResolveColor(ModerationCaseStatus status) => status switch
+    {
+        ModerationCaseStatus.PendingReview => Color.Blue,
+        ModerationCaseStatus.Executing => Color.Teal,
+        ModerationCaseStatus.Executed => Color.Green,
+        ModerationCaseStatus.PartialFailed => Color.Orange,
+        ModerationCaseStatus.DismissedByAi => Color.LightGrey,
+        ModerationCaseStatus.DismissedByStaff => Color.DarkerGrey,
+        ModerationCaseStatus.Revoked => Color.Gold,
+        _ => Color.Default,
+    };
+
+    private static string FormatStatusLabel(ModerationCaseStatus status) => status switch
+    {
+        ModerationCaseStatus.PendingReview => "🔵 待人工审批",
+        ModerationCaseStatus.Executing => "⏳ 正在执行处罚",
+        ModerationCaseStatus.Executed => "✅ 已执行结案",
+        ModerationCaseStatus.PartialFailed => "🟠 部分步骤失败（待重试）",
+        ModerationCaseStatus.DismissedByAi => "⚪ AI 预审放行",
+        ModerationCaseStatus.DismissedByStaff => "⛔ 已判定误报忽略",
+        ModerationCaseStatus.Revoked => "↩️ 已撤销回滚",
+        _ => status.ToString(),
+    };
+
+    private static string FormatStepBadge(ExecutionStepStatus status) => status switch
+    {
+        ExecutionStepStatus.Succeeded => "✅",
+        ExecutionStepStatus.SucceededWithWarning => "⚠️",
+        ExecutionStepStatus.Failed => "❌",
+        ExecutionStepStatus.Skipped => "⏭️",
+        _ => "⏳",
+    };
+
+    private static string FormatRules(IReadOnlyList<ModerationRuleKind> rules) =>
+        rules.Count == 0
+            ? "未标注"
+            : string.Join("、", rules.Distinct().Select(r => r.DescribeForStaff()));
+
+    private static string FormatThreadMentions(IReadOnlyList<ulong> threadIds, int maxShow)
+    {
+        if (threadIds.Count == 0)
+        {
+            return "无";
+        }
+
+        var shown = threadIds.Take(maxShow).Select(id => $"<#{id}>");
+        var text = string.Join(" ", shown);
+        return threadIds.Count > maxShow ? $"{text} 等共 {threadIds.Count} 帖" : text;
+    }
+
+    private static string FormatActor(ulong actorId) => actorId == 0 ? "系统/AI" : $"<@{actorId}>";
+
+    private static string Flatten(string text, int maxLength)
+    {
+        var single = (text ?? string.Empty).ReplaceLineEndings(" ").Trim();
+        if (single.Length == 0)
+        {
+            return "（空）";
+        }
+
+        return single.Length <= maxLength ? single : single[..maxLength] + "…";
+    }
+}

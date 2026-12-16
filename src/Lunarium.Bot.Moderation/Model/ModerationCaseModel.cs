@@ -1,0 +1,280 @@
+using System.Text.Json.Serialization;
+
+namespace Lunarium.Bot.Moderation.Model;
+
+[JsonConverter(typeof(JsonStringEnumConverter<ModerationCaseStatus>))]
+public enum ModerationCaseStatus
+{
+    /// <summary>AI 预审判定放行（灰色，仅记入日志频道，支持人工捞回转审）。</summary>
+    DismissedByAi,
+
+    /// <summary>等待管理员在审批频道点按钮处理。</summary>
+    PendingReview,
+
+    /// <summary>正在执行处罚步骤（防并发双击过渡态）。</summary>
+    Executing,
+
+    /// <summary>全部执行步骤已完成（终态）。</summary>
+    Executed,
+
+    /// <summary>部分步骤失败（橙色，支持复用同一 SequenceId 重试失败步骤）。</summary>
+    PartialFailed,
+
+    /// <summary>管理员判定误报/忽略（终态）。</summary>
+    DismissedByStaff,
+
+    /// <summary>已通过 /风控 撤销 回滚（终态）。</summary>
+    Revoked,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<ModerationCaseSource>))]
+public enum ModerationCaseSource
+{
+    AutoDetected,
+    ManualCommand,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<ExecutionStepStatus>))]
+public enum ExecutionStepStatus
+{
+    Pending,
+    Succeeded,
+    SucceededWithWarning,
+    Failed,
+    Skipped,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<TriageDecision>))]
+public enum TriageDecision
+{
+    Escalate,
+    Dismiss,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<TriageConfidence>))]
+public enum TriageConfidence
+{
+    High,
+    Medium,
+    Low,
+}
+
+/// <summary>证据消息快照（落盘保存，即使后续原消息被删仍可查阅）。</summary>
+public sealed class EvidenceSnapshot
+{
+    public ulong MessageId { get; init; }
+    public ulong ThreadId { get; init; }
+    public ulong AuthorId { get; init; }
+    public string AuthorDisplayName { get; init; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; init; }
+    public string Content { get; init; } = string.Empty;
+    public string? MediaSummary { get; init; }
+    public DateTimeOffset? DeletedAt { get; init; }
+    public int? LifeSeconds { get; init; }
+    public DeleteActorKind DeleteActorKind { get; init; } = DeleteActorKind.Unknown;
+
+    public EvidenceSnapshot Clone() => new()
+    {
+        MessageId = MessageId,
+        ThreadId = ThreadId,
+        AuthorId = AuthorId,
+        AuthorDisplayName = AuthorDisplayName,
+        CreatedAt = CreatedAt,
+        Content = Content,
+        MediaSummary = MediaSummary,
+        DeletedAt = DeletedAt,
+        LifeSeconds = LifeSeconds,
+        DeleteActorKind = DeleteActorKind,
+    };
+}
+
+/// <summary>AI 预审结果快照。</summary>
+public sealed class TriageSnapshot
+{
+    public TriageDecision Decision { get; init; }
+    public TriageConfidence Confidence { get; init; }
+    public string Summary { get; init; } = string.Empty;
+    public bool AntiEvasionSuspected { get; init; }
+    public string? AntiEvasionNote { get; init; }
+    public bool AiFallback { get; init; }
+    public string? FallbackReason { get; init; }
+    public bool EscalatedDueToLowConfidence { get; init; }
+    public int TurnsUsed { get; init; }
+    public string? ToolTraceSummary { get; init; }
+    public string? TokenSummary { get; init; }
+    public DateTimeOffset CompletedAt { get; init; }
+
+    public TriageSnapshot Clone() => new()
+    {
+        Decision = Decision,
+        Confidence = Confidence,
+        Summary = Summary,
+        AntiEvasionSuspected = AntiEvasionSuspected,
+        AntiEvasionNote = AntiEvasionNote,
+        AiFallback = AiFallback,
+        FallbackReason = FallbackReason,
+        EscalatedDueToLowConfidence = EscalatedDueToLowConfidence,
+        TurnsUsed = TurnsUsed,
+        ToolTraceSummary = ToolTraceSummary,
+        TokenSummary = TokenSummary,
+        CompletedAt = CompletedAt,
+    };
+}
+
+/// <summary>用户侧动作步骤（第 1 档 DM 提醒 / 第 2~6 档禁言）。</summary>
+public sealed class UserExecutionStep
+{
+    public bool IsReminderOnly { get; set; }
+    public int? TimeoutMinutes { get; set; }
+    public DateTimeOffset? TimeoutUntil { get; set; }
+    public bool DmFailed { get; set; }
+    public ExecutionStepStatus Status { get; set; } = ExecutionStepStatus.Pending;
+    public string? Detail { get; set; }
+
+    public UserExecutionStep Clone() => new()
+    {
+        IsReminderOnly = IsReminderOnly,
+        TimeoutMinutes = TimeoutMinutes,
+        TimeoutUntil = TimeoutUntil,
+        DmFailed = DmFailed,
+        Status = Status,
+        Detail = Detail,
+    };
+}
+
+/// <summary>单条涉事帖子的 Archive RPC 执行步骤（固定确定性 SequenceId，支持断点重试）。</summary>
+public sealed class ThreadExecutionStep
+{
+    public ulong ThreadId { get; init; }
+    public ThreadEnforcementAction Action { get; set; }
+    /// <summary>null 表示永久优先归档或永久锁帖。</summary>
+    public int? DurationMinutes { get; set; }
+    public string SequenceId { get; init; } = string.Empty;
+    public ExecutionStepStatus Status { get; set; } = ExecutionStepStatus.Pending;
+    public string? Detail { get; set; }
+
+    public ThreadExecutionStep Clone() => new()
+    {
+        ThreadId = ThreadId,
+        Action = Action,
+        DurationMinutes = DurationMinutes,
+        SequenceId = SequenceId,
+        Status = Status,
+        Detail = Detail,
+    };
+}
+
+/// <summary>单据的执行计划与断点状态。</summary>
+public sealed class CaseExecutionState
+{
+    public int AppliedTier { get; set; }
+    public bool ApplyOpThreadPenalty { get; set; }
+    public string EffectiveReason { get; set; } = string.Empty;
+    public string? CustomOverrideNote { get; set; }
+    public UserExecutionStep UserStep { get; set; } = new();
+    public List<ThreadExecutionStep> ThreadSteps { get; set; } = [];
+    public int? LedgerRecordId { get; set; }
+    public bool PublicitySent { get; set; }
+    public string? PublicityError { get; set; }
+
+    public CaseExecutionState Clone() => new()
+    {
+        AppliedTier = AppliedTier,
+        ApplyOpThreadPenalty = ApplyOpThreadPenalty,
+        EffectiveReason = EffectiveReason,
+        CustomOverrideNote = CustomOverrideNote,
+        UserStep = UserStep.Clone(),
+        ThreadSteps = ThreadSteps.Select(s => s.Clone()).ToList(),
+        LedgerRecordId = LedgerRecordId,
+        PublicitySent = PublicitySent,
+        PublicityError = PublicityError,
+    };
+}
+
+/// <summary>单据全生命周期的操作审计日志条目。</summary>
+public sealed class CaseOperationLog
+{
+    public DateTimeOffset Timestamp { get; init; }
+    /// <summary>0 表示系统/AI 自动流转，非 0 表示管理员 Discord 用户 ID。</summary>
+    public ulong ActorId { get; init; }
+    public string Action { get; init; } = string.Empty;
+    public string Detail { get; init; } = string.Empty;
+
+    public CaseOperationLog Clone() => new()
+    {
+        Timestamp = Timestamp,
+        ActorId = ActorId,
+        Action = Action,
+        Detail = Detail,
+    };
+}
+
+/// <summary>持久化风控审计单据（类 TicketData，重启后旧卡片按钮依然可处理）。</summary>
+public sealed class ModerationCase
+{
+    public int CaseId { get; init; }
+    public ulong GuildId { get; init; }
+    public ulong TargetUserId { get; init; }
+    public string TargetDisplayName { get; init; } = string.Empty;
+    public bool IsOpViolation { get; set; }
+    public ModerationCaseSource Source { get; init; }
+    public ModerationCaseStatus Status { get; set; }
+
+    public DateTimeOffset CreatedAt { get; init; }
+    public DateTimeOffset LastUpdatedAt { get; set; }
+
+    public List<ModerationRuleKind> TriggeredRules { get; set; } = [];
+    public string TriggerSummary { get; set; } = string.Empty;
+    public List<ulong> InvolvedThreadIds { get; set; } = [];
+    public List<EvidenceSnapshot> EvidenceSnapshots { get; set; } = [];
+
+    public TriageSnapshot? Triage { get; set; }
+
+    // 频道与消息定位快照（防后续配置变更找不回旧卡片）
+    public ulong ReviewChannelId { get; set; }
+    public ulong ReviewMessageId { get; set; }
+    public ulong AuditLogChannelId { get; set; }
+    public ulong AuditLogMessageId { get; set; }
+    public ulong PublicityChannelId { get; set; }
+    public ulong PublicityMessageId { get; set; }
+
+    public CaseExecutionState? Execution { get; set; }
+    public List<CaseOperationLog> OperationLogs { get; set; } = [];
+
+    public static string FormatId(int caseId) => $"Mod-{caseId:D5}";
+
+    public override string ToString() => FormatId(CaseId);
+
+    public ModerationCase Clone() => new()
+    {
+        CaseId = CaseId,
+        GuildId = GuildId,
+        TargetUserId = TargetUserId,
+        TargetDisplayName = TargetDisplayName,
+        IsOpViolation = IsOpViolation,
+        Source = Source,
+        Status = Status,
+        CreatedAt = CreatedAt,
+        LastUpdatedAt = LastUpdatedAt,
+        TriggeredRules = [.. TriggeredRules],
+        TriggerSummary = TriggerSummary,
+        InvolvedThreadIds = [.. InvolvedThreadIds],
+        EvidenceSnapshots = EvidenceSnapshots.Select(e => e.Clone()).ToList(),
+        Triage = Triage?.Clone(),
+        ReviewChannelId = ReviewChannelId,
+        ReviewMessageId = ReviewMessageId,
+        AuditLogChannelId = AuditLogChannelId,
+        AuditLogMessageId = AuditLogMessageId,
+        PublicityChannelId = PublicityChannelId,
+        PublicityMessageId = PublicityMessageId,
+        Execution = Execution?.Clone(),
+        OperationLogs = OperationLogs.Select(l => l.Clone()).ToList(),
+    };
+}
+
+public sealed class ModerationCaseDocument
+{
+    public int SchemaVersion { get; set; } = 1;
+    public int NextCaseId { get; set; } = 1;
+    public List<ModerationCase> Cases { get; set; } = [];
+}

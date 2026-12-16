@@ -1,0 +1,1094 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Discord;
+using Discord.WebSocket;
+using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Moderation.Component;
+using Lunarium.Bot.Moderation.Detection;
+using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Moderation.Triage;
+using Lunarium.Logging;
+
+namespace Lunarium.Bot.Moderation.Workflow;
+
+/// <summary>
+/// 风控核心工作流协调器：串联消息采集、规则检测、防抖合并、异步 AI 预审队列、
+/// 幽灵顶帖定时巡检、卡片状态流转以及管理员按钮/命令处置。
+/// </summary>
+public sealed class ModerationWorkflowService : IAsyncDisposable
+{
+    private const int TriageWorkerCount = 3;
+    private static readonly TimeSpan AiDismissCooldown = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan GhostScanInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan CachePersistInterval = TimeSpan.FromMinutes(10);
+
+    private readonly ILogger _logger;
+    private readonly ConfigLoader<ModerationConfig> _configLoader;
+    private readonly ForumMessageCache _cache;
+    private readonly RuleDetectionEngine _ruleEngine;
+    private readonly GhostBumpTracker _ghostTracker;
+    private readonly ModerationTriageService _triageService;
+    private readonly ViolationLedgerService _ledger;
+    private readonly ModerationCaseStore _caseStore;
+    private readonly EnforcementExecutor _executor;
+    private readonly IDiscordEnforcementGateway _discordGateway;
+
+    private readonly Channel<DetectionTrigger> _triageChannel = Channel.CreateBounded<DetectionTrigger>(
+        new BoundedChannelOptions(512)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = false,
+            SingleWriter = false,
+        });
+
+    private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), byte> _inFlightTriage = new();
+    private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId, ModerationRuleKind Rule), DateTimeOffset> _dismissCooldowns = new();
+    private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), SemaphoreSlim> _userGates = new();
+
+    private CancellationTokenSource? _runCts;
+    private List<Task> _backgroundTasks = [];
+    private int _started;
+
+    public ModerationWorkflowService(
+        ILogger logger,
+        ConfigLoader<ModerationConfig> configLoader,
+        ForumMessageCache cache,
+        RuleDetectionEngine ruleEngine,
+        GhostBumpTracker ghostTracker,
+        ModerationTriageService triageService,
+        ViolationLedgerService ledger,
+        ModerationCaseStore caseStore,
+        EnforcementExecutor executor,
+        IDiscordEnforcementGateway discordGateway)
+    {
+        _logger = logger.ForContext("Moderation.Workflow");
+        _configLoader = configLoader;
+        _cache = cache;
+        _ruleEngine = ruleEngine;
+        _ghostTracker = ghostTracker;
+        _triageService = triageService;
+        _ledger = ledger;
+        _caseStore = caseStore;
+        _executor = executor;
+        _discordGateway = discordGateway;
+    }
+
+    public void Start()
+    {
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _runCts = new CancellationTokenSource();
+        var token = _runCts.Token;
+        var tasks = new List<Task>(TriageWorkerCount + 2);
+
+        for (var i = 0; i < TriageWorkerCount; i++)
+        {
+            var workerId = i + 1;
+            tasks.Add(Task.Run(() => RunTriageWorkerAsync(workerId, token), CancellationToken.None));
+        }
+
+        tasks.Add(Task.Run(() => RunGhostScanLoopAsync(token), CancellationToken.None));
+        tasks.Add(Task.Run(() => RunCacheMaintenanceLoopAsync(token), CancellationToken.None));
+        _backgroundTasks = tasks;
+
+        _logger.Info("风控工作流已启动: TriageWorkers={Workers}", TriageWorkerCount);
+    }
+
+    public async Task StopAsync()
+    {
+        if (Interlocked.Exchange(ref _started, 0) == 0)
+        {
+            return;
+        }
+
+        _triageChannel.Writer.TryComplete();
+        if (_runCts is not null)
+        {
+            await _runCts.CancelAsync();
+        }
+
+        if (_backgroundTasks.Count > 0)
+        {
+            try
+            {
+                await Task.WhenAll(_backgroundTasks).WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "停止风控后台任务时超时或异常");
+            }
+        }
+
+        _runCts?.Dispose();
+        _runCts = null;
+
+        await _cache.SaveAndFlushAsync(force: true);
+        _logger.Info("风控工作流已停止并完成缓存刷新");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync();
+    }
+
+    #region Gateway 事件入口
+
+    /// <summary>处理监控论坛帖内的新消息（绝不抛出阻断 Gateway）。</summary>
+    public async Task HandleMessageReceivedAsync(SocketMessage rawMessage)
+    {
+        try
+        {
+            if (rawMessage is not SocketUserMessage userMessage
+                || userMessage.Author.IsBot
+                || userMessage.Author.IsWebhook)
+            {
+                return;
+            }
+
+            if (userMessage.Channel is not SocketThreadChannel thread)
+            {
+                return;
+            }
+
+            var guild = thread.Guild;
+            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var guildConfig))
+            {
+                return;
+            }
+
+            var forumId = thread.ParentChannel?.Id ?? 0;
+            if (forumId == 0 || !guildConfig.MonitorForumChannelIds.Contains(forumId))
+            {
+                return;
+            }
+
+            if (IsExemptUser(userMessage.Author as SocketGuildUser, guildConfig))
+            {
+                return;
+            }
+
+            var ownerId = ((IThreadChannel)thread).OwnerId;
+            if (ownerId == 0)
+            {
+                var cachedMeta = _cache.GetThreadMeta(guild.Id, thread.Id);
+                ownerId = cachedMeta?.OwnerId ?? 0;
+                if (ownerId == 0)
+                {
+                    ownerId = await _discordGateway.FetchThreadOwnerIdAsync(thread.Id, CancellationToken.None);
+                }
+            }
+
+            var displayName = (userMessage.Author as SocketGuildUser)?.DisplayName
+                              ?? userMessage.Author.GlobalName
+                              ?? userMessage.Author.Username;
+
+            var threadMeta = new CachedThreadMeta
+            {
+                ThreadId = thread.Id,
+                GuildId = guild.Id,
+                ForumChannelId = forumId,
+                ForumName = thread.ParentChannel?.Name ?? string.Empty,
+                Title = thread.Name ?? string.Empty,
+                OwnerId = ownerId,
+                CreatedAt = thread.CreatedAt,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            };
+
+            var rawInput = MessageAnalyzer.FromDiscordMessage(
+                userMessage,
+                guild.Id,
+                forumId,
+                thread.Id,
+                displayName);
+
+            var analyzed = MessageAnalyzer.Analyze(rawInput, guildConfig.Thresholds.MinSubstantiveChars);
+            var recorded = _cache.RecordMessage(analyzed, threadMeta, guildConfig.Thresholds);
+
+            var trigger = _ruleEngine.EvaluateOnMessage(recorded, threadMeta, guildConfig.Thresholds);
+            if (trigger is not null)
+            {
+                EnqueueOrMergeTrigger(trigger);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "处理论坛消息检测异常: MessageId={MessageId}", rawMessage.Id);
+        }
+    }
+
+    /// <summary>处理消息删除事件，异步交由幽灵顶帖追踪器校验 Audit Log 并登记 10 分钟观察期。</summary>
+    public async Task HandleMessageDeletedAsync(
+        Cacheable<IMessage, ulong> cachedMessage,
+        Cacheable<IMessageChannel, ulong> cachedChannel)
+    {
+        try
+        {
+            var channel = cachedChannel.HasValue ? cachedChannel.Value : null;
+            if (channel is not SocketThreadChannel thread)
+            {
+                return;
+            }
+
+            var guildId = thread.Guild.Id;
+            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+            {
+                return;
+            }
+
+            var forumId = thread.ParentChannel?.Id ?? 0;
+            if (forumId == 0 || !guildConfig.MonitorForumChannelIds.Contains(forumId))
+            {
+                return;
+            }
+
+            var token = _runCts?.Token ?? CancellationToken.None;
+            // 不阻塞 Gateway：后台异步执行 1.5s Audit Log 延迟校验与登记。
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _ghostTracker.HandleMessageDeletedAsync(
+                        guildId,
+                        cachedMessage.Id,
+                        DateTimeOffset.UtcNow,
+                        guildConfig.Thresholds,
+                        token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "处理删帖幽灵顶帖追踪异常: GuildId={GuildId}, MessageId={MessageId}",
+                        guildId, cachedMessage.Id);
+                }
+            }, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "派发删帖事件失败: MessageId={MessageId}", cachedMessage.Id);
+        }
+    }
+
+    #endregion
+
+    #region 管理员审单与斜杠命令操作
+
+    /// <summary>管理员点击「✅ 按建议执行」。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> ApproveRecommendedAsync(
+        int caseId,
+        ulong actorId,
+        CancellationToken cancellationToken)
+    {
+        var modCase = _caseStore.GetCase(caseId);
+        if (modCase is null)
+        {
+            return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
+        }
+
+        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(modCase.GuildId, out var guildConfig))
+        {
+            return (false, "当前配置中已没有该服务器", modCase);
+        }
+
+        var status = _ledger.GetUserStatus(modCase.GuildId, modCase.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
+        var defaultReason = BuildDefaultEffectiveReason(modCase);
+
+        var result = await _executor.ExecuteCaseAsync(
+            caseId,
+            new CaseExecutionInput
+            {
+                Tier = status.RecommendedTier,
+                ApplyOpThreadPenalty = modCase.IsOpViolation,
+                EffectiveReason = defaultReason,
+                PublicityChannelId = guildConfig.PublicityChannelId,
+                CleanResetDays = guildConfig.Thresholds.CleanResetDays,
+            },
+            actorId,
+            cancellationToken);
+
+        if (result.Case is not null)
+        {
+            await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
+        }
+
+        return result;
+    }
+
+    /// <summary>管理员提交「⚙️ 自定义 / 跳级执行」Modal。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> ApproveCustomAsync(
+        int caseId,
+        ulong actorId,
+        int tier,
+        string? customReason,
+        int? customTimeoutMinutes,
+        bool disableTimeout,
+        ThreadEnforcementAction? customThreadAction,
+        int? customThreadDurationMinutes,
+        bool customThreadPermanent,
+        CancellationToken cancellationToken)
+    {
+        var modCase = _caseStore.GetCase(caseId);
+        if (modCase is null)
+        {
+            return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
+        }
+
+        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(modCase.GuildId, out var guildConfig))
+        {
+            return (false, "当前配置中已没有该服务器", modCase);
+        }
+
+        var effectiveReason = string.IsNullOrWhiteSpace(customReason)
+            ? BuildDefaultEffectiveReason(modCase)
+            : customReason.Trim();
+
+        var result = await _executor.ExecuteCaseAsync(
+            caseId,
+            new CaseExecutionInput
+            {
+                Tier = tier,
+                ApplyOpThreadPenalty = modCase.IsOpViolation,
+                EffectiveReason = effectiveReason,
+                CustomTimeoutMinutes = customTimeoutMinutes,
+                DisableTimeout = disableTimeout,
+                CustomThreadAction = customThreadAction,
+                CustomThreadDurationMinutes = customThreadDurationMinutes,
+                CustomThreadPermanent = customThreadPermanent,
+                PublicityChannelId = guildConfig.PublicityChannelId,
+                CleanResetDays = guildConfig.Thresholds.CleanResetDays,
+            },
+            actorId,
+            cancellationToken);
+
+        if (result.Case is not null)
+        {
+            await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
+        }
+
+        return result;
+    }
+
+    /// <summary>管理员点击「❌ 误报忽略」。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> DismissByStaffAsync(
+        int caseId,
+        ulong actorId,
+        CancellationToken cancellationToken)
+    {
+        using var caseLock = await _caseStore.AcquireCaseLockAsync(caseId, cancellationToken);
+        var current = _caseStore.GetCase(caseId);
+        if (current is null)
+        {
+            return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
+        }
+
+        if (current.Status != ModerationCaseStatus.PendingReview)
+        {
+            return (false, $"单据 {current} 当前状态为 {current.Status}，不可忽略", current);
+        }
+
+        var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
+        {
+            c.Status = ModerationCaseStatus.DismissedByStaff;
+            c.OperationLogs.Add(new CaseOperationLog
+            {
+                Timestamp = DateTimeOffset.UtcNow,
+                ActorId = actorId,
+                Action = "判定误报忽略",
+                Detail = "管理员人工复核后判定不构成违规，不计入账本",
+            });
+        }))!;
+
+        if (_configLoader.Value.DeployGuildConfig.TryGetValue(updated.GuildId, out var guildConfig))
+        {
+            await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
+        }
+
+        return (true, null, updated);
+    }
+
+    /// <summary>管理员点击 AI 放行灰卡上的「⬆️ 人工捞回转审」。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> ReopenAiDismissedAsync(
+        int caseId,
+        ulong actorId,
+        CancellationToken cancellationToken)
+    {
+        using var caseLock = await _caseStore.AcquireCaseLockAsync(caseId, cancellationToken);
+        var current = _caseStore.GetCase(caseId);
+        if (current is null)
+        {
+            return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
+        }
+
+        if (current.Status != ModerationCaseStatus.DismissedByAi)
+        {
+            return (false, $"单据 {current} 当前状态为 {current.Status}，无需重复捞回", current);
+        }
+
+        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(current.GuildId, out var guildConfig))
+        {
+            return (false, "当前配置中已没有该服务器", current);
+        }
+
+        var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
+        {
+            c.Status = ModerationCaseStatus.PendingReview;
+            c.ReviewChannelId = guildConfig.ReviewChannelId;
+            c.OperationLogs.Add(new CaseOperationLog
+            {
+                Timestamp = DateTimeOffset.UtcNow,
+                ActorId = actorId,
+                Action = "人工捞回转审",
+                Detail = "管理员将 AI 放行记录转为待人工审批单据",
+            });
+        }))!;
+
+        // 1. 向管理审批频道发送正式待审卡片
+        var userStatus = _ledger.GetUserStatus(updated.GuildId, updated.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
+        var reviewCard = ModerationCardBuilder.BuildReviewCard(updated, userStatus);
+        var (reviewMsgId, sendErr) = await _discordGateway.SendCardAsync(guildConfig.ReviewChannelId, reviewCard, cancellationToken);
+
+        if (reviewMsgId != 0)
+        {
+            updated = (await _caseStore.UpdateCaseAsync(caseId, c => c.ReviewMessageId = reviewMsgId))!;
+        }
+        else
+        {
+            _logger.Error("人工捞回发送待审卡片失败: Case={Case}, ChannelId={ChannelId}, Error={Error}",
+                updated, guildConfig.ReviewChannelId, sendErr ?? "unknown");
+        }
+
+        // 2. 原地把日志频道里的 AI 灰卡更新为「已人工捞回」
+        if (updated.AuditLogChannelId != 0 && updated.AuditLogMessageId != 0)
+        {
+            var refreshedGrey = ModerationCardBuilder.BuildAiDismissedLogCard(updated, reopenedByActorId: actorId);
+            await _discordGateway.EditCardAsync(updated.AuditLogChannelId, updated.AuditLogMessageId, refreshedGrey, cancellationToken);
+        }
+
+        return (true, null, updated);
+    }
+
+    /// <summary>管理员点击「🔄 重试失败步骤」。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> RetryFailedCaseAsync(
+        int caseId,
+        ulong actorId,
+        CancellationToken cancellationToken)
+    {
+        var result = await _executor.ExecuteCaseAsync(caseId, initialInput: null, actorId, cancellationToken);
+        if (result.Case is not null
+            && _configLoader.Value.DeployGuildConfig.TryGetValue(result.Case.GuildId, out var guildConfig))
+        {
+            await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
+        }
+
+        return result;
+    }
+
+    /// <summary>管理员点击「✅ 标记人工接管结案」。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> MarkManuallyResolvedAsync(
+        int caseId,
+        ulong actorId,
+        CancellationToken cancellationToken)
+    {
+        var result = await _executor.MarkManuallyResolvedAsync(caseId, actorId, cancellationToken);
+        if (result.Case is not null
+            && _configLoader.Value.DeployGuildConfig.TryGetValue(result.Case.GuildId, out var guildConfig))
+        {
+            await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
+        }
+
+        return result;
+    }
+
+    /// <summary><c>/风控 处罚</c>：创建手动处罚单据并立即走同一套幂等执行 + 脱敏公示 + 留痕链路。</summary>
+    public async Task<(bool Accepted, string? Error, ModerationCase? Case)> CreateAndExecuteManualCaseAsync(
+        ulong guildId,
+        ulong targetUserId,
+        string targetDisplayName,
+        ulong actorId,
+        int tier,
+        string reason,
+        IReadOnlyList<ulong> involvedThreadIds,
+        bool applyOpThreadPenalty,
+        int? customTimeoutMinutes,
+        bool disableTimeout,
+        ThreadEnforcementAction? customThreadAction,
+        int? customThreadDurationMinutes,
+        bool customThreadPermanent,
+        CancellationToken cancellationToken)
+    {
+        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+        {
+            return (false, "当前服务器尚未配置风控服务", null);
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var created = await _caseStore.CreateCaseAsync(id => new ModerationCase
+        {
+            CaseId = id,
+            GuildId = guildId,
+            TargetUserId = targetUserId,
+            TargetDisplayName = targetDisplayName,
+            IsOpViolation = applyOpThreadPenalty,
+            Source = ModerationCaseSource.ManualCommand,
+            Status = ModerationCaseStatus.PendingReview,
+            CreatedAt = now,
+            LastUpdatedAt = now,
+            TriggeredRules = [ModerationRuleKind.ManualAntiEvasion],
+            TriggerSummary = reason.Trim(),
+            InvolvedThreadIds = involvedThreadIds.Distinct().ToList(),
+            ReviewChannelId = guildConfig.ReviewChannelId,
+            AuditLogChannelId = guildConfig.AuditLogChannelId,
+            PublicityChannelId = guildConfig.PublicityChannelId,
+            OperationLogs =
+            [
+                new CaseOperationLog
+                {
+                    Timestamp = now,
+                    ActorId = actorId,
+                    Action = "发起手动处罚",
+                    Detail = $"通过 /风控 处罚 发起第 {tier} 档处罚",
+                },
+            ],
+        });
+
+        var result = await _executor.ExecuteCaseAsync(
+            created.CaseId,
+            new CaseExecutionInput
+            {
+                Tier = tier,
+                ApplyOpThreadPenalty = applyOpThreadPenalty,
+                EffectiveReason = reason.Trim(),
+                CustomTimeoutMinutes = customTimeoutMinutes,
+                DisableTimeout = disableTimeout,
+                CustomThreadAction = customThreadAction,
+                CustomThreadDurationMinutes = customThreadDurationMinutes,
+                CustomThreadPermanent = customThreadPermanent,
+                PublicityChannelId = guildConfig.PublicityChannelId,
+                CleanResetDays = guildConfig.Thresholds.CleanResetDays,
+            },
+            actorId,
+            cancellationToken);
+
+        if (result.Case is not null)
+        {
+            await PostOrSyncTerminalCardsAsync(result.Case, guildConfig, cancellationToken);
+        }
+
+        return result;
+    }
+
+    /// <summary><c>/风控 撤销</c>：软撤销账本记录、可选解除禁言、并原地把关联单据卡片流转到 Revoked。</summary>
+    public async Task<(bool Success, string? Error, ViolationRecord? Record, string? TimeoutNote)> RevokeRecordAsync(
+        ulong guildId,
+        int recordId,
+        ulong actorId,
+        string reason,
+        bool removeTimeout,
+        CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var (success, error, record) = await _ledger.RevokeRecordAsync(guildId, recordId, actorId, reason.Trim(), now);
+        if (!success || record is null)
+        {
+            return (false, error, record, null);
+        }
+
+        string? timeoutNote = null;
+        if (removeTimeout)
+        {
+            var (unmuted, unmuteErr) = await _discordGateway.RemoveTimeoutAsync(
+                guildId,
+                record.UserId,
+                $"[{ViolationRecord.FormatId(recordId)}] 撤销违规记录: {reason.Trim()}",
+                cancellationToken);
+            timeoutNote = unmuted ? "已同步解除 Discord 禁言" : $"解除禁言失败: {unmuteErr}";
+        }
+
+        var linkedCase = _caseStore.FindCaseByLedgerRecordId(guildId, recordId);
+        if (linkedCase is not null)
+        {
+            using var caseLock = await _caseStore.AcquireCaseLockAsync(linkedCase.CaseId, cancellationToken);
+            var updatedCase = await _caseStore.UpdateCaseAsync(linkedCase.CaseId, c =>
+            {
+                c.Status = ModerationCaseStatus.Revoked;
+                c.OperationLogs.Add(new CaseOperationLog
+                {
+                    Timestamp = now,
+                    ActorId = actorId,
+                    Action = "撤销记录",
+                    Detail = $"撤销 {ViolationRecord.FormatId(recordId)}：{reason.Trim()}" + (timeoutNote is null ? string.Empty : $"（{timeoutNote}）"),
+                });
+            });
+
+            if (updatedCase is not null
+                && _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+            {
+                await SyncCaseCardsAsync(updatedCase, guildConfig, cancellationToken);
+            }
+        }
+
+        return (true, null, record, timeoutNote);
+    }
+
+    /// <summary><c>/风控 清零</c>：软清零用户活跃违规计数。</summary>
+    public Task<UserLedgerReset> ResetUserLedgerAsync(
+        ulong guildId,
+        ulong userId,
+        ulong actorId,
+        string reason) =>
+        _ledger.ResetUserStreakAsync(guildId, userId, actorId, reason.Trim(), DateTimeOffset.UtcNow);
+
+    #endregion
+
+    #region 触发入队、合并与后台 Worker
+
+    internal bool ShouldSuppressByCooldown(DetectionTrigger trigger) =>
+        trigger.MatchedRules.All(rule =>
+            _dismissCooldowns.TryGetValue((trigger.GuildId, trigger.UserId, rule), out var until)
+            && until > trigger.DetectedAt);
+
+    internal async Task<bool> ProcessTriggerForTestAsync(DetectionTrigger trigger, CancellationToken cancellationToken)
+    {
+        if (ShouldSuppressByCooldown(trigger))
+        {
+            return false;
+        }
+
+        await ProcessSingleTriggerAsync(trigger, cancellationToken);
+        return true;
+    }
+
+    private void EnqueueOrMergeTrigger(DetectionTrigger trigger)
+    {
+        var key = (trigger.GuildId, trigger.UserId);
+
+        // 1. 若刚被 AI 放行且在 10 分钟冷却期内（且无新规则类型），直接跳过防刷屏
+        if (ShouldSuppressByCooldown(trigger))
+        {
+            return;
+        }
+
+        // 2. 若已在 AI 预审队列执行中，合并等待下一轮避免同用户并发开多张单
+        if (!_inFlightTriage.TryAdd(key, 0))
+        {
+            _logger.Debug("同用户已有预审在途，跳过重复入队: GuildId={GuildId}, UserId={UserId}",
+                trigger.GuildId, trigger.UserId);
+            return;
+        }
+
+        if (!_triageChannel.Writer.TryWrite(trigger))
+        {
+            _inFlightTriage.TryRemove(key, out _);
+        }
+    }
+
+    private async Task RunTriageWorkerAsync(int workerId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var trigger in _triageChannel.Reader.ReadAllAsync(cancellationToken))
+            {
+                var key = (trigger.GuildId, trigger.UserId);
+                try
+                {
+                    await ProcessSingleTriggerAsync(trigger, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "AI 预审 Worker-{WorkerId} 处理触发失败: GuildId={GuildId}, UserId={UserId}",
+                        workerId, trigger.GuildId, trigger.UserId);
+                }
+                finally
+                {
+                    _inFlightTriage.TryRemove(key, out _);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task ProcessSingleTriggerAsync(DetectionTrigger trigger, CancellationToken cancellationToken)
+    {
+        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(trigger.GuildId, out var guildConfig))
+        {
+            return;
+        }
+
+        var userGate = _userGates.GetOrAdd((trigger.GuildId, trigger.UserId), static _ => new SemaphoreSlim(1, 1));
+        await userGate.WaitAsync(cancellationToken);
+        try
+        {
+            // 若该用户已有 PendingReview 待审单 -> 直接合并新证据并原地刷新卡片，不重复调 AI 也不刷屏！
+            var existingPending = _caseStore.FindPendingCase(trigger.GuildId, trigger.UserId);
+            if (existingPending is not null)
+            {
+                await MergeIntoPendingCaseAsync(existingPending.CaseId, trigger, guildConfig, cancellationToken);
+                return;
+            }
+
+            // 走 AI 预审 Agent（内部已保证故障降级转人工，永不抛业务异常）
+            var outcome = await _triageService.EvaluateAsync(
+                trigger,
+                guildConfig.Thresholds.CleanResetDays,
+                cancellationToken);
+
+            var snapshots = _triageService.BuildEvidenceSnapshots(trigger.GuildId, outcome.VerifiedEvidenceMessageIds);
+            var now = DateTimeOffset.UtcNow;
+
+            if (!outcome.ShouldEscalate)
+            {
+                // AI 判定放行：记入冷却并仅发灰卡到 AuditLogChannelId（附人工捞回按钮）
+                foreach (var rule in trigger.MatchedRules)
+                {
+                    _dismissCooldowns[(trigger.GuildId, trigger.UserId, rule)] = now + AiDismissCooldown;
+                }
+
+                var dismissedCase = await _caseStore.CreateCaseAsync(id => new ModerationCase
+                {
+                    CaseId = id,
+                    GuildId = trigger.GuildId,
+                    TargetUserId = trigger.UserId,
+                    TargetDisplayName = trigger.UserDisplayName,
+                    IsOpViolation = trigger.IsOpViolation,
+                    Source = ModerationCaseSource.AutoDetected,
+                    Status = ModerationCaseStatus.DismissedByAi,
+                    CreatedAt = now,
+                    LastUpdatedAt = now,
+                    TriggeredRules = trigger.MatchedRules.ToList(),
+                    TriggerSummary = trigger.Summary,
+                    InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
+                    EvidenceSnapshots = snapshots,
+                    Triage = outcome.Snapshot,
+                    AuditLogChannelId = guildConfig.AuditLogChannelId,
+                    OperationLogs =
+                    [
+                        new CaseOperationLog
+                        {
+                            Timestamp = now,
+                            ActorId = 0,
+                            Action = "AI 预审放行",
+                            Detail = outcome.Snapshot.Summary,
+                        },
+                    ],
+                });
+
+                if (guildConfig.AuditLogChannelId != 0)
+                {
+                    var greyCard = ModerationCardBuilder.BuildAiDismissedLogCard(dismissedCase);
+                    var (logMsgId, _) = await _discordGateway.SendCardAsync(guildConfig.AuditLogChannelId, greyCard, cancellationToken);
+                    if (logMsgId != 0)
+                    {
+                        await _caseStore.UpdateCaseAsync(dismissedCase.CaseId, c => c.AuditLogMessageId = logMsgId);
+                    }
+                }
+
+                return;
+            }
+
+            // AI 判定上报（或降级 / Low 置信度强制升级）：创建 PendingReview 单据并推送审单卡片
+            var pendingCase = await _caseStore.CreateCaseAsync(id => new ModerationCase
+            {
+                CaseId = id,
+                GuildId = trigger.GuildId,
+                TargetUserId = trigger.UserId,
+                TargetDisplayName = trigger.UserDisplayName,
+                IsOpViolation = trigger.IsOpViolation,
+                Source = ModerationCaseSource.AutoDetected,
+                Status = ModerationCaseStatus.PendingReview,
+                CreatedAt = now,
+                LastUpdatedAt = now,
+                TriggeredRules = trigger.MatchedRules.ToList(),
+                TriggerSummary = trigger.Summary,
+                InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
+                EvidenceSnapshots = snapshots,
+                Triage = outcome.Snapshot,
+                ReviewChannelId = guildConfig.ReviewChannelId,
+                AuditLogChannelId = guildConfig.AuditLogChannelId,
+                PublicityChannelId = guildConfig.PublicityChannelId,
+                OperationLogs =
+                [
+                    new CaseOperationLog
+                    {
+                        Timestamp = now,
+                        ActorId = 0,
+                        Action = outcome.Snapshot.AiFallback ? "规则触发（AI 降级转审）" : "AI 预审上报",
+                        Detail = outcome.Snapshot.Summary,
+                    },
+                ],
+            });
+
+            var userStatus = _ledger.GetUserStatus(
+                trigger.GuildId,
+                trigger.UserId,
+                guildConfig.Thresholds.CleanResetDays,
+                now);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(pendingCase, userStatus);
+            var (reviewMsgId, reviewErr) = await _discordGateway.SendCardAsync(
+                guildConfig.ReviewChannelId, reviewCard, cancellationToken);
+
+            if (reviewMsgId != 0)
+            {
+                pendingCase = (await _caseStore.UpdateCaseAsync(pendingCase.CaseId, c => c.ReviewMessageId = reviewMsgId))!;
+            }
+            else
+            {
+                _logger.Error("发送待审卡片失败: Case={Case}, ChannelId={ChannelId}, Error={Error}",
+                    pendingCase, guildConfig.ReviewChannelId, reviewErr ?? "unknown");
+            }
+
+            // 若日志频道与审批频道分离，同步在日志频道发状态追踪卡
+            if (guildConfig.AuditLogChannelId != 0 && guildConfig.AuditLogChannelId != guildConfig.ReviewChannelId)
+            {
+                var statusCard = ModerationCardBuilder.BuildAuditStatusCard(pendingCase);
+                var (auditMsgId, _) = await _discordGateway.SendCardAsync(guildConfig.AuditLogChannelId, statusCard, cancellationToken);
+                if (auditMsgId != 0)
+                {
+                    await _caseStore.UpdateCaseAsync(pendingCase.CaseId, c => c.AuditLogMessageId = auditMsgId);
+                }
+            }
+        }
+        finally
+        {
+            userGate.Release();
+        }
+    }
+
+    private async Task MergeIntoPendingCaseAsync(
+        int caseId,
+        DetectionTrigger trigger,
+        GuildConfig guildConfig,
+        CancellationToken cancellationToken)
+    {
+        using var caseLock = await _caseStore.AcquireCaseLockAsync(caseId, cancellationToken);
+        var newSnapshots = _triageService.BuildEvidenceSnapshots(trigger.GuildId, trigger.EvidenceMessageIds);
+
+        var updated = await _caseStore.UpdateCaseAsync(caseId, c =>
+        {
+            if (c.Status != ModerationCaseStatus.PendingReview)
+            {
+                return;
+            }
+
+            c.IsOpViolation = c.IsOpViolation || trigger.IsOpViolation;
+            foreach (var rule in trigger.MatchedRules)
+            {
+                if (!c.TriggeredRules.Contains(rule))
+                {
+                    c.TriggeredRules.Add(rule);
+                }
+            }
+
+            foreach (var tid in trigger.InvolvedThreadIds)
+            {
+                if (!c.InvolvedThreadIds.Contains(tid))
+                {
+                    c.InvolvedThreadIds.Add(tid);
+                }
+            }
+
+            var existingMsgIds = c.EvidenceSnapshots.Select(e => e.MessageId).ToHashSet();
+            var addedCount = 0;
+            foreach (var snap in newSnapshots)
+            {
+                if (existingMsgIds.Add(snap.MessageId))
+                {
+                    c.EvidenceSnapshots.Add(snap);
+                    addedCount++;
+                }
+            }
+
+            c.TriggerSummary = trigger.Summary;
+            c.OperationLogs.Add(new CaseOperationLog
+            {
+                Timestamp = DateTimeOffset.UtcNow,
+                ActorId = 0,
+                Action = "合并新触发证据",
+                Detail = $"新增 {addedCount} 条证据，涉事帖子累计 {c.InvolvedThreadIds.Count} 个",
+            });
+        });
+
+        if (updated is not null)
+        {
+            await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
+        }
+    }
+
+    private async Task RunGhostScanLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(GhostScanInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                try
+                {
+                    var triggers = _ghostTracker.ProcessDueChecks(
+                        DateTimeOffset.UtcNow,
+                        guildId => _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var cfg)
+                            ? cfg.Thresholds
+                            : null);
+
+                    foreach (var trigger in triggers)
+                    {
+                        EnqueueOrMergeTrigger(trigger);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "幽灵顶帖定时巡检异常");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task RunCacheMaintenanceLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(CachePersistInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                try
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    _cache.Prune(now);
+                    await _cache.SaveAndFlushAsync();
+
+                    // 清理过期的 AI 放行冷却条目
+                    foreach (var (key, until) in _dismissCooldowns.ToArray())
+                    {
+                        if (until <= now)
+                        {
+                            _dismissCooldowns.TryRemove(key, out _);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "论坛消息缓存定期维护失败");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    #endregion
+
+    #region 卡片同步与辅助
+
+    private async Task SyncCaseCardsAsync(
+        ModerationCase modCase,
+        GuildConfig guildConfig,
+        CancellationToken cancellationToken)
+    {
+        var userStatus = _ledger.GetUserStatus(
+            modCase.GuildId,
+            modCase.TargetUserId,
+            guildConfig.Thresholds.CleanResetDays,
+            DateTimeOffset.UtcNow);
+
+        if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId != 0)
+        {
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus);
+            await _discordGateway.EditCardAsync(modCase.ReviewChannelId, modCase.ReviewMessageId, reviewCard, cancellationToken);
+        }
+
+        if (modCase.AuditLogChannelId != 0
+            && modCase.AuditLogMessageId != 0
+            && modCase.AuditLogChannelId != modCase.ReviewChannelId)
+        {
+            var statusCard = ModerationCardBuilder.BuildAuditStatusCard(modCase);
+            await _discordGateway.EditCardAsync(modCase.AuditLogChannelId, modCase.AuditLogMessageId, statusCard, cancellationToken);
+        }
+    }
+
+    private async Task PostOrSyncTerminalCardsAsync(
+        ModerationCase modCase,
+        GuildConfig guildConfig,
+        CancellationToken cancellationToken)
+    {
+        var userStatus = _ledger.GetUserStatus(
+            modCase.GuildId,
+            modCase.TargetUserId,
+            guildConfig.Thresholds.CleanResetDays,
+            DateTimeOffset.UtcNow);
+
+        if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId == 0)
+        {
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus);
+            var (reviewMsgId, _) = await _discordGateway.SendCardAsync(modCase.ReviewChannelId, reviewCard, cancellationToken);
+            if (reviewMsgId != 0)
+            {
+                modCase = (await _caseStore.UpdateCaseAsync(modCase.CaseId, c => c.ReviewMessageId = reviewMsgId))!;
+            }
+        }
+
+        if (modCase.AuditLogChannelId != 0
+            && modCase.AuditLogChannelId != modCase.ReviewChannelId
+            && modCase.AuditLogMessageId == 0)
+        {
+            var statusCard = ModerationCardBuilder.BuildAuditStatusCard(modCase);
+            var (auditMsgId, _) = await _discordGateway.SendCardAsync(modCase.AuditLogChannelId, statusCard, cancellationToken);
+            if (auditMsgId != 0)
+            {
+                await _caseStore.UpdateCaseAsync(modCase.CaseId, c => c.AuditLogMessageId = auditMsgId);
+            }
+        }
+    }
+
+    private static bool IsExemptUser(SocketGuildUser? member, GuildConfig guildConfig)
+    {
+        if (member is null)
+        {
+            return false;
+        }
+
+        foreach (var role in member.Roles)
+        {
+            if (guildConfig.StaffRoleIds.Contains(role.Id) || guildConfig.ExemptRoleIds.Contains(role.Id))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string BuildDefaultEffectiveReason(ModerationCase modCase)
+    {
+        if (modCase.Triage is { AiFallback: false } triage && !string.IsNullOrWhiteSpace(triage.Summary))
+        {
+            var summary = triage.Summary.Trim();
+            return summary.Length <= 200 ? summary : summary[..200];
+        }
+
+        var fallback = modCase.TriggerSummary.Trim();
+        return fallback.Length <= 200 ? fallback : fallback[..200];
+    }
+
+    #endregion
+}
