@@ -1,7 +1,8 @@
-# Lunarium.Logging 使用经验
+# Lunarium.Logging 使用说明
 
 > 包版本：`Lunarium.Logging 1.1.0`（`Hosting` / `Configuration` / `Http` 按需引用）
 > 来源：本仓库 `src/Lunarium.Bot.Ticket` 的接入过程与踩坑记录，结论均对照 `~/Projects/Lunarium.Logging` 源码核实。
+> 相关文档：[`LUNARIUM_COMMON.md`](./LUNARIUM_COMMON.md)｜[`LUNARIUM_SCHEDULER.md`](./LUNARIUM_SCHEDULER.md)
 
 ---
 
@@ -14,7 +15,7 @@
 | `Lunarium.Logging.Configuration` | 从 `appsettings.json` 读取日志配置并热更新 | 需要运行时改级别 |
 | `Lunarium.Logging.Http` | Seq / Loki / 通用 HTTP 批量推送 | 需要集中日志 |
 
-本仓库的 `Ticket` 项目只用了核心包，日志系统在 `LogConfigurator.Initialize()` 里手工构建。
+本仓库的 `Ticket` / `Archive` / `DataCenter` / `_template` 引用了核心包 + `Hosting`（用 `AddLunariumLogger` 把自建 root logger 桥接到 Generic Host 的 MEL）；`Configuration` / `Http` 未使用，日志系统仍在各 bot 的 `LogConfigurator.Initialize()` 里手工构建。
 
 ---
 
@@ -276,3 +277,37 @@ scoped.Critical(ex, "...");
 - 级别缩写：`DBG` / `INF` / `WRN` / `ERR` / `CRT`
 - `LoggerName` 为空时该段省略（`ILogTarget.IncludeLoggerName` 默认 `true`）
 - `Context` 与 `TrackId` 由各自的 `Include*` 开关控制
+
+---
+
+## 10. 可选子包怎么用
+
+三个扩展包均通过 `src/Directory.Packages.props` 管理版本，csproj 只写 `<PackageReference Include="..." />`：
+
+| 包 | 什么时候用 | 最小用法 |
+| --- | --- | --- |
+| `Lunarium.Logging.Hosting` | 需要把 Lunarium logger 接到 Generic Host / `ILogger<T>`，或反向把 Lunarium `ILogger` 转成 MEL `ILogger` | 见下 |
+| `Lunarium.Logging.Configuration` | 想让 `appsettings.json` 管理 sink / 级别并支持运行时热更新 | 见下 |
+| `Lunarium.Logging.Http` | 需要推 Seq / Loki / 自定义 HTTP 端点 | 见下 |
+
+**Hosting**
+
+- 本仓库标准做法（Ticket / Archive / `_template`）：`LogConfigurator.Initialize()` 自己构建 `rootLogger`，再 `logging.AddLunariumLogger(rootLogger)` 替换 Host 默认日志提供器。`AddLunariumLogger` **不接管生命周期**，退出时要由调用方 `await ((IAsyncDisposable)rootLogger).DisposeAsync()`，否则可能丢最后一批日志。
+- 只接受 MEL `ILogger` 的第三方库：用 `using Lunarium.Logging.Extensions;` 后 `lunariumLogger.ToMicrosoftLogger("ThirdPartyComponent")` 包装，不要为了它把主日志换成 MEL。
+- 如果不需要自定义 `LogConfigurator`（例如简单 Host 应用），可直接 `Host.CreateDefaultBuilder().UseLunariumLog(sinks => sinks.SetLoggerName("MyApp").AddConsoleSink())`，由框架创建并自动释放 logger。
+
+**Configuration**
+
+- 需要同时引用 `Configuration` + `Hosting`，配置节点默认 `"LunariumLogging"`。
+- `builder.Logging.ClearProviders(); builder.Logging.UseLunariumLog(configuration: builder.Configuration, loggerName: "Runtime", sectionKey: "LunariumLogging", watchForChanges: true);`
+- 支持热更新：`FilterConfig.LogMinLevel/LogMaxLevel`、`ContextFilterIncludes/Excludes`、`Sink.Enabled`。
+- 不支持热更新（需重启）：`GlobalConfig`（时区/时间戳格式）、`LogFilePath`、`LoggerName`。
+- 本仓库当前未采用配置式日志（默认用各 bot 的 `LogConfigurator.cs`），改日志配置前先确认是否真的要引入热更新。
+
+**Http**
+
+- `AddSeqSink(httpClient, seqEndpoint, apiKey, ...)`、`AddLokiSink(httpClient, lokiEndpoint, labels, ...)`、`AddHttpSink(httpClient, endpoint, ...)`，均支持 `FilterConfig` / 批量参数。
+- `Loki` 的 `labels` 必须是**静态值**（服务名、环境名）；不要把用户 ID / 请求 ID 之类动态值放进 label，否则会 cardinality 爆炸；动态信息写进日志消息。
+- `HttpClient` 由调用方提供并管理生命周期；当前仓库没有接入远程 Sink。
+
+完整示例见上游 `~/Projects/Lunarium.Logging/example/ZH/`（`HostingIntegration` / `ConfigurationIntegration` / `HttpSink`）。

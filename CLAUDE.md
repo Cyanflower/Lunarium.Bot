@@ -1,4 +1,4 @@
-# CLAUDE.md — Agent 速查
+# CLAUDE.md/AGENTS.md — Agent 速查
 
 > 架构、项目状态、新 Bot 脚手架一律以 [`README.md`](./README.md) 为准。
 > 本文件只记录 agent 最容易踩的坑，不重复架构说明。
@@ -32,7 +32,7 @@ cd src/Lunarium.Bot.Ticket
 TICKET_BOT_TOKEN=... dotnet run
 ```
 
-- 全解决方案构建可能因迁移中的项目失败（当前是 Archive），属预期；判断改动是否引入回归时以相关项目为准。
+- 全解决方案构建可能因旧架构项目失败（当前是 SearchBot，引用已删除的旧 Logger / Scheduler），属预期；判断改动是否引入回归时以相关项目为准。
 - vendored Discord.Net 缺失时先跑 `Discord.Net.Local/sync-discordnet.sh`。
 
 ## 改完自查
@@ -48,5 +48,7 @@ TICKET_BOT_TOKEN=... dotnet run
 - [`README.md`](./README.md)：架构标准、项目状态、脚手架清单
 - [`project_style.md`](./project_style.md)：代码规范与已验证经验（含"禁止 `.ConfigureAwait(false)`"等硬规则）
 - [`coding-style.md`](./coding-style.md)：dotnet/runtime C# Coding Style 的本地副本；本仓未覆盖的 C# 风格以此为准（差异清单见 `project_style.md` §0）
-- [`LUNARIUM_LOGGING.md`](./LUNARIUM_LOGGING.md)：日志上下文与过滤前缀的坑
+- [`LUNARIUM_COMMON.md`](./LUNARIUM_COMMON.md)：`Lunarium.Common` 模块速查、选型、本仓库用法与坑
+- [`LUNARIUM_LOGGING.md`](./LUNARIUM_LOGGING.md)：`Lunarium.Logging` 初始化顺序、上下文与过滤前缀的坑、可选子包用法
+- [`LUNARIUM_SCHEDULER.md`](./LUNARIUM_SCHEDULER.md)：`Lunarium.Scheduler` 用法、私有容器接入、Cron / 互斥组与坑
 - [`deploy.md`](./deploy.md)：远端部署手册（**被要求"部署到服务器"时先读这份**，含 bash 与 CLI 两条等价路径、判定标准、禁令与回滚）

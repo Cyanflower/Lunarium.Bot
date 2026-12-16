@@ -33,7 +33,7 @@
 | `Lunarium.Bot.Framework` | 共享库 | ✅ 标准 | 仓库内 bot 基础设施的唯一来源（原 `Lunarium.Bot.Extensions`） |
 | `Lunarium.Bot.AI` | 共享库 | ✅ 新增 | DeepSeek Responses 无状态推理客户端，按需接入 |
 | `Lunarium.Bot.Archive` | 应用 | 🚧 迁移中 | 已切到 Framework，现代化改造尚未完成 |
-| `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 的扩展与健康监控，但配置 / 日志 / 调度仍是旧实现 |
+| `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 扩展 / 健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`；仍自带 `ConfigLoader`、`AuthUtils` 与旧消息拼装 |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
 | `Lunarium.Bot.Lum` | 应用 | 🧪 本机实验 | 已入库，`slnx` 中已登记；尚未迁移到 Framework |
 | `Lunarium.Bot.Logger` / `Lunarium.Bot.Scheduler` | 遗留副本 | 🗑 已删除 | 2026-10-29 移除；`SearchBot` 仍引用它们，**当前无法编译**（待迁移到 NuGet） |
@@ -235,7 +235,7 @@ Bot 基础设施的唯一来源。按目录划分：
 
 依赖：`Lunarium.Common`、`Lunarium.Logging`、`Lunarium.Scheduler`、`Polly`、`System.Threading.RateLimiting`，以及 vendored Discord.Net（依赖其 `InternalsVisibleTo`，见 §7）。
 
-> ⚠️ 版本收敛：Framework 目前锁定的 Common / Logging 版本比 Ticket 低。**改动 Framework 时顺带对齐**，但不要把“升级依赖”混进业务提交。
+> 版本统一由 `src/Directory.Packages.props` 管理（Common / Logging / Scheduler 与各项目一致）；本机上游源码可能领先于锁定的 NuGet 版本。
 
 ### 3.2 `Lunarium.Bot.AI`（仓库内）
 
@@ -259,7 +259,9 @@ Bot 基础设施的唯一来源。按目录划分：
 - **Logger**：`Lunarium.Logging` 命名空间；`Hosting` 提供 Host / MEL 桥接，`Configuration` 提供 `appsettings.json` 热更新，`Http` 提供 Seq / Loki Sink
 - **Scheduler**：`Lunarium.Scheduler`，基于 Cronos，支持 DI 创建任务、同步 / 异步任务、按时区调度
 
-> 版本号不在本文锁定——**以各 `*.csproj` 为准**。目前各项目存在版本漂移，属于已知待收敛项。
+> 三个库的给 agent 速查文档：[`LUNARIUM_COMMON.md`](./LUNARIUM_COMMON.md)、[`LUNARIUM_LOGGING.md`](./LUNARIUM_LOGGING.md)、[`LUNARIUM_SCHEDULER.md`](./LUNARIUM_SCHEDULER.md)。引入新依赖或写通用能力前先看这里，避免重复造轮子。
+
+> 版本号不在本文锁定——以 `src/Directory.Packages.props` 为准。
 
 ### 3.4 遗留副本（已删除）
 
@@ -278,11 +280,11 @@ Bot 基础设施的唯一来源。按目录划分：
 
 ### 4.2 `Lunarium.Bot.Archive`（迁移中）
 
-论坛 / 线程生命周期管理：按上限自动归档最不活跃帖子（仅在超限时才逐帖取最后活跃时间），每轮向状态频道维护一条归档报告。已切到 Framework；旧优先归档与置顶监控均已移除，配置走 `/维护 编辑配置` 面板，全局间隔用 `/维护 重设间隔`。
+论坛 / 线程生命周期管理：按上限自动归档最不活跃帖子（仅在超限时才逐帖取最后活跃时间），每轮向状态频道维护一条归档报告。已切到 Framework；旧的优先归档与置顶监控实现已移除，现有新实现：优先归档（`/优先归档` 与 `PriorityArchiveService`）、置顶监控（`PinnedMonitoring`，`/维护 置顶状态` 与置顶告警交互）、临时锁帖（`/锁帖` 与 `ThreadLockService`），以及内部 RPC / Proto 接口。配置走 `/维护 编辑配置` 面板，全局间隔用 `/维护 重设间隔`，立即执行用 `/维护 立即归档`。
 
 ### 4.3 `Lunarium.Bot.DataCenter`（部分迁移）
 
-数据采集 / 分词 / PostgreSQL 持久化 / 活动分析。已使用 Framework 的扩展与健康监控，但仍自带 `ConfigLoader`、仓库内 Logger / Scheduler，属于迁移中间态。
+数据采集 / 分词 / PostgreSQL 持久化 / 活动分析。已完成：`Program.cs` 四段式、`EnvVar` / `ProxyUrl`、Framework 私有容器扩展与健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`（`SchedulerJob/*` 在私有容器内调度）。仍属迁移中间态：自带 `ConfigLoader` 与 `AuthUtils`，未使用 `ConfigLoader<T>`、`RuleEngine`、`MessagePrefab`、`CommandSynchronizer` 等标准设施。
 
 ### 4.4 旧架构项目
 
@@ -349,20 +351,21 @@ Bot 基础设施的唯一来源。按目录划分：
 
 ## 8. 当前状态与已知不一致
 
-> 快照：2026-10-24。架构信息以本文为准，功能进度以 `git log` 为准。
+> 快照：2026-12-17。架构信息以本文为准，功能进度以 `git log` 为准。
 
 - Ticket 已建成并作为标准；Framework 完成从 Extensions 的更名与重构
-- Archive 正在按 Ticket 范式改造，尚未完成
-- DataCenter / SearchBot / Examples 尚未完成迁移
+- Archive 已切到 Framework 并完成大部分 Ticket 范式改造，剩余少量旧实现待整理
+- DataCenter 已迁移 Program / 日志 / 调度 / Framework 接入，剩余配置、鉴权、消息模板待迁移
+- SearchBot 仍为旧架构（引用已删除的仓库内 Logger / Scheduler，当前无法编译）；Examples 已移除
 
 已知待收敛项：
 
-1. Framework 的 Common / Logging 版本低于 Ticket，统一依赖版本
-2. 仓库根目录旧 SearchBot 副本仍在清理中
-3. `tests/Lunarium.Bot.Framework.Tests` 已有 Framework 单测与 L1a 集成测试，`tests/Lunarium.Bot.Proto.Tests` 覆盖 Archive 协议，`tests/Lunarium.Bot.Archive.Tests` 覆盖 Archive RPC 与持久化；其余项目与真实 Discord E2E 待补
+1. `tests/Lunarium.Bot.Framework.Tests` 已有 Framework 单测与 L1a 集成测试，`tests/Lunarium.Bot.Proto.Tests` 覆盖 Archive 协议，`tests/Lunarium.Bot.Archive.Tests` 覆盖 Archive RPC 与持久化；其余项目与真实 Discord E2E 待补
 
 ## 9. 参考资料
 
-- [`LUNARIUM_LOGGING.md`](./LUNARIUM_LOGGING.md)：日志上下文、过滤前缀、初始化顺序与审计分层
+- [`LUNARIUM_COMMON.md`](./LUNARIUM_COMMON.md)：`Lunarium.Common` 模块速查、选型与本仓库用法
+- [`LUNARIUM_LOGGING.md`](./LUNARIUM_LOGGING.md)：日志上下文、过滤前缀、初始化顺序、审计分层与可选子包
+- [`LUNARIUM_SCHEDULER.md`](./LUNARIUM_SCHEDULER.md)：`Lunarium.Scheduler` 用法、私有容器接入与 Cron / 互斥组
 - [`Discord.Net.Local/Directory.Build.props`](./Discord.Net.Local/Directory.Build.props)：vendored Discord.Net 的注入配置
 - 外部库源码：`~/Projects/Lunarium.Common`、`~/Projects/Lunarium.Logging`、`~/Projects/Lunarium.Scheduler`
