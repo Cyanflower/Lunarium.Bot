@@ -1,6 +1,6 @@
 using System.Text.Json.Serialization;
 
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.DataCenter.DataFetcher;
@@ -12,14 +12,14 @@ namespace Lunarium.Bot.DataCenter.DataFetcher;
 /// 集合只保存 ID，不保存对象；周更/月更扫描按集合深挖首楼消息、附件与反应数。
 /// </para>
 /// <para>
-/// 持久化使用 <see cref="JsonDocumentStore{T}"/>（原子写盘 + 防抖），进程重启后自动恢复。
+/// 持久化使用 <see cref="DocumentStore{T}"/>（原子写盘 + 防抖），进程重启后自动恢复。
 /// <see cref="Add"/> 只写内存，<see cref="FlushAsync"/> 时整体落盘，避免每条事件都序列化整个文档。
 /// </para>
 /// </summary>
 public sealed class ThreadActivityTracker : IAsyncDisposable
 {
     private readonly ILogger _logger;
-    private readonly JsonDocumentStore<DirtyThreadDocument> _store;
+    private readonly DocumentStore<DirtyThreadDocument> _store;
     private readonly HashSet<ulong> _threadIds = [];
     private readonly object _gate = new();
     private bool _dirty;
@@ -27,7 +27,7 @@ public sealed class ThreadActivityTracker : IAsyncDisposable
     public ThreadActivityTracker(ILogger logger)
     {
         _logger = logger.ForContext("ThreadActivityTracker");
-        _store = new JsonDocumentStore<DirtyThreadDocument>(
+        _store = new DocumentStore<DirtyThreadDocument>(
             documentName: "DirtyThreads",
             typeInfo: DirtyThreadDocumentJsonContext.Default.DirtyThreadDocument,
             logError: ex => _logger.Error(ex, "❌ 脏帖子集合持久化失败"),
