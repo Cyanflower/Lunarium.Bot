@@ -1,6 +1,6 @@
 using Lunarium.Bot.Archive.Archiver;
 using Lunarium.Bot.Archive.Tests.TestSupport;
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Tests.Archiver;
@@ -248,11 +248,11 @@ public sealed class ThreadLockServiceTests
         Assert.Equal(10UL, entry.ThreadId);
     }
 
-    private static JsonDocumentStore<ThreadLockDocument> CreateStore(
+    private static DocumentStore<ThreadLockDocument> CreateStore(
         TempDirectory temp,
         ILogger logger)
     {
-        return new JsonDocumentStore<ThreadLockDocument>(
+        return new DocumentStore<ThreadLockDocument>(
             documentName: "ThreadLock",
             typeInfo: ThreadLockJsonContext.Default.ThreadLockDocument,
             logError: ex => logger.Error(ex, "测试锁帖存储失败"),

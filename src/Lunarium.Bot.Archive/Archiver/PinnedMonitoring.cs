@@ -11,7 +11,7 @@ using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.RateLimiting;
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
 using Polly.Retry;
@@ -45,7 +45,7 @@ public sealed class PinnedMonitoring : IAsyncDisposable
     private readonly DiscordSocketClient _client;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
-    private readonly JsonDocumentStore<PinnedMonitoringDocument> _store;
+    private readonly DocumentStore<PinnedMonitoringDocument> _store;
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<GuildKey, Dictionary<PinnedChannel, PinnedThread>> _track = new();
     private readonly ConcurrentDictionary<PinnedAlertKey, PinnedAlert> _alerts = new();
@@ -56,7 +56,7 @@ public sealed class PinnedMonitoring : IAsyncDisposable
         NotifierManager notifierManager,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimitedExecutor,
-        JsonDocumentStore<PinnedMonitoringDocument> store)
+        DocumentStore<PinnedMonitoringDocument> store)
     {
         _logger = logger.ForContext("PinnedMonitoring");
         _configLoader = configLoader;

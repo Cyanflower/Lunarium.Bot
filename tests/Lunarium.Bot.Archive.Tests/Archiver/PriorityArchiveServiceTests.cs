@@ -1,6 +1,6 @@
 using Lunarium.Bot.Archive.Archiver;
 using Lunarium.Bot.Archive.Tests.TestSupport;
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Tests.Archiver;
@@ -181,11 +181,11 @@ public sealed class PriorityArchiveServiceTests
         Assert.Equal(10UL, entry.ThreadId);
     }
 
-    private static JsonDocumentStore<PriorityArchiveDocument> CreateStore(
+    private static DocumentStore<PriorityArchiveDocument> CreateStore(
         TempDirectory temp,
         ILogger logger)
     {
-        return new JsonDocumentStore<PriorityArchiveDocument>(
+        return new DocumentStore<PriorityArchiveDocument>(
             documentName: "PriorityArchive",
             typeInfo: PriorityArchiveJsonContext.Default.PriorityArchiveDocument,
             logError: ex => logger.Error(ex, "测试优先归档存储失败"),

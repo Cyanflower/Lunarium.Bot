@@ -22,7 +22,7 @@ using Lunarium.Bot.Archive.Archiver;
 using ArchiveEngine = Lunarium.Bot.Archive.Archiver.Archiver;
 using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Archive.Rpc;
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 
 using FrameworkNotifier = Lunarium.Bot.Framework.Notifier;
 
@@ -95,9 +95,9 @@ public sealed class ArchiveBotService : IHostedService
             .AddHealthMonitor()
             .AddSessionManager()
             // ==== 存储与限流 ====
-            .AddSingleton(provider => new CacheStore(
+            .AddSingleton(provider => new KeyValueStore(
                 cacheNamespace: "archive-status-v2",
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "状态报告 CacheStore 异常"),
+                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "状态报告 KeyValueStore 异常"),
                 allowCorruptRebuild: true))
             .AddSingleton(provider => RateLimitedExecutor.CreateSmoothPerRequest(
                 concurrency: 20,
@@ -105,17 +105,17 @@ public sealed class ArchiveBotService : IHostedService
                 channelSize: 4096,
                 onError: ex => provider.GetRequiredService<ILogger>().Error(ex, "归档限速器异常")))
             // ==== 业务部分 ====
-            .AddSingleton(provider => new JsonDocumentStore<PinnedMonitoringDocument>(
+            .AddSingleton(provider => new DocumentStore<PinnedMonitoringDocument>(
                 documentName: "PinnedMonitoring",
                 typeInfo: PinnedJsonContext.Default.PinnedMonitoringDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "置顶监控缓存持久化失败"),
                 allowCorruptRebuild: true))
-            .AddSingleton(provider => new JsonDocumentStore<PriorityArchiveDocument>(
+            .AddSingleton(provider => new DocumentStore<PriorityArchiveDocument>(
                 documentName: "PriorityArchive",
                 typeInfo: PriorityArchiveJsonContext.Default.PriorityArchiveDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "优先归档缓存持久化失败"),
                 allowCorruptRebuild: true))
-            .AddSingleton(provider => new JsonDocumentStore<ThreadLockDocument>(
+            .AddSingleton(provider => new DocumentStore<ThreadLockDocument>(
                 documentName: "ThreadLock",
                 typeInfo: ThreadLockJsonContext.Default.ThreadLockDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "临时锁帖缓存持久化失败"),

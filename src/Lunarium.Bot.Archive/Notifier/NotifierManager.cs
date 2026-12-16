@@ -11,7 +11,7 @@ using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.RateLimiting;
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 using Polly.Retry;
 
@@ -20,7 +20,7 @@ namespace Lunarium.Bot.Archive.Notifier;
 /// <summary>
 /// 归档状态报告：每轮归档为每个部署服务器维护一条状态消息。
 /// <para>
-/// 消息发往全局 <c>StatusChannelId</c>；消息 id 持久化在 <see cref="CacheStore"/>，
+/// 消息发往全局 <c>StatusChannelId</c>；消息 id 持久化在 <see cref="KeyValueStore"/>，
 /// 重启后按账本<b>认领</b>既有消息并原地编辑，避免每轮/每次重启都新发一条。
 /// </para>
 /// </summary>
@@ -33,7 +33,7 @@ public sealed class NotifierManager : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly ConfigLoader<ArchiveConfig> _configLoader;
     private readonly DiscordSocketClient _client;
-    private readonly CacheStore _statusStore;
+    private readonly KeyValueStore _statusStore;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly Dictionary<ulong, StatusMessageRef> _statusMessages = new();
@@ -46,7 +46,7 @@ public sealed class NotifierManager : IAsyncDisposable
         ConfigLoader<ArchiveConfig> configLoader,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimitedExecutor,
-        CacheStore statusStore)
+        KeyValueStore statusStore)
     {
         _logger = logger.ForContext("Notifier");
         _configLoader = configLoader;

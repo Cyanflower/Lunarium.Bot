@@ -1,4 +1,4 @@
-using Lunarium.Common.Caching;
+using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Archiver;
@@ -7,20 +7,20 @@ namespace Lunarium.Bot.Archive.Archiver;
 /// 临时锁帖的内存索引与持久化。
 /// <para>
 /// 所有内存状态由同一把 <see cref="_gate"/> 保护；构造落盘文档与调用
-/// <see cref="JsonDocumentStore{T}.Set"/> 必须在同一个锁内完成，避免锁外写竞态。
+/// <see cref="DocumentStore{T}.Set"/> 必须在同一个锁内完成，避免锁外写竞态。
 /// 实际写盘走调用方在锁外 <c>await FlushAsync()</c>，保证操作不丢。
 /// </para>
 /// </summary>
 public sealed class ThreadLockService : IAsyncDisposable
 {
     private readonly ILogger _logger;
-    private readonly JsonDocumentStore<ThreadLockDocument> _store;
+    private readonly DocumentStore<ThreadLockDocument> _store;
     private readonly object _gate = new();
     private readonly Dictionary<ulong, Dictionary<ulong, ThreadLockEntry>> _guilds = new();
 
     public ThreadLockService(
         ILogger logger,
-        JsonDocumentStore<ThreadLockDocument> store)
+        DocumentStore<ThreadLockDocument> store)
     {
         _logger = logger.ForContext("ThreadLock");
         _store = store;
