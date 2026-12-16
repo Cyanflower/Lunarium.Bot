@@ -1,6 +1,10 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Lunarium.Bot.AI.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Lunarium.Common" />
     <PackageReference Include="Lunarium.Logging" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
