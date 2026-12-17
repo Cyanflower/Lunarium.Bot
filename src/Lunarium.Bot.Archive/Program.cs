@@ -5,6 +5,7 @@ using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
 
+using Lunarium.Bot.Framework;
 using Lunarium.Bot.Archive.Model;
 
 namespace Lunarium.Bot.Archive;
@@ -50,6 +51,7 @@ public class Program
                 })
                 .Build();
 
+            _mainLogger.Info("🔖 Commit: {Commit}", BuildInfo.Commit);
             _mainLogger.Info("🚀 服务启动中...");
             _mainLogger.Info("🔗 代理: {ProxyUrl}", proxyUrl?.ToString() ?? "未启用");
 

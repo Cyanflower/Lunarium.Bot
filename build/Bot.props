@@ -41,4 +41,57 @@
     <AllowedReferenceRelatedFileExtensions>.none</AllowedReferenceRelatedFileExtensions>
   </PropertyGroup>
 
+  <!--
+    把当前 git commit 写入程序集 InformationalVersion；
+    存在未提交的已跟踪修改时追加 -dirty 后缀。运行时由 Framework 的 BuildInfo 读取。
+  -->
+  <PropertyGroup>
+    <GenerateAssemblyInformationalVersionAttribute>false</GenerateAssemblyInformationalVersionAttribute>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+  <Target Name="SetGitCommitVersion" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <_GitInformationalVersion>unknown</_GitInformationalVersion>
+    </PropertyGroup>
+
+    <Exec Condition="Exists('$(MSBuildThisFileDirectory)../.git')"
+          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; rev-parse --short=7 HEAD"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="low"
+          IgnoreExitCode="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_GitCommit" />
+      <Output TaskParameter="ExitCode" PropertyName="_GitCommitExitCode" />
+    </Exec>
+
+    <PropertyGroup Condition="'$(_GitCommitExitCode)' == '0' and '$(_GitCommit)' != ''">
+      <_GitInformationalVersion>$(_GitCommit.Trim())</_GitInformationalVersion>
+    </PropertyGroup>
+
+    <Exec Condition="'$(_GitCommitExitCode)' == '0'"
+          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=no"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="low"
+          IgnoreExitCode="true">
+      <Output TaskParameter="ConsoleOutput" ItemName="_GitStatusOutput" />
+    </Exec>
+
+    <PropertyGroup Condition="'@(_GitStatusOutput)' != ''">
+      <_GitInformationalVersion>$(_GitInformationalVersion)-dirty</_GitInformationalVersion>
+    </PropertyGroup>
+
+    <WriteLinesToFile File="$(IntermediateOutputPath)GitCommit.g.cs"
+                      Lines="[assembly: System.Reflection.AssemblyInformationalVersionAttribute(&quot;$(_GitInformationalVersion)&quot;)]"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)GitCommit.g.cs" />
+    </ItemGroup>
+
+    <PropertyGroup>
+      <InformationalVersion>$(_GitInformationalVersion)</InformationalVersion>
+    </PropertyGroup>
+  </Target>
+
 </Project>

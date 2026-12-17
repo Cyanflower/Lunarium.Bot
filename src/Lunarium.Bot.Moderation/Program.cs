@@ -2,6 +2,7 @@ using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
+using Lunarium.Bot.Framework;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -37,6 +38,7 @@ public static class Program
                 })
                 .Build();
 
+            mainLogger.Info("🔖 Commit: {Commit}", BuildInfo.Commit);
             mainLogger.Info("🚀 Moderation 服务启动中...");
             mainLogger.Info("🔗 代理: {ProxyUrl}", proxyUrl?.ToString() ?? "未启用");
 
