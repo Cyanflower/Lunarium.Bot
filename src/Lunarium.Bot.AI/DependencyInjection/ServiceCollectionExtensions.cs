@@ -1,13 +1,14 @@
 using Lunarium.Bot.AI.DeepSeek;
 using Lunarium.Bot.AI.DependencyInjection;
 using Lunarium.Common.Net;
+using Lunarium.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Lunarium.Bot.AI;
 
 /// <summary>
-///     <see cref="IAiClient" /> 的注册入口。
+///     <see cref="IAiClient" /> 与 <see cref="IAiAgentRunner" /> 的注册入口。
 /// </summary>
 public static class ServiceCollectionExtensions
 {
@@ -15,7 +16,7 @@ public static class ServiceCollectionExtensions
     public const string HttpClientName = "Lunarium.AI";
 
     /// <summary>
-    ///     注册无状态单次推理客户端（直连）。
+    ///     注册无状态单次推理客户端与多轮 Agent 运行器（直连）。
     /// </summary>
     /// <param name="services">服务集合。</param>
     /// <param name="configure">配置回调。</param>
@@ -24,7 +25,7 @@ public static class ServiceCollectionExtensions
         services.AddLunariumAi(proxyUrl: null, configure: configure);
 
     /// <summary>
-    ///     注册无状态单次推理客户端。
+    ///     注册无状态单次推理客户端与多轮 Agent 运行器。
     /// </summary>
     /// <param name="services">服务集合。</param>
     /// <param name="proxyUrl">可选的代理；为 <c>null</c> 时直连。</param>
@@ -52,6 +53,31 @@ public static class ServiceCollectionExtensions
             optionsBuilder.Configure(configure);
         }
 
+        services.TryAddSingleton<IAiOptionsAccessor, OptionsMonitorAiOptionsAccessor>();
+        return RegisterCoreServices(services, proxyUrl);
+    }
+
+    /// <summary>
+    ///     注册 AI 客户端并绑定动态 <see cref="AiConfig"/> 提供器（支持运行期配置热更新与密钥文件热读取）。
+    /// </summary>
+    /// <param name="services">服务集合。</param>
+    /// <param name="proxyUrl">可选的代理；为 <c>null</c> 时直连。</param>
+    /// <param name="configAccessor">按次返回当前最新 <see cref="AiConfig"/> 快照的委托（例如读取 <c>ConfigLoader.Value.AiConfig</c>）。</param>
+    public static IServiceCollection AddLunariumAi(
+        this IServiceCollection services,
+        ProxyUrl? proxyUrl,
+        Func<IServiceProvider, AiConfig> configAccessor)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configAccessor);
+
+        services.TryAddSingleton<IAiOptionsAccessor>(sp =>
+            new DynamicAiConfigOptionsAccessor(() => configAccessor(sp)));
+        return RegisterCoreServices(services, proxyUrl);
+    }
+
+    private static IServiceCollection RegisterCoreServices(IServiceCollection services, ProxyUrl? proxyUrl)
+    {
         var httpClientBuilder = services
             .AddHttpClient(HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
 
@@ -65,7 +91,10 @@ public static class ServiceCollectionExtensions
             });
         }
 
-        services.TryAddSingleton<InMemoryAiKeyProvider>();
+        services.TryAddSingleton<InMemoryAiKeyProvider>(sp =>
+            new InMemoryAiKeyProvider(
+                sp.GetRequiredService<IAiOptionsAccessor>(),
+                sp.GetService<ILogger>()));
         services.TryAddSingleton<IAiKeyProvider>(sp => sp.GetRequiredService<InMemoryAiKeyProvider>());
         services.TryAddSingleton<IAiKeyConfigurator>(sp => sp.GetRequiredService<InMemoryAiKeyProvider>());
         services.TryAddSingleton<DeepSeekResponsesTransport>();

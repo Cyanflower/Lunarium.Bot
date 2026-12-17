@@ -1,8 +1,8 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using Lunarium.Bot.AI.DependencyInjection;
 using Lunarium.Logging;
-using Microsoft.Extensions.Options;
 
 namespace Lunarium.Bot.AI.DeepSeek;
 
@@ -12,13 +12,13 @@ namespace Lunarium.Bot.AI.DeepSeek;
 internal sealed class DeepSeekResponsesTransport
 {
     private readonly IHttpClientFactory _httpClientFactory;
-    private readonly IOptionsMonitor<AiOptions> _options;
+    private readonly IAiOptionsAccessor _options;
     private readonly IAiKeyProvider _keyProvider;
     private readonly ILogger _logger;
 
     public DeepSeekResponsesTransport(
         IHttpClientFactory httpClientFactory,
-        IOptionsMonitor<AiOptions> options,
+        IAiOptionsAccessor options,
         IAiKeyProvider keyProvider,
         ILogger logger)
     {
@@ -40,7 +40,7 @@ internal sealed class DeepSeekResponsesTransport
         var options = _options.CurrentValue;
         var apiKey = _keyProvider.GetApiKey()
                      ?? throw new AiNotConfiguredException(
-                         $"未配置 AI API Key。请设置环境变量 {options.ApiKeyEnvironmentVariable}，或在 AiOptions.ApiKey / 运行期设置中指定。");
+                         $"未配置 AI API Key。请配置密钥文件、设置环境变量 {options.ApiKeyEnvironmentVariable}，或在运行期设置中指定。");
 
         var payload = JsonSerializer.SerializeToUtf8Bytes(
             wireRequest, AiJsonContext.Relaxed.ResponsesRequest);

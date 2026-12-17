@@ -8,8 +8,11 @@ public sealed class AiOptions
     /// <summary>API 根地址，默认 DeepSeek 官方端点。可指向自建反向代理。</summary>
     public Uri BaseUrl { get; set; } = new("https://api.deepseek.com");
 
-    /// <summary>直接指定 API Key。留空时从 <see cref="ApiKeyEnvironmentVariable" /> 读取（推荐）。</summary>
+    /// <summary>直接指定 API Key。留空时按「运行期设置 → 密钥文件 → 环境变量」依次解析。</summary>
     public string? ApiKey { get; set; }
+
+    /// <summary>可选：存放 API Key 的密钥文件路径（优先于环境变量读取）。</summary>
+    public string? ApiKeyFile { get; set; }
 
     /// <summary>存放 API Key 的环境变量名。</summary>
     public string ApiKeyEnvironmentVariable { get; set; } = "DEEPSEEK_API_KEY";
