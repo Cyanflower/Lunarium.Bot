@@ -1,4 +1,3 @@
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
@@ -24,11 +23,8 @@ public class Program
             rootLogger = LogConfigurator.Initialize();
             ILogger mainLogger = rootLogger.ForContext("Main");
 
-            // === 2. 环境准备（代理 / Token）===
+            // === 2. 环境准备（代理；Bot Token 在 TemplateBotService 中通过 DeployerConfig.BotTokenFile / 环境变量解析）===
             var proxyUrl = ProxyUrl.FromEnvironment();
-
-            // 环境变量名约定：<项目>_BOT_TOKEN，由 systemd 的 EnvironmentFile 提供
-            var token = EnvVar.GetRequired("TEMPLATE_BOT_TOKEN");
 
             // === 3. 构建 Host ===
             var host = Host.CreateDefaultBuilder(args)
@@ -46,7 +42,7 @@ public class Program
                             opts.ShutdownTimeout = TimeSpan.FromSeconds(120);
                         })
                         .AddHostedService<TemplateBotService>(_ =>
-                            new TemplateBotService(token, rootLogger, proxyUrl));
+                            new TemplateBotService(rootLogger, proxyUrl));
                 })
                 .Build();
 

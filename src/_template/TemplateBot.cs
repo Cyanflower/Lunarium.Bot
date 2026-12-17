@@ -4,7 +4,6 @@ using Discord;
 using Discord.Interactions;
 using Discord.WebSocket;
 
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
@@ -27,7 +26,9 @@ namespace Lunarium.Bot.Template;
 /// </summary>
 public class TemplateBotService : IHostedService
 {
-    private readonly EnvVar _token;
+    private const string DefaultBotTokenEnvVar = "TEMPLATE_BOT_TOKEN";
+
+    private readonly string _token;
     private readonly ILogger _logger;
     private readonly IServiceProvider _privateServices;
     private readonly ConfigLoader<TemplateConfig> _configLoader;
@@ -39,21 +40,29 @@ public class TemplateBotService : IHostedService
     private readonly CommandSynchronizer _commandSynchronizer;
     private bool _isFirstTime = true;
 
-    public TemplateBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
+    public TemplateBotService(ILogger logger, ProxyUrl? proxyUrl)
     {
-        _token = token;
         _logger = logger.ForContext("TemplateBotService");
         _logger.Info("初始化 TemplateBotService...");
 
         _privateServices = ConfigurePrivateServices(proxyUrl, _logger);
+        try
+        {
+            _configLoader = _privateServices.GetRequiredService<ConfigLoader<TemplateConfig>>();
+            _token = _configLoader.Value.DeployerConfig.ResolveRequiredBotToken(DefaultBotTokenEnvVar, _logger);
 
-        _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
-        _configLoader = _privateServices.GetRequiredService<ConfigLoader<TemplateConfig>>();
-        _client = _privateServices.GetRequiredService<DiscordSocketClient>();
-        _interactions = _privateServices.GetRequiredService<InteractionService>();
-        _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
-        _notifier = _privateServices.GetRequiredService<Notifier>();
-        _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
+            _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
+            _client = _privateServices.GetRequiredService<DiscordSocketClient>();
+            _interactions = _privateServices.GetRequiredService<InteractionService>();
+            _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _notifier = _privateServices.GetRequiredService<Notifier>();
+            _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
+        }
+        catch
+        {
+            (_privateServices as IDisposable)?.Dispose();
+            throw;
+        }
     }
 
     private IServiceProvider ConfigurePrivateServices(ProxyUrl? proxyUrl, ILogger logger)
@@ -93,7 +102,7 @@ public class TemplateBotService : IHostedService
         await _interactions.AddModulesAsync(Assembly.GetExecutingAssembly(), _privateServices);
         _logger.Info("斜杠命令模块已加载。");
 
-        await _client.LoginAsync(TokenType.Bot, _token.Value);
+        await _client.LoginAsync(TokenType.Bot, _token);
         await _client.StartAsync();
 
         _logger.Info("TemplateBotService 已启动，等待连接完成...");
