@@ -59,6 +59,7 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
                 ### 归档
                 - 活跃线程上限: **{_guildConfig.ArchiveLimit}**
                 - 全局归档间隔: **{Context.IntervalMin} 分钟**
+                - 仪表盘频道: {FormatDashboardChannel(_guildConfig.DashboardChannelId)}
                 > 全局间隔使用 `/维护 重设间隔` 修改
                 """);
 
@@ -92,6 +93,12 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
                         emote: new Emoji("⚙️"),
                         disabled: IsFinished);
                     row.WithButton(
+                        label: "仪表盘频道",
+                        customId: CustomId("dashboard"),
+                        style: ButtonStyle.Primary,
+                        emote: new Emoji("📊"),
+                        disabled: IsFinished);
+                    row.WithButton(
                         label: "应用",
                         customId: CustomId("apply"),
                         style: ButtonStyle.Success,
@@ -123,6 +130,8 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
 
     public void SetAuditLogChannel(ulong channelId) => _guildConfig.AuditLogChannelId = channelId;
 
+    public void SetDashboardChannel(ulong channelId) => _guildConfig.DashboardChannelId = channelId;
+
     public void SetStaffRoles(IReadOnlyList<ulong> roleIds)
         => _guildConfig.StaffRoleIds = roleIds.ToList();
 
@@ -137,4 +146,7 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
 
     private static string FormatAuditLogChannel(ulong id)
         => id == 0 ? "未设置（回退到管理频道）" : id.ToChannelMention();
+
+    private static string FormatDashboardChannel(ulong id)
+        => id == 0 ? "未设置（回退到 LogChannelId）" : id.ToChannelMention();
 }

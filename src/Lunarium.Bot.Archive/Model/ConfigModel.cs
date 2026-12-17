@@ -80,6 +80,12 @@ public sealed class GuildConfig : IValidatableObject
     public ulong AuditLogChannelId { get; set; }
 
     /// <summary>
+    /// 定时归档执行报告（仪表盘）频道ID。
+    /// 为 0 时回退到全局 <c>DeployerConfig.LogChannelId</c>。
+    /// </summary>
+    public ulong DashboardChannelId { get; set; }
+
+    /// <summary>
     /// 允许处理归档 / 置顶告警的服务器身份组ID。
     /// <para>
     /// 空列表表示只有部署者 / 维护者可以操作。
@@ -96,6 +102,7 @@ public sealed class GuildConfig : IValidatableObject
             PinnedMonitoringChannelIds = (PinnedMonitoringChannelIds ?? []).ToList(),
             StaffChannelId = StaffChannelId,
             AuditLogChannelId = AuditLogChannelId,
+            DashboardChannelId = DashboardChannelId,
             StaffRoleIds = (StaffRoleIds ?? []).ToList(),
         };
     }
@@ -103,6 +110,10 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>审计卡片的实际发送频道：优先 <see cref="AuditLogChannelId"/>，未配置时回退到 <see cref="StaffChannelId"/>。</summary>
     public ulong ResolveAuditChannelId()
         => AuditLogChannelId != 0 ? AuditLogChannelId : StaffChannelId;
+
+    /// <summary>仪表盘（定时归档执行报告）的实际发送频道：优先 <see cref="DashboardChannelId"/>，未配置时回退到全局 <c>LogChannelId</c>。</summary>
+    public ulong ResolveDashboardChannelId(ulong fallbackChannelId)
+        => DashboardChannelId != 0 ? DashboardChannelId : fallbackChannelId;
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {

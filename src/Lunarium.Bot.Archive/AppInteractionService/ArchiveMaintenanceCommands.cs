@@ -206,7 +206,7 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
                 ArchiveNowCommand, Context.Guild?.Id, Context.User.Id);
 
             await FollowupAsync(
-                components: MessagePrefab.OperateSuccess("已完成一轮归档，结果见状态频道报告"),
+                components: MessagePrefab.OperateSuccess("已完成一轮归档，结果见仪表盘频道报告"),
                 ephemeral: true);
         }
         catch (Exception ex)
@@ -293,6 +293,12 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
                         session.Snapshot));
                     return;
 
+                case "dashboard":
+                    await RespondWithModalAsync(BuildDashboardModal(
+                        new CustomId("archive-editor", action, session.SessionId),
+                        session.Snapshot));
+                    return;
+
                 case "apply":
                     await ApplyAsync(track, component, session);
                     return;
@@ -329,7 +335,8 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
                 return;
             }
 
-            if (!string.Equals(action, "edit", StringComparison.Ordinal))
+            if (!string.Equals(action, "edit", StringComparison.Ordinal)
+                && !string.Equals(action, "dashboard", StringComparison.Ordinal))
             {
                 await RespondAsync(components: MessagePrefab.FunctionFail($"未注册的 Modal Action: {action}"), ephemeral: true);
                 return;
@@ -342,6 +349,18 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
             }
 
             var data = modal.Data;
+
+            if (string.Equals(action, "dashboard", StringComparison.Ordinal))
+            {
+                var dashboardChannel = ParseIds(data, "dashboardChannel").FirstOrDefault();
+                session.SetDashboardChannel(dashboardChannel);
+
+                track.Info("归档配置仪表盘频道已更新: GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}, DashboardChannel={DashboardChannel}",
+                    session.Context.Guild.Id, Context.User.Id, session.SessionId, dashboardChannel);
+
+                await modal.UpdateAsync(message => message.Components = session.Render());
+                return;
+            }
 
             if (!TryParseInt(data, "archiveLimit", out var archiveLimit)
                 || !ArchiveConfigLimits.IsValidLimit(archiveLimit))
@@ -482,6 +501,7 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
             changes.Add($"置顶监控频道: {FormatPinnedChannels(newConfig.PinnedMonitoringChannelIds)}");
             changes.Add($"管理频道: {FormatChannel(newConfig.StaffChannelId)}");
             changes.Add($"审计日志频道: {FormatChannel(newConfig.AuditLogChannelId)}");
+            changes.Add($"仪表盘频道: {FormatDashboardChannel(newConfig.DashboardChannelId)}");
             changes.Add($"归档管理身份组: {FormatRoles(newConfig.StaffRoleIds)}");
             return changes;
         }
@@ -506,6 +526,11 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
             changes.Add($"审计日志频道: {FormatChannel(oldConfig.AuditLogChannelId)} → {FormatChannel(newConfig.AuditLogChannelId)}");
         }
 
+        if (oldConfig.DashboardChannelId != newConfig.DashboardChannelId)
+        {
+            changes.Add($"仪表盘频道: {FormatDashboardChannel(oldConfig.DashboardChannelId)} → {FormatDashboardChannel(newConfig.DashboardChannelId)}");
+        }
+
         if (!oldConfig.StaffRoleIds.ToHashSet().SetEquals(newConfig.StaffRoleIds))
         {
             changes.Add($"归档管理身份组: {FormatRoles(oldConfig.StaffRoleIds)} → {FormatRoles(newConfig.StaffRoleIds)}");
@@ -522,6 +547,9 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
 
     private static string FormatChannel(ulong id)
         => id == 0 ? "未设置" : id.ToChannelMention();
+
+    private static string FormatDashboardChannel(ulong id)
+        => id == 0 ? "未设置（回退到 LogChannelId）" : id.ToChannelMention();
 
     private bool TryGetSession(
         TrackScope track,
@@ -644,6 +672,24 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
                 type: ComponentType.RoleSelect,
                 defaultValues: ToRoleDefaults(config.StaffRoleIds),
                 description: "可操作置顶告警与归档配置")
+            .Build();
+    }
+
+    private static Modal BuildDashboardModal(CustomId customId, GuildConfig config)
+    {
+        return new ModalBuilder()
+            .WithTitle("设置仪表盘频道")
+            .WithCustomId(customId.ToString())
+            .AddSelectMenu(
+                label: "仪表盘频道",
+                customId: "dashboardChannel",
+                minValues: 0,
+                maxValues: 1,
+                required: false,
+                type: ComponentType.ChannelSelect,
+                channelTypes: [ChannelType.Text, ChannelType.News],
+                defaultValues: ToChannelDefaults(config.DashboardChannelId),
+                description: "定时归档执行报告发到这里；不选 = 回退到全局 LogChannelId")
             .Build();
     }
 

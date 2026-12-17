@@ -72,8 +72,6 @@ public sealed class Archiver
 
     private async Task ProcessAllGuildsArchiveTask(CancellationToken cancellationToken)
     {
-        await _notifier.InitializeStatusChannelIfNeededAsync(cancellationToken);
-
         foreach ((ulong guildId, GuildConfig? guildConfig) in _configLoader.Value.GuildConfigs)
         {
             cancellationToken.ThrowIfCancellationRequested();

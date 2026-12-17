@@ -20,13 +20,16 @@ namespace Lunarium.Bot.Archive.Notifier;
 /// <summary>
 /// 归档状态报告：每轮归档为每个部署服务器维护一条状态消息。
 /// <para>
-/// 消息发往全局 <c>LogChannelId</c>；消息 id 持久化在 <see cref="KeyValueStore"/>，
+/// 消息发往各服务器的 <see cref="GuildConfig.DashboardChannelId"/>（未配置时回退到全局
+/// <c>LogChannelId</c>）；消息 id 持久化在 <see cref="KeyValueStore"/>，
 /// 重启后按账本<b>认领</b>既有消息并原地编辑，避免每轮/每次重启都新发一条。
 /// </para>
 /// </summary>
 public sealed class NotifierManager : IAsyncDisposable
 {
-    private const string StatusChannelKey = "status:channelId";
+    private const string LegacyStatusChannelKey = "status:channelId";
+
+    private static string StatusChannelKey(ulong guildId) => $"status:channelId:{guildId}";
 
     private static string StatusMessageKey(ulong guildId) => $"status:messageId:{guildId}";
 
@@ -37,8 +40,7 @@ public sealed class NotifierManager : IAsyncDisposable
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly Dictionary<ulong, StatusMessageRef> _statusMessages = new();
-    private readonly ConcurrentDictionary<ulong, IMessageChannel> _channelCache = new(); 
-    private IMessageChannel? _statusChannel;
+    private readonly ConcurrentDictionary<ulong, IMessageChannel> _channelCache = new();
     private bool _started;
 
     public NotifierManager(
@@ -263,56 +265,31 @@ public sealed class NotifierManager : IAsyncDisposable
 
     #region 状态报告
 
-    public async Task InitializeStatusChannelIfNeededAsync(CancellationToken cancellationToken)
-    {
-        var channelId = _configLoader.Value.DeployerConfig.LogChannelId;
-        if (channelId == 0)
-        {
-            _statusChannel = null;
-            _statusMessages.Clear();
-            return;
-        }
-
-        if (_statusChannel is not null && _statusChannel.Id == channelId)
-        {
-            return;
-        }
-
-        if (_statusChannel is not null && _statusChannel.Id != channelId)
-        {
-            _logger.Warning("状态频道配置已变更 ({OldChannelId} -> {NewChannelId})，重新初始化",
-                _statusChannel.Id, channelId);
-            _statusChannel = null;
-            _statusMessages.Clear();
-        }
-
-        try
-        {
-            // 与其它 REST 调用共用同一条限流与重试通道
-            _statusChannel = await GetMessageChannel(channelId, cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "获取状态频道 {ChannelId} 失败", channelId);
-            return;
-        }
-
-        _logger.Info("状态频道初始化成功: {ChannelId}", channelId);
-    }
-
     public async Task UpdateArchiveStatusReportAsync(
         GuildContext context,
         ArchiveOutcome outcome,
         TimeSpan duration,
         CancellationToken cancellationToken)
     {
-        await InitializeStatusChannelIfNeededAsync(cancellationToken);
-        if (_statusChannel is null)
+        var channelId = context.Config.ResolveDashboardChannelId(_configLoader.Value.DeployerConfig.LogChannelId);
+        if (channelId == 0)
         {
+            _logger.Warning("服务器 {GuildId} 未配置仪表盘频道（DashboardChannelId 与 LogChannelId 均为 0），跳过状态报告",
+                context.Guild.Id);
             return;
         }
 
-        var channel = _statusChannel;
+        IMessageChannel channel;
+        try
+        {
+            channel = await GetMessageChannel(channelId, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "获取仪表盘频道 {ChannelId} 失败: GuildId={GuildId}", channelId, context.Guild.Id);
+            return;
+        }
+
         var embed = BuildStatusEmbed(context, outcome, duration);
 
         if (_statusMessages.TryGetValue(context.Guild.Id, out var cached)
@@ -340,7 +317,13 @@ public sealed class NotifierManager : IAsyncDisposable
         IMessageChannel channel,
         CancellationToken cancellationToken)
     {
-        var storedChannelId = _statusStore.Get<ulong>(StatusChannelKey);
+        var storedChannelId = _statusStore.Get<ulong>(StatusChannelKey(guildId));
+        if (storedChannelId == 0)
+        {
+            // 兼容旧版全局状态频道账本 key
+            storedChannelId = _statusStore.Get<ulong>(LegacyStatusChannelKey);
+        }
+
         var messageId = _statusStore.Get<ulong>(StatusMessageKey(guildId));
 
         if (storedChannelId == 0 || messageId == 0)
@@ -350,10 +333,10 @@ public sealed class NotifierManager : IAsyncDisposable
 
         if (storedChannelId != channel.Id)
         {
-            _logger.Warning("服务器 {GuildId} 的状态频道已变更 ({OldChannelId} -> {NewChannelId})，重新发送状态报告",
+            _logger.Warning("服务器 {GuildId} 的仪表盘频道已变更 ({OldChannelId} -> {NewChannelId})，重新发送状态报告",
                 guildId, storedChannelId, channel.Id);
             _statusStore.Remove(StatusMessageKey(guildId));
-            RememberStatusChannel(channel.Id);
+            RememberStatusChannel(guildId, channel.Id);
             return null;
         }
 
@@ -367,6 +350,7 @@ public sealed class NotifierManager : IAsyncDisposable
 
             if (message is IUserMessage userMessage && userMessage.Id == messageId)
             {
+                RememberStatusChannel(guildId, channel.Id);
                 _logger.Info("已认领服务器 {GuildId} 的既有状态报告消息: {MessageId}", guildId, messageId);
                 return userMessage;
             }
@@ -389,7 +373,7 @@ public sealed class NotifierManager : IAsyncDisposable
     {
         try
         {
-            RememberStatusChannel(channel.Id);
+            RememberStatusChannel(guildId, channel.Id);
 
             var message = await _httpRetryPolicy.ExecuteAsync(
                 token => _rateLimitedExecutor.WriteAndWaitAsync<IUserMessage>(
@@ -441,15 +425,15 @@ public sealed class NotifierManager : IAsyncDisposable
         }
     }
 
-    private void RememberStatusChannel(ulong channelId)
+    private void RememberStatusChannel(ulong guildId, ulong channelId)
     {
-        if (_statusStore.Get<ulong>(StatusChannelKey) == channelId)
+        if (_statusStore.Get<ulong>(StatusChannelKey(guildId)) == channelId)
         {
             return;
         }
 
-        _statusStore.Set(StatusChannelKey, channelId);
-        _logger.Info("已记录状态频道: {ChannelId}", channelId);
+        _statusStore.Set(StatusChannelKey(guildId), channelId);
+        _logger.Info("服务器 {GuildId} 已记录仪表盘频道: {ChannelId}", guildId, channelId);
     }
 
     private Embed BuildStatusEmbed(GuildContext context, ArchiveOutcome outcome, TimeSpan duration)
