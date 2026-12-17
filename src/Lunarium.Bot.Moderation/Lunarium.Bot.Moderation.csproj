@@ -22,6 +22,7 @@
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.Rest/Discord.Net.Rest.csproj" />
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.WebSocket/Discord.Net.WebSocket.csproj" />
     <ProjectReference Include="../Lunarium.Bot.AI/Lunarium.Bot.AI.csproj" />
+    <ProjectReference Include="../Lunarium.Bot.AI.Interaction/Lunarium.Bot.AI.Interaction.csproj" />
     <ProjectReference Include="../Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj" />
     <ProjectReference Include="../Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj" />
   </ItemGroup>

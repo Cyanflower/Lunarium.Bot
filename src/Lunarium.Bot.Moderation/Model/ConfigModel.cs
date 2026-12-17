@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using Lunarium.Bot.AI;
+using Lunarium.Bot.AI.Interaction;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.LocalHttp;
 
@@ -12,7 +13,7 @@ namespace Lunarium.Bot.Moderation.Model;
 /// AI 配置节来自 <see cref="AiConfig"/>；所有密钥仅从密钥文件、环境变量或运行期内存读取，不写入本配置文件。
 /// </para>
 /// </summary>
-public sealed class ModerationConfig : BotConfig<GuildConfig>
+public sealed class ModerationConfig : BotConfig<GuildConfig>, IAiConfigHost
 {
     /// <summary><see cref="RpcConfig.Remote"/> 中的 Archive 服务名称。</summary>
     public const string ArchiveRpcServiceName = "Archive";

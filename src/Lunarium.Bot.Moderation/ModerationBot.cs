@@ -3,6 +3,7 @@ using Discord;
 using Discord.Interactions;
 using Discord.WebSocket;
 using Lunarium.Bot.AI;
+using Lunarium.Bot.AI.Interaction;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.Health;
@@ -47,6 +48,7 @@ public sealed class ModerationBotService : IHostedService
     private readonly ModerationWorkflowService _workflow;
     private readonly LunariumScheduler _scheduler;
     private readonly IAiAgentRunner _agentRunner;
+    private readonly AiKeyEntryNotifier _aiKeyEntryNotifier;
     private bool _isFirstTime = true;
 
     public ModerationBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
@@ -67,6 +69,7 @@ public sealed class ModerationBotService : IHostedService
         _workflow = _privateServices.GetRequiredService<ModerationWorkflowService>();
         _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
         _agentRunner = _privateServices.GetRequiredService<IAiAgentRunner>();
+        _aiKeyEntryNotifier = _privateServices.GetRequiredService<AiKeyEntryNotifier>();
 
         _logger.Info("✅ ModerationBotService 初始化完成。");
     }
@@ -92,6 +95,7 @@ public sealed class ModerationBotService : IHostedService
             .AddHealthMonitor<ModerationConfig>()
             .AddSessionManager()
             .AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<ModerationConfig>>().Value.AiConfig)
+            .AddLunariumAiInteraction<ModerationConfig>()
             // ==== 限流与持久化 ====
             .AddSingleton(provider => RateLimitedExecutor.CreateSmoothPerRequest(
                 concurrency: 10,
@@ -147,6 +151,7 @@ public sealed class ModerationBotService : IHostedService
         _client.MessageDeleted += _workflow.HandleMessageDeletedAsync;
 
         await _interactions.AddModulesAsync(Assembly.GetEntryAssembly(), _privateServices);
+        await _interactions.AddLunariumAiInteractionModulesAsync(_privateServices);
         _logger.Info("斜杠命令与交互模块已加载。");
 
         await _client.LoginAsync(TokenType.Bot, _token.Value);
@@ -215,7 +220,11 @@ public sealed class ModerationBotService : IHostedService
                     guildIds);
 
                 // 启用 AI 预审但未配置 Key 时，在运维日志频道留一个仅部署者/维护者可用的输入入口
-                await NotifyAiKeyEntryIfNeededAsync();
+                await _aiKeyEntryNotifier.NotifyIfKeyMissingAsync(
+                    """
+                    论坛风控 AI 预审需要 DeepSeek API Key。
+                    仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到密钥文件或环境变量。
+                    """);
             }
             else
             {
@@ -245,26 +254,9 @@ public sealed class ModerationBotService : IHostedService
         else
         {
             _logger.Warning(
-                "AI 预审: 未找到 API Key，将暂降级转人工。请配置 AiConfig.ApiKeyFile、设置环境变量 {EnvVar}，或使用 /维护 设置ai密钥 在运行期设置",
+                "AI 预审: 未找到 API Key，将暂降级转人工。请配置 AiConfig.ApiKeyFile、设置环境变量 {EnvVar}，或使用 /llm配置 设置密钥 在运行期设置",
                 aiConfig.ApiKeyEnvironmentVariable);
         }
-    }
-
-    /// <summary>启用 AI 预审且未配置 Key 时，在运维日志频道发一条带"输入"按钮的提示（仅首次就绪）。</summary>
-    private async Task NotifyAiKeyEntryIfNeededAsync()
-    {
-        if (!_configLoader.Value.AiConfig.Enabled || _agentRunner.IsAvailable)
-        {
-            return;
-        }
-
-        await _notifier.SendKeyEntryMessageAsync(
-            _configLoader.Value.DeployerConfig.LogChannelId,
-            ModerationAiKeyEntry.ButtonCustomId,
-            """
-            论坛风控 AI 预审需要 DeepSeek API Key。
-            仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到密钥文件或环境变量。
-            """);
     }
 
     private async Task HandleMessageReceivedAsync(SocketMessage message)

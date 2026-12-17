@@ -172,7 +172,7 @@ public interface IAiAgentRunner
 
 遵循 `ConfigLoader<ModerationConfig>` + `BotConfig<GuildConfig>`（来自 `Lunarium.Bot.Framework`）+ `AiConfig`（来自 `Lunarium.Bot.AI`）+ `UnmappedMemberHandling.Disallow`；健康上报配置已合并进主配置的 `HealthConfig` 节（不再使用独立 `appsettings.health.json`）。**所有密钥不写入配置文件**：
 - `MODERATION_BOT_TOKEN`（环境变量，必填）：Moderation Bot Token
-- AI API Key（可选，缺省自动降级直推人工）：按 `运行期内存（/维护 设置ai密钥）> AiConfig.ApiKeyFile > AiConfig.ApiKeyEnvironmentVariable（默认 DEEPSEEK_API_KEY）` 解析
+- AI API Key（可选，缺省自动降级直推人工）：按 `运行期内存（/llm配置 设置密钥）> AiConfig.ApiKeyFile（支持 /llm配置 重载密钥 / 覆盖密钥）> AiConfig.ApiKeyEnvironmentVariable（默认 DEEPSEEK_API_KEY）` 解析
 - Archive RPC Token（可选）：按 `RpcConfig.Remote.Archive.AuthTokenFile > AuthTokenEnvVar / ARCHIVE_RPC_TOKEN` 解析
 
 ```csharp
@@ -466,14 +466,15 @@ stateDiagram-v2
 | `/风控 撤销` | `<记录ID> <原因> [解除禁言=false]` | 软撤销账本记录并重算有效次数；可选同步解除 Discord 禁言；若关联 `ModCase`，原地刷新原审单卡片至 `Revoked` 并追加撤销日志（不自动解档帖子，提示可配合 `/锁帖 解锁` / `/优先归档 移除`） |
 | `/风控 清零` | `<用户> <原因>` | 更新该用户的 `LastManualResetAt`（不硬删历史记录），清零当前有效违规计数，并在日志频道留痕 |
 
-#### 维护斜杠命令（`/维护`）
+#### 维护与 LLM 斜杠命令（`/维护` 与共享 `/llm配置`）
 
-| 命令 | 权限 | 行为 |
+| 命令 | 来源 / 权限 | 行为 |
 |---|---|---|
-| `/维护 编辑配置` | 已有配置：`RequireInChannel(StaffCommandChannelId)`（非 0 时）→ `MaintainerBypass` → `RequireRole(StaffRoleIds)`；无配置：`RequireMaintainer` | 公开展示本服务器 `GuildConfigs[guildId]` 面板（带 `AllowedMentions.None` 避免提及刷屏）：开启 `AllowModifyByInteraction` 时创建 `SessionManager` 会话（前缀 `modcfg`），支持编辑身份组、监控论坛白名单、管理与输出频道及 4 组规则阈值/恢复默认，点「应用」经二次鉴权后通过 `ConfigLoader.TryUpdate` 原子落盘并记 `Audit.ConfigEditor`；关闭 `AllowModifyByInteraction` 时直接渲染只读预览 |
-| `/维护 设置ai密钥` | 仅维护者（`RequireMaintainer`） | ephemeral 模态窗写入运行期内存 AI Key（覆盖密钥文件与环境变量，重启后自动回落） |
-| `/维护 清除ai密钥` | 仅维护者（`RequireMaintainer`） | 清除运行期内存 Key，ephemeral 回报当前实际回落来源（密钥文件 / 环境变量 / 无） |
-| `/维护 ai状态` | 仅维护者（`RequireMaintainer`） | ephemeral 展示当前 AI 开关、模型、思考力度、超时与实际生效的密钥来源（`IAiKeyProvider.GetActiveKeySource()`），不回显密钥内容 |
+| `/维护 编辑配置` | `Moderation`；已有配置：`RequireInChannel(StaffCommandChannelId)`（非 0 时）→ `MaintainerBypass` → `RequireRole(StaffRoleIds)`；无配置：`RequireMaintainer` | 公开展示本服务器 `GuildConfigs[guildId]` 面板（带 `AllowedMentions.None` 避免提及刷屏）：开启 `AllowModifyByInteraction` 时创建 `SessionManager` 会话（前缀 `modcfg`），支持编辑身份组、监控论坛白名单、管理与输出频道及 4 组规则阈值/恢复默认，点「应用」经二次鉴权后通过 `ConfigLoader.TryUpdate` 原子落盘并记 `Audit.ConfigEditor`；关闭 `AllowModifyByInteraction` 时直接渲染只读预览 |
+| `/llm配置 编辑` | `Lunarium.Bot.AI.Interaction`；仅维护者（`RequireMaintainer`） | 公开展示通用 `AiConfig` 运行参数编辑面板（开关、`BaseUrl`、模型、思考力度、超时、重试，热生效；关闭 `AllowModifyByInteraction` 时只读预览；绝不暴露或改写 `ApiKeyFile` 路径） |
+| `/llm配置 状态` | `Lunarium.Bot.AI.Interaction`；仅维护者 | ephemeral 展示当前 LLM 参数、密钥文件可读状态与实际生效密钥来源，不回显密钥内容 |
+| `/llm配置 设置密钥` / `清除密钥` | `Lunarium.Bot.AI.Interaction`；仅维护者 | 设置或清除进程内存中的运行期 AI Key（含运维频道启动缺 Key 入口按钮 `ai:key:entry`） |
+| `/llm配置 重载密钥` / `覆盖密钥` | `Lunarium.Bot.AI.Interaction`；仅维护者（`覆盖密钥` 另需 `AllowModifyByInteraction == true`） | 校验重读或以 `0600` 权限原子覆写已配置的 `AiConfig.ApiKeyFile`，成功后清除运行期覆盖使其立即生效 |
 
 ---
 
@@ -540,7 +541,7 @@ src/
     │   └── ModerationConfigEditorSession.cs # /维护 编辑配置 会话草稿、并发互斥与面板渲染（modcfg）
     └── AppInteraction/
         ├── StaffGuard.cs                   # 统一 RuleEngine 规则构造
-        ├── MaintainCommands.cs             # /维护 编辑配置 | 设置ai密钥 | 清除ai密钥 | ai状态
+        ├── MaintainCommands.cs             # /维护 编辑配置（/llm配置 由 Lunarium.Bot.AI.Interaction 提供）
         ├── ConfigEditorModule.cs           # modcfg:*:* 配置编辑器按钮 & Modal 交互（二次鉴权 + TryUpdate）
         ├── ModerationButtonModule.cs       # 按钮 & Modal 交互（ignoreGroupNames: true + 二次鉴权）
         └── ModerationCommands.cs           # /风控 查询 | 处罚 | 撤销 | 清零
