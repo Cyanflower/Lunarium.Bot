@@ -29,12 +29,12 @@
 
 | 项目 | 类型 | 架构状态 | 说明 |
 | --- | --- | --- | --- |
-| `Lunarium.Bot.Ticket` | 应用 | ✅ 标准 | 参考实现；工单提交 / 审批 / 归档 / LLM 建议 / 自动通过 / 安抚 |
-| `Lunarium.Bot.Moderation` | 应用 | ✅ 标准 | 论坛防刷屏与反恶意顶帖风控；采用 `BotConfig<T>` / `AiConfig` / `RpcConfig` / `HealthConfig` 单文件配置与多轮 AI 预审 Agent |
+| `Lunarium.Bot.Ticket` | 应用 | ✅ 标准 | 参考实现；工单提交 / 审批 / 归档 / LLM 建议（`/llm配置`）/ 自动通过 / 安抚，采用 `BotConfig<T>` + `AiConfig` |
+| `Lunarium.Bot.Moderation` | 应用 | ✅ 标准 | 论坛防刷屏与反恶意顶帖风控；采用 `BotConfig<T>` + `AiConfig`（`/llm配置`）+ `RpcConfig` 与多轮 AI 预审 Agent |
 | `Lunarium.Bot.Framework` | 共享库 | ✅ 标准 | 仓库内 bot 基础设施的唯一来源（原 `Lunarium.Bot.Extensions`） |
 | `Lunarium.Bot.AI` | 共享库 | ✅ 标准 | DeepSeek Responses 推理客户端（单次 `IAiClient` + 多轮工具调用 `IAiAgentRunner`），含公共 `AiConfig`、密钥文件与热更新 |
 | `Lunarium.Bot.AI.Interaction` | 共享库 | ✅ 标准 | `Framework` × `AI` 交互桥接层：通用 `/llm配置`（编辑 / 状态 / 设置·清除·重载·覆盖密钥）与缺 Key 运维频道入口按钮 |
-| `Lunarium.Bot.Archive` | 应用 | 🚧 迁移中 | 已切到 Framework，现代化改造尚未完成 |
+| `Lunarium.Bot.Archive` | 应用 | ✅ 标准 | 论坛 / 线程自动归档、优先归档、置顶监控、临时锁帖与本机 RPC 服务端；采用 `BotConfig<T>` + `RpcConfig.Local` |
 | `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 扩展 / 健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`；仍自带 `ConfigLoader`、`AuthUtils` 与旧消息拼装 |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
 | `Lunarium.Bot.Lum` | 应用 | 🧪 本机实验 | 已入库，`slnx` 中已登记；尚未迁移到 Framework |
@@ -118,8 +118,8 @@ new ServiceCollection()
 
 | 模式 | 文件 | 内容 | 是否入库 |
 | --- | --- | --- | --- |
-| 新标准（`Moderation`、`_template`） | `appsettings.json` | 继承 `BotConfig<TGuildConfig>` 的完整单文件配置（`DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`，AI Bot 另含 `AiConfig`） | 否，只提交 `appsettings.template.json` |
-| 存量旧项目（`Ticket` / `Archive` / `DataCenter`） | `appsettings.json` + `appsettings.health.json` | 业务配置与独立健康监控配置分文件 | 主配置不入库；`appsettings.health.json` 无敏感信息可入库 |
+| 新标准（`Ticket` / `Archive` / `Moderation` / `_template`） | `appsettings.json` | 继承 `BotConfig<TGuildConfig>` 的完整单文件配置（`DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`，AI Bot 另含 `AiConfig`） | 否，只提交 `appsettings.template.json` |
+| 存量旧项目（`DataCenter`） | `appsettings.json` + `appsettings.health.json` | 业务配置与独立健康监控配置分文件 | 主配置不入库；`appsettings.health.json` 无敏感信息可入库 |
 
 > **密钥规范**：Bot Token、AI API Key、RPC 内部 Token 均禁止写入 `appsettings.json`。新标准通过环境变量、独立密钥文件（`AiConfig.ApiKeyFile`、`RpcConfig.*AuthTokenFile`，由 `SecretFileReader` 按 4 KB 上限读取并自动 Trim）或运行期内存注入（`IAiKeyConfigurator`）提供。
 
@@ -297,19 +297,19 @@ Bot 基础设施的唯一来源。按目录划分：
 
 ### 4.1 `Lunarium.Bot.Ticket`（参考实现）
 
-工单机器人：提交入口 → 审核（可选 LLM 建议）→ 建频道 / 生命周期 → 归档（HTML + 附件 ZIP）→ 删除队列；支持自动通过、无人回复安抚、运行期设置 AI Key。
+工单机器人：提交入口 → 审核（可选 LLM 建议，接入 `Lunarium.Bot.AI.Interaction` 提供 `/llm配置`）→ 建频道 / 生命周期 → 归档（HTML + 附件 ZIP）→ 删除队列；支持自动通过、无人回复安抚；采用 `BotConfig<GuildConfig>` + `AiConfig` 单文件配置。
 
 阅读顺序建议：`Program.cs` → `TicketBot.cs` → `LogConfigurator.cs` → `Model/ConfigModel.cs` → `AppInteraction/` → `TicketService/`。
 
 ### 4.2 `Lunarium.Bot.Moderation`（标准）
 
-论坛防刷屏与反恶意顶帖风控机器人：实时监听白名单论坛消息并维护 24h 双索引滑动缓存（`DirtyDebouncer` + `DocumentStore`）与 `Lunarium.Scheduler` 定期清理/幽灵顶帖观察任务 → 规则检测 → `IAiAgentRunner` 多轮纯缓存工具预审 → 管理待审卡片 / AI 放行灰卡与人工捞回 → 管理员拍板后幂等执行提醒 / 禁言、通过 `LocalHttpClient` 调 `Archive` RPC 优先归档/锁帖、7 天清零违规账本与脱敏对外公示；另提供 `/风控` 与 `/维护` 命令组。
+论坛防刷屏与反恶意顶帖风控机器人：实时监听白名单论坛消息并维护 24h 双索引滑动缓存（`DirtyDebouncer` + `DocumentStore`）与 `Lunarium.Scheduler` 定期清理/幽灵顶帖观察任务 → 规则检测 → `IAiAgentRunner` 多轮纯缓存工具预审 → 管理待审卡片 / AI 放行灰卡与人工捞回 → 管理员拍板后幂等执行提醒 / 禁言、通过 `LocalHttpClient` 调 `Archive` RPC 优先归档/锁帖、7 天清零违规账本与脱敏对外公示；另提供 `/风控`、`/维护 编辑配置` 与共享 `/llm配置` 命令组。
 
-采用最新单文件配置基类 `BotConfig<GuildConfig>` + `AiConfig`（详见 [`src/Lunarium.Bot.Moderation/DESIGN.md`](./src/Lunarium.Bot.Moderation/DESIGN.md)）。
+采用统一单文件配置基类 `BotConfig<GuildConfig>` + `AiConfig`（详见 [`src/Lunarium.Bot.Moderation/DESIGN.md`](./src/Lunarium.Bot.Moderation/DESIGN.md)）。
 
-### 4.3 `Lunarium.Bot.Archive`（迁移中）
+### 4.3 `Lunarium.Bot.Archive`（标准）
 
-论坛 / 线程生命周期管理：按上限自动归档最不活跃帖子（仅在超限时才逐帖取最后活跃时间），每轮向状态频道维护一条归档报告。已切到 Framework；旧的优先归档与置顶监控实现已移除，现有新实现：优先归档（`/优先归档` 与 `PriorityArchiveService`）、置顶监控（`PinnedMonitoring`，`/维护 置顶状态` 与置顶告警交互）、临时锁帖（`/锁帖` 与 `ThreadLockService`），以及内部 RPC / Proto 接口。配置走 `/维护 编辑配置` 面板，全局间隔用 `/维护 重设间隔`，立即执行用 `/维护 立即归档`。
+论坛 / 线程生命周期管理：按上限自动归档最不活跃帖子（仅在超限时才逐帖取最后活跃时间），每轮向运维日志频道维护一条归档报告。已全面迁移至 `BotConfig<GuildConfig>` 与 `RpcConfig.Local`（默认端口 `52002`，支持 `AuthTokenFile` / `ARCHIVE_RPC_TOKEN`）；包含优先归档（`/优先归档` 与 `PriorityArchiveService`）、置顶监控（`PinnedMonitoring`，`/维护 置顶状态` 与置顶告警交互）、临时锁帖（`/锁帖` 与 `ThreadLockService`）及内部 RPC / Proto 接口。配置走 `/维护 编辑配置` 面板，全局间隔用 `/维护 重设间隔`，立即执行用 `/维护 立即归档`。
 
 ### 4.4 `Lunarium.Bot.DataCenter`（部分迁移）
 
@@ -381,9 +381,8 @@ Bot 基础设施的唯一来源。按目录划分：
 
 > 快照：2026-12-17。架构信息以本文为准，功能进度以 `git log` 为准。
 
-- Ticket 已建成并作为参考实现；Framework 完成公共配置基类（`BotConfig<T>` / `DeployerConfig` / `HealthConfig` / `RpcConfig` / `SecretFileReader`）与本机 HTTP RPC 抽离；AI 完成 `IAiAgentRunner` 与 `AiConfig` 热更新扩展
-- Moderation 已按统一单文件配置基类与标准架构建成；`_template` 已同步更新
-- Archive 已切到 Framework 并完成大部分 Ticket 范式改造，剩余少量旧实现待整理（待后续按需迁至 `BotConfig<T>`）
+- Framework 完成公共配置基类（`BotConfig<T>` / `DeployerConfig` / `HealthConfig` / `RpcConfig` / `SecretFileReader`）与本机 HTTP RPC 抽离；AI 完成 `IAiAgentRunner` 与 `AiConfig` 热更新扩展；`AI.Interaction` 抽离通用 `/llm配置` 交互桥接层
+- Ticket、Archive、Moderation 与 `_template` 均已统一至单文件 `BotConfig<T>`（Ticket / Moderation 接入 `/llm配置`，Archive RPC 接入 `RpcConfig.Local`）
 - DataCenter 已迁移 Program / 日志 / 调度 / Framework 接入，剩余配置、鉴权、消息模板待迁移
 - SearchBot 仍为旧架构（引用已删除的仓库内 Logger / Scheduler，当前无法编译）；Examples 已移除
 
