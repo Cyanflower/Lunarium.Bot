@@ -1,0 +1,840 @@
+using System.Reflection;
+using System.Text.Json;
+using Discord;
+using Discord.Interactions;
+using Discord.WebSocket;
+using Lunarium.Bot.AI;
+using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.Interaction;
+using Lunarium.Bot.Moderation.AppInteraction;
+using Lunarium.Bot.Moderation.InteractionSession;
+using Lunarium.Bot.Moderation.Model;
+using Lunarium.Logging;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Lunarium.Bot.Moderation.Tests;
+
+public sealed class ConfigEditorTests
+{
+    private const ulong ConfiguredGuildId = 10001UL;
+    private const ulong UnconfiguredGuildId = 20002UL;
+    private const ulong OtherGuildId = 30003UL;
+    private const ulong StaffCommandChannelId = 50001UL;
+    private const ulong WrongChannelId = 59999UL;
+    private const ulong StaffRoleId = 60001UL;
+    private const ulong DeployerUserId = 1001UL;
+    private const ulong PrimaryMaintainerUserId = 1002UL;
+    private const ulong StaffUserId = 2001UL;
+    private const ulong StrangerUserId = 9999UL;
+
+    [Fact]
+    public void ModerationThresholdLimits_MatchesRuleThresholdsValidateBoundaries()
+    {
+        var minValid = new RuleThresholds
+        {
+            MinSubstantiveChars = ModerationThresholdLimits.MinSubstantiveCharsMin,
+            BurstMergeMinutes = ModerationThresholdLimits.BurstMergeMinutesMin,
+            NonOpRepeatWindowMinutes = ModerationThresholdLimits.NonOpRepeatWindowMinutesMin,
+            NonOpRepeatMinCount = ModerationThresholdLimits.NonOpRepeatMinCountMin,
+            CrossThreadWindowMinutes = ModerationThresholdLimits.CrossThreadWindowMinutesMin,
+            CrossThreadMinThreads = ModerationThresholdLimits.CrossThreadMinThreadsMin,
+            OpSelfBumpWindowHours = ModerationThresholdLimits.OpSelfBumpWindowHoursMin,
+            OpSelfBumpMinCount = ModerationThresholdLimits.OpSelfBumpMinCountMin,
+            OpOtherReplyExemptMinutes = ModerationThresholdLimits.OpOtherReplyExemptMinutesMin,
+            GhostDeleteMaxAgeMinutes = ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMin,
+            GhostFollowupWaitMinutes = ModerationThresholdLimits.GhostFollowupWaitMinutesMin,
+            GhostBumpWindowHours = ModerationThresholdLimits.GhostBumpWindowHoursMin,
+            GhostBumpMinCount = ModerationThresholdLimits.GhostBumpMinCountMin,
+            CleanResetDays = ModerationThresholdLimits.CleanResetDaysMin,
+        };
+        Assert.Empty(ConfigValidation.Validate(minValid));
+
+        var maxValid = new RuleThresholds
+        {
+            MinSubstantiveChars = ModerationThresholdLimits.MinSubstantiveCharsMax,
+            BurstMergeMinutes = ModerationThresholdLimits.BurstMergeMinutesMax,
+            NonOpRepeatWindowMinutes = ModerationThresholdLimits.NonOpRepeatWindowMinutesMax,
+            NonOpRepeatMinCount = ModerationThresholdLimits.NonOpRepeatMinCountMax,
+            CrossThreadWindowMinutes = ModerationThresholdLimits.CrossThreadWindowMinutesMax,
+            CrossThreadMinThreads = ModerationThresholdLimits.CrossThreadMinThreadsMax,
+            OpSelfBumpWindowHours = ModerationThresholdLimits.OpSelfBumpWindowHoursMax,
+            OpSelfBumpMinCount = ModerationThresholdLimits.OpSelfBumpMinCountMax,
+            OpOtherReplyExemptMinutes = ModerationThresholdLimits.OpOtherReplyExemptMinutesMax,
+            GhostDeleteMaxAgeMinutes = ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMax,
+            GhostFollowupWaitMinutes = ModerationThresholdLimits.GhostFollowupWaitMinutesMax,
+            GhostBumpWindowHours = ModerationThresholdLimits.GhostBumpWindowHoursMax,
+            GhostBumpMinCount = ModerationThresholdLimits.GhostBumpMinCountMax,
+            CleanResetDays = ModerationThresholdLimits.CleanResetDaysMax,
+        };
+        Assert.Empty(ConfigValidation.Validate(maxValid));
+
+        var allOutOfRange = new RuleThresholds
+        {
+            MinSubstantiveChars = ModerationThresholdLimits.MinSubstantiveCharsMin - 1,
+            BurstMergeMinutes = ModerationThresholdLimits.BurstMergeMinutesMax + 1,
+            NonOpRepeatWindowMinutes = ModerationThresholdLimits.NonOpRepeatWindowMinutesMin - 1,
+            NonOpRepeatMinCount = ModerationThresholdLimits.NonOpRepeatMinCountMax + 1,
+            CrossThreadWindowMinutes = ModerationThresholdLimits.CrossThreadWindowMinutesMin - 1,
+            CrossThreadMinThreads = ModerationThresholdLimits.CrossThreadMinThreadsMax + 1,
+            OpSelfBumpWindowHours = ModerationThresholdLimits.OpSelfBumpWindowHoursMin - 1,
+            OpSelfBumpMinCount = ModerationThresholdLimits.OpSelfBumpMinCountMax + 1,
+            OpOtherReplyExemptMinutes = ModerationThresholdLimits.OpOtherReplyExemptMinutesMin - 1,
+            GhostDeleteMaxAgeMinutes = ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMax + 1,
+            GhostFollowupWaitMinutes = ModerationThresholdLimits.GhostFollowupWaitMinutesMin - 1,
+            GhostBumpWindowHours = ModerationThresholdLimits.GhostBumpWindowHoursMax + 1,
+            GhostBumpMinCount = ModerationThresholdLimits.GhostBumpMinCountMin - 1,
+            CleanResetDays = ModerationThresholdLimits.CleanResetDaysMax + 1,
+        };
+        Assert.Equal(14, ConfigValidation.Validate(allOutOfRange).Count);
+    }
+
+    [Fact]
+    public void ModerationConfigEditorSession_DraftIsolationRenderingAndLifecycle_RespectDiscordLimits()
+    {
+        var original = new GuildConfig
+        {
+            MonitorForumChannelIds = [20001UL],
+            StaffRoleIds = [StaffRoleId],
+            ExemptRoleIds = [60002UL],
+            ReviewChannelId = 40001UL,
+            AuditLogChannelId = 40002UL,
+            PublicityChannelId = 40003UL,
+            StaffCommandChannelId = StaffCommandChannelId,
+        };
+
+        var context = new ModerationConfigEditorContext(
+            ConfiguredGuildId,
+            "TestGuild",
+            original,
+            IsNew: false,
+            AllowModify: true);
+        var session = context.CreateSession($"{DeployerUserId}|abc1234567", DateTimeOffset.UtcNow.AddHours(1));
+
+        // 1. 活跃态渲染：组件总数不超过 Discord 40 上限，且 10 个按钮齐全且启用
+        var activeRendered = session.Render();
+        var activeCount = CountAllComponents(activeRendered);
+        Assert.True(activeCount <= 40, $"Component count {activeCount} exceeded Discord limit 40");
+        Assert.Equal(23, activeCount);
+
+        var activeButtons = CollectButtons(activeRendered);
+        Assert.Equal(10, activeButtons.Count);
+        Assert.All(activeButtons, button =>
+        {
+            Assert.False(button.IsDisabled);
+            Assert.StartsWith($"{ModerationConfigEditorSession.ScopeName}:", button.CustomId);
+            Assert.EndsWith($":{session.SessionId}", button.CustomId);
+        });
+
+        // 2. 修改草稿不污染原始 GuildConfig
+        session.SetRoles([61001UL, 61001UL, 0UL], [62001UL]);
+        session.SetMonitorForumChannelIds([21001UL, 21002UL, 21001UL]);
+        session.SetChannels(41001UL, 0UL, 41003UL, 0UL);
+        session.SetBaseThresholds(8, 5, 14);
+        Assert.Equal([StaffRoleId], original.StaffRoleIds);
+        Assert.Equal(40001UL, original.ReviewChannelId);
+        Assert.Equal(5, original.Thresholds.MinSubstantiveChars);
+
+        Assert.Equal([61001UL], session.Snapshot.StaffRoleIds);
+        Assert.Equal([21001UL, 21002UL], session.Snapshot.MonitorForumChannelIds);
+        Assert.Equal(8, session.Snapshot.Thresholds.MinSubstantiveChars);
+
+        var updatedText = CollectAllTextDisplays(session.Render());
+        Assert.Contains("TestGuild", updatedText);
+        Assert.Contains("<@&61001>", updatedText);
+        Assert.Contains("<#21001>", updatedText);
+        Assert.Contains("<#41001>", updatedText);
+        Assert.Contains("**8** 字", updatedText);
+
+        // 3. 恢复默认只重置阈值
+        session.ResetThresholdsToDefault();
+        Assert.Equal(5, session.Snapshot.Thresholds.MinSubstantiveChars);
+        Assert.Equal(41001UL, session.Snapshot.ReviewChannelId);
+
+        // 4. Complete 后：编辑按钮全部禁用、隐藏应用/取消、状态文案切换
+        session.Complete();
+        Assert.True(session.IsFinished);
+        Assert.True(session.IsCompleted);
+        var completedRendered = session.Render();
+        var completedButtons = CollectButtons(completedRendered);
+        Assert.Equal(8, completedButtons.Count);
+        Assert.All(completedButtons, button => Assert.True(button.IsDisabled));
+        Assert.Contains("配置已应用", CollectAllTextDisplays(completedRendered));
+
+        // 5. Cancel 分支同样禁用按钮并显示取消状态，且 TryBeginApply/TryCancel 互斥防并发双击
+        var cancelSession = context.CreateSession($"{DeployerUserId}|xyz9876543", DateTimeOffset.UtcNow.AddHours(1));
+        Assert.True(cancelSession.TryBeginApply());
+        Assert.False(cancelSession.TryBeginApply());
+        Assert.False(cancelSession.TryCancel());
+        cancelSession.EndApply(succeeded: false);
+        Assert.True(cancelSession.TryCancel());
+        Assert.False(cancelSession.TryCancel());
+        Assert.False(cancelSession.TryBeginApply());
+        Assert.True(cancelSession.IsFinished);
+        Assert.True(cancelSession.IsCancelled);
+        var cancelledRendered = cancelSession.Render();
+        Assert.All(CollectButtons(cancelledRendered), button => Assert.True(button.IsDisabled));
+        Assert.Contains("已取消", CollectAllTextDisplays(cancelledRendered));
+    }
+
+    [Fact]
+    public async Task InteractionService_AddModulesAsync_LoadsMaintainAndConfigEditorModulesCleanly()
+    {
+        var dir = CreateTempDir();
+        var logger = CreateLogger();
+        try
+        {
+            var loader = CreateConfigLoader(dir, logger, staffCommandChannelId: StaffCommandChannelId);
+            using var sessionManager = new SessionManager(logger);
+            using var client = new DiscordSocketClient();
+            using var interactions = new InteractionService(client);
+
+            var services = new ServiceCollection()
+                .AddSingleton(logger)
+                .AddSingleton(loader)
+                .AddSingleton(sessionManager)
+                .AddLunariumAi(proxyUrl: null, _ => loader.Value.AiConfig)
+                .BuildServiceProvider();
+
+            await using (services)
+            {
+                var maintainModule = await interactions.AddModuleAsync<MaintainCommands>(services);
+                var editorModule = await interactions.AddModuleAsync<ConfigEditorModule>(services);
+
+                Assert.Equal("维护", maintainModule.SlashGroupName);
+                Assert.Contains(maintainModule.SlashCommands, cmd => cmd.Name == "编辑配置");
+                Assert.Contains(maintainModule.SlashCommands, cmd => cmd.Name == "ai状态");
+                Assert.Contains(editorModule.ComponentCommands, cmd => cmd.Name == "modcfg:*:*");
+                Assert.Contains(editorModule.ModalCommands, cmd => cmd.Name == "modcfg:*:*");
+            }
+        }
+        finally
+        {
+            await DisposeLoggerAsync(logger);
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public void ModerationConfigEditorSession_RenderReadOnlyPreview_HidesAllButtonsAndShowsHint()
+    {
+        var existing = new GuildConfig
+        {
+            MonitorForumChannelIds = [20001UL],
+            StaffRoleIds = [StaffRoleId],
+            ReviewChannelId = 40001UL,
+        };
+
+        var existingPreview = ModerationConfigEditorSession.RenderReadOnlyPreview(
+            ConfiguredGuildId,
+            "ReadOnlyGuild",
+            existing,
+            isNew: false);
+
+        Assert.Empty(CollectButtons(existingPreview));
+        var existingText = CollectAllTextDisplays(existingPreview);
+        Assert.Contains("只读", existingText);
+        Assert.Contains("AllowModifyByInteraction = false", existingText);
+        Assert.Contains("<#40001>", existingText);
+
+        var newPreview = ModerationConfigEditorSession.RenderReadOnlyPreview(
+            UnconfiguredGuildId,
+            "NewGuild",
+            new GuildConfig(),
+            isNew: true);
+
+        Assert.Empty(CollectButtons(newPreview));
+        var newText = CollectAllTextDisplays(newPreview);
+        Assert.Contains("未配置", newText);
+        Assert.Contains("AllowModifyByInteraction = false", newText);
+    }
+
+    [Fact]
+    public void ConfigEditorModule_AllSevenModalBuilders_SucceedForEmptyAndPopulatedConfigs()
+    {
+        var emptyConfig = new GuildConfig();
+        var oversizedConfig = new GuildConfig
+        {
+            MonitorForumChannelIds = Enumerable.Range(1, 30).Select(i => (ulong)(20000 + i)).ToList(),
+            StaffRoleIds = Enumerable.Range(1, 30).Select(i => (ulong)(30000 + i)).ToList(),
+            ExemptRoleIds = [60001UL, 60002UL],
+            ReviewChannelId = 40001UL,
+            AuditLogChannelId = 40002UL,
+            PublicityChannelId = 40003UL,
+            StaffCommandChannelId = StaffCommandChannelId,
+        };
+
+        var id = new CustomId(ModerationConfigEditorSession.ScopeName, "test", $"{DeployerUserId}|abcdefghij");
+
+        foreach (var cfg in new[] { emptyConfig, oversizedConfig })
+        {
+            var rolesModal = ConfigEditorModule.BuildRolesModal(id, cfg);
+            Assert.Equal("编辑身份组", rolesModal.Title);
+            Assert.Equal(2, rolesModal.Component.Components.Count);
+
+            var forumsModal = ConfigEditorModule.BuildForumsModal(id, cfg);
+            Assert.Equal("编辑监控论坛白名单", forumsModal.Title);
+            Assert.Single(forumsModal.Component.Components);
+
+            var channelsModal = ConfigEditorModule.BuildChannelsModal(id, cfg);
+            Assert.Equal("编辑管理与输出频道", channelsModal.Title);
+            Assert.Equal(4, channelsModal.Component.Components.Count);
+
+            var baseModal = ConfigEditorModule.BuildBaseThresholdsModal(id, cfg.Thresholds);
+            Assert.Equal(3, baseModal.Component.Components.Count);
+
+            var nonOpModal = ConfigEditorModule.BuildNonOpThresholdsModal(id, cfg.Thresholds);
+            Assert.Equal(4, nonOpModal.Component.Components.Count);
+
+            var opModal = ConfigEditorModule.BuildOpSelfBumpThresholdsModal(id, cfg.Thresholds);
+            Assert.Equal(3, opModal.Component.Components.Count);
+
+            var ghostModal = ConfigEditorModule.BuildGhostBumpThresholdsModal(id, cfg.Thresholds);
+            Assert.Equal(4, ghostModal.Component.Components.Count);
+        }
+    }
+
+    [Fact]
+    public void ConfigEditorModule_TryApplyModalSubmission_ParsesValidInputsAndPreservesDraftOnFailure()
+    {
+        var session = new ModerationConfigEditorContext(
+                ConfiguredGuildId,
+                "ParseGuild",
+                new GuildConfig { ReviewChannelId = 40001UL },
+                IsNew: false,
+                AllowModify: true)
+            .CreateSession($"{DeployerUserId}|parse12345", DateTimeOffset.UtcNow.AddHours(1));
+
+        // 1. 身份组（去重并忽略 0/非法值）
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditRoles,
+            MakeModalData(
+                (ConfigEditorModule.FieldRolesStaff, null, ["60001", "60001", "0", "bad"]),
+                (ConfigEditorModule.FieldRolesExempt, null, ["60009"])),
+            session,
+            out _));
+        Assert.Equal([60001UL], session.Snapshot.StaffRoleIds);
+        Assert.Equal([60009UL], session.Snapshot.ExemptRoleIds);
+
+        // 2. 监控论坛（支持清空）
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditForums,
+            MakeModalData((ConfigEditorModule.FieldMonitorForums, null, ["20001", "20002"])),
+            session,
+            out _));
+        Assert.Equal([20001UL, 20002UL], session.Snapshot.MonitorForumChannelIds);
+
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditForums,
+            MakeModalData((ConfigEditorModule.FieldMonitorForums, null, [])),
+            session,
+            out _));
+        Assert.Empty(session.Snapshot.MonitorForumChannelIds);
+
+        // 3. 频道：缺少必填 ReviewChannelId 必须失败且不改写草稿
+        Assert.False(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditChannels,
+            MakeModalData(
+                (ConfigEditorModule.FieldChannelReview, null, []),
+                (ConfigEditorModule.FieldChannelAuditLog, null, ["40099"])),
+            session,
+            out var channelError));
+        Assert.Contains("必填", channelError);
+        Assert.Equal(40001UL, session.Snapshot.ReviewChannelId);
+        Assert.Equal(0UL, session.Snapshot.AuditLogChannelId);
+
+        // 频道合法提交（可选频道留空置 0）
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditChannels,
+            MakeModalData(
+                (ConfigEditorModule.FieldChannelReview, null, ["41001"]),
+                (ConfigEditorModule.FieldChannelAuditLog, null, ["41002"]),
+                (ConfigEditorModule.FieldChannelPublicity, null, []),
+                (ConfigEditorModule.FieldChannelStaffCmd, null, ["41004"])),
+            session,
+            out _));
+        Assert.Equal(41001UL, session.Snapshot.ReviewChannelId);
+        Assert.Equal(41002UL, session.Snapshot.AuditLogChannelId);
+        Assert.Equal(0UL, session.Snapshot.PublicityChannelId);
+        Assert.Equal(41004UL, session.Snapshot.StaffCommandChannelId);
+
+        // 4. 基础阈值：支持首尾空白；某项越界时原子失败，不半改其他字段
+        Assert.False(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditBase,
+            MakeModalData(
+                (ConfigEditorModule.FieldMinSubstantiveChars, "10", null),
+                (ConfigEditorModule.FieldBurstMergeMinutes, "5", null),
+                (ConfigEditorModule.FieldCleanResetDays, "999", null)),
+            session,
+            out var baseError));
+        Assert.Contains("清零天数", baseError);
+        Assert.Equal(5, session.Snapshot.Thresholds.MinSubstantiveChars);
+
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditBase,
+            MakeModalData(
+                (ConfigEditorModule.FieldMinSubstantiveChars, " 8 ", null),
+                (ConfigEditorModule.FieldBurstMergeMinutes, "4", null),
+                (ConfigEditorModule.FieldCleanResetDays, "14", null)),
+            session,
+            out _));
+        Assert.Equal(8, session.Snapshot.Thresholds.MinSubstantiveChars);
+        Assert.Equal(4, session.Snapshot.Thresholds.BurstMergeMinutes);
+        Assert.Equal(14, session.Snapshot.Thresholds.CleanResetDays);
+
+        // 5. 非 OP 规则阈值
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditNonOp,
+            MakeModalData(
+                (ConfigEditorModule.FieldNonOpRepeatWindow, "90", null),
+                (ConfigEditorModule.FieldNonOpRepeatCount, "4", null),
+                (ConfigEditorModule.FieldCrossThreadWindow, "15", null),
+                (ConfigEditorModule.FieldCrossThreadCount, "5", null)),
+            session,
+            out _));
+        Assert.Equal(90, session.Snapshot.Thresholds.NonOpRepeatWindowMinutes);
+        Assert.Equal(4, session.Snapshot.Thresholds.NonOpRepeatMinCount);
+        Assert.Equal(15, session.Snapshot.Thresholds.CrossThreadWindowMinutes);
+        Assert.Equal(5, session.Snapshot.Thresholds.CrossThreadMinThreads);
+
+        // 6. OP 自顶阈值（他人回复豁免允许 0）
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditOpBump,
+            MakeModalData(
+                (ConfigEditorModule.FieldOpBumpWindow, "48", null),
+                (ConfigEditorModule.FieldOpBumpCount, "6", null),
+                (ConfigEditorModule.FieldOpReplyExempt, "0", null)),
+            session,
+            out _));
+        Assert.Equal(48, session.Snapshot.Thresholds.OpSelfBumpWindowHours);
+        Assert.Equal(6, session.Snapshot.Thresholds.OpSelfBumpMinCount);
+        Assert.Equal(0, session.Snapshot.Thresholds.OpOtherReplyExemptMinutes);
+
+        // 7. 幽灵顶帖阈值
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditGhost,
+            MakeModalData(
+                (ConfigEditorModule.FieldGhostDeleteAge, "45", null),
+                (ConfigEditorModule.FieldGhostFollowupWait, "15", null),
+                (ConfigEditorModule.FieldGhostBumpWindow, "36", null),
+                (ConfigEditorModule.FieldGhostBumpCount, "3", null)),
+            session,
+            out _));
+        Assert.Equal(45, session.Snapshot.Thresholds.GhostDeleteMaxAgeMinutes);
+        Assert.Equal(15, session.Snapshot.Thresholds.GhostFollowupWaitMinutes);
+        Assert.Equal(36, session.Snapshot.Thresholds.GhostBumpWindowHours);
+        Assert.Equal(3, session.Snapshot.Thresholds.GhostBumpMinCount);
+
+        // 8. 未知 action 拒绝
+        Assert.False(ConfigEditorModule.TryApplyModalSubmission("unknown", MakeModalData(), session, out var unknownErr));
+        Assert.Contains("未注册", unknownErr);
+    }
+
+    [Fact]
+    public async Task StaffGuard_ValidateConfigEditorAsync_EnforcesChannelScopeRoleAndCreateModeRules()
+    {
+        var dir = CreateTempDir();
+        var logger = CreateLogger();
+        try
+        {
+            var loader = CreateConfigLoader(dir, logger, staffCommandChannelId: StaffCommandChannelId);
+
+            // 1. 私信（Guild 为 null）必须拒绝
+            var dmResult = await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(guildId: null, channelId: StaffCommandChannelId, userId: DeployerUserId, roleIds: []),
+                loader);
+            Assert.NotNull(dmResult);
+            Assert.Contains("服务器内", CollectAllTextDisplays(dmResult));
+
+            // 2. 跨服会话必须拒绝
+            var crossGuildResult = await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, StaffCommandChannelId, DeployerUserId, []),
+                loader,
+                expectedGuildId: OtherGuildId);
+            Assert.NotNull(crossGuildResult);
+            Assert.Contains("不属于当前服务器", CollectAllTextDisplays(crossGuildResult));
+
+            // 3. 已有配置 + 配了 StaffCommandChannelId：
+            //    维护者在非管理频道也必须被 RequireInChannel 挡住（范围规则优先于 MaintainerBypass）
+            var maintainerWrongChannel = await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, WrongChannelId, DeployerUserId, []),
+                loader);
+            Assert.NotNull(maintainerWrongChannel);
+            Assert.Contains($"<#{StaffCommandChannelId}>", CollectAllTextDisplays(maintainerWrongChannel));
+
+            //    维护者在管理频道通过
+            Assert.Null(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, StaffCommandChannelId, PrimaryMaintainerUserId, []),
+                loader));
+
+            //    管理身份组在管理频道通过，在错误频道被拒
+            Assert.Null(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, StaffCommandChannelId, StaffUserId, [StaffRoleId]),
+                loader));
+            Assert.NotNull(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, WrongChannelId, StaffUserId, [StaffRoleId]),
+                loader));
+
+            //    普通成员在管理频道被拒
+            Assert.NotNull(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, StaffCommandChannelId, StrangerUserId, []),
+                loader));
+
+            // 4. 未配置服务器（新建模式）：严格走 RequireMaintainer，不限频道
+            Assert.Null(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(UnconfiguredGuildId, WrongChannelId, DeployerUserId, []),
+                loader));
+            Assert.Null(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(UnconfiguredGuildId, WrongChannelId, PrimaryMaintainerUserId, []),
+                loader));
+
+            var staffOnUnconfigured = await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(UnconfiguredGuildId, WrongChannelId, StaffUserId, [StaffRoleId]),
+                loader);
+            Assert.NotNull(staffOnUnconfigured);
+            Assert.Contains("维护者", CollectAllTextDisplays(staffOnUnconfigured));
+
+            // 5. StaffCommandChannelId == 0 时不限频道
+            var openLoader = CreateConfigLoader(dir, logger, staffCommandChannelId: 0UL, fileName: "appsettings.open.json");
+            Assert.Null(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, WrongChannelId, StaffUserId, [StaffRoleId]),
+                openLoader));
+            Assert.NotNull(await StaffGuard.ValidateConfigEditorAsync(
+                MakeContext(ConfiguredGuildId, WrongChannelId, StrangerUserId, []),
+                openLoader));
+        }
+        finally
+        {
+            await DisposeLoggerAsync(logger);
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task ApplySessionToConfig_ValidatesAndWritesOnlyTargetGuildPreservingAllOtherSections()
+    {
+        var dir = CreateTempDir();
+        var logger = CreateLogger();
+        try
+        {
+            var loader = CreateConfigLoader(dir, logger, staffCommandChannelId: StaffCommandChannelId);
+
+            // 1. 新建模式未填必填 ReviewChannelId：TryUpdate 拦截且磁盘保持原样
+            var newSession = new ModerationConfigEditorContext(
+                    UnconfiguredGuildId,
+                    "NewGuild",
+                    new GuildConfig(),
+                    IsNew: true,
+                    AllowModify: true)
+                .CreateSession($"{DeployerUserId}|create0001", DateTimeOffset.UtcNow.AddHours(1));
+
+            var failedErrors = ConfigEditorModule.ApplySessionToConfig(loader, newSession);
+            Assert.NotEmpty(failedErrors);
+            Assert.False(loader.Value.GuildConfigs.ContainsKey(UnconfiguredGuildId));
+
+            // 2. 补齐 ReviewChannelId 与自定义阈值后再次应用：成功落盘并即时更新内存快照
+            newSession.SetRoles([61001UL], [61002UL]);
+            newSession.SetMonitorForumChannelIds([22001UL]);
+            newSession.SetChannels(42001UL, 42002UL, 0UL, 42004UL);
+            newSession.SetBaseThresholds(7, 3, 10);
+
+            var okErrors = ConfigEditorModule.ApplySessionToConfig(loader, newSession);
+            Assert.Empty(okErrors);
+
+            // 内存快照即时生效
+            Assert.True(loader.Value.GuildConfigs.TryGetValue(UnconfiguredGuildId, out var saved));
+            Assert.Equal(42001UL, saved.ReviewChannelId);
+            Assert.Equal(7, saved.Thresholds.MinSubstantiveChars);
+            Assert.Equal([22001UL], saved.MonitorForumChannelIds);
+
+            // 原有服务器配置与其他顶层节完全保留、未被误改
+            Assert.True(loader.Value.GuildConfigs.ContainsKey(ConfiguredGuildId));
+            Assert.True(loader.Value.GuildConfigs.ContainsKey(OtherGuildId));
+            Assert.Equal("deepseek-flash", loader.Value.AiConfig.DefaultModel);
+            Assert.Equal(52002, loader.Value.RpcConfig.Remote["Archive"].Port);
+            Assert.Equal(PrimaryMaintainerUserId, loader.Value.DeployerConfig.PrimaryMaintainerId);
+
+            // 从磁盘重新加载验证原子持久化一致
+            var reloaded = new ConfigLoader<ModerationConfig>(logger, loader.FilePath);
+            Assert.True(reloaded.Value.GuildConfigs.TryGetValue(UnconfiguredGuildId, out var reloadedGuild));
+            Assert.Equal(42001UL, reloadedGuild.ReviewChannelId);
+            Assert.Equal(10, reloadedGuild.Thresholds.CleanResetDays);
+            Assert.Equal(3, reloaded.Value.GuildConfigs.Count);
+        }
+        finally
+        {
+            await DisposeLoggerAsync(logger);
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static ConfigLoader<ModerationConfig> CreateConfigLoader(
+        string dir,
+        ILogger logger,
+        ulong staffCommandChannelId,
+        string fileName = "appsettings.json")
+    {
+        var path = Path.Combine(dir, fileName);
+        var cfg = new ModerationConfig
+        {
+            DeployerConfig = new DeployerConfig
+            {
+                DeployerIds = [DeployerUserId],
+                PrimaryMaintainerId = PrimaryMaintainerUserId,
+                LogChannelId = 900001UL,
+                AllowModifyByInteraction = true,
+            },
+            AiConfig = new AiConfig
+            {
+                Enabled = true,
+                DefaultModel = "deepseek-flash",
+                ReasoningEffort = "Low",
+            },
+            GuildConfigs = new Dictionary<ulong, GuildConfig>
+            {
+                [ConfiguredGuildId] = new()
+                {
+                    MonitorForumChannelIds = [20001UL],
+                    StaffRoleIds = [StaffRoleId],
+                    ReviewChannelId = 40001UL,
+                    StaffCommandChannelId = staffCommandChannelId,
+                },
+                [OtherGuildId] = new()
+                {
+                    MonitorForumChannelIds = [29999UL],
+                    StaffRoleIds = [69999UL],
+                    ReviewChannelId = 49999UL,
+                },
+            },
+        };
+        File.WriteAllText(path, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
+        return new ConfigLoader<ModerationConfig>(logger, path);
+    }
+
+    private static IModalInteractionData MakeModalData(
+        params (string CustomId, string? Value, string[]? Values)[] components)
+    {
+        var items = components
+            .Select(entry => CreateModalComponent(entry.CustomId, entry.Value, entry.Values))
+            .ToArray();
+
+        var proxy = DispatchProxy.Create<IModalInteractionData, FakeModalDataProxy>();
+        ((FakeModalDataProxy)(object)proxy).Components = items;
+        return proxy;
+    }
+
+    private static IComponentInteractionData CreateModalComponent(string customId, string? value, string[]? values)
+    {
+        var proxy = DispatchProxy.Create<IComponentInteractionData, FakeModalComponentProxy>();
+        var state = (FakeModalComponentProxy)(object)proxy;
+        state.CustomId = customId;
+        state.Value = value;
+        state.Values = values;
+        return proxy;
+    }
+
+    private static IInteractionContext MakeContext(
+        ulong? guildId,
+        ulong? channelId,
+        ulong userId,
+        IReadOnlyCollection<ulong> roleIds)
+    {
+        IGuild? guild = guildId.HasValue ? CreateFakeGuild(guildId.Value) : null;
+        IMessageChannel? channel = channelId.HasValue ? CreateFakeChannel(channelId.Value) : null;
+        IUser user = CreateFakeGuildUser(userId, roleIds);
+        return new StubInteractionContext(guild, channel, user);
+    }
+
+    private static IGuild CreateFakeGuild(ulong guildId)
+    {
+        var proxy = DispatchProxy.Create<IGuild, FakeIdProxy>();
+        ((FakeIdProxy)(object)proxy).Id = guildId;
+        return proxy;
+    }
+
+    private static IMessageChannel CreateFakeChannel(ulong channelId)
+    {
+        var proxy = DispatchProxy.Create<IMessageChannel, FakeIdProxy>();
+        ((FakeIdProxy)(object)proxy).Id = channelId;
+        return proxy;
+    }
+
+    private static IGuildUser CreateFakeGuildUser(ulong userId, IReadOnlyCollection<ulong> roleIds)
+    {
+        var proxy = DispatchProxy.Create<IGuildUser, FakeGuildUserProxy>();
+        var state = (FakeGuildUserProxy)(object)proxy;
+        state.UserId = userId;
+        state.RoleIds = roleIds;
+        return proxy;
+    }
+
+    private static int CountAllComponents(MessageComponent root)
+    {
+        var count = 0;
+        Walk(root.Components, _ => count++);
+        return count;
+    }
+
+    private static List<ButtonComponent> CollectButtons(MessageComponent root)
+    {
+        var buttons = new List<ButtonComponent>();
+        Walk(root.Components, item =>
+        {
+            if (item is ButtonComponent button)
+            {
+                buttons.Add(button);
+            }
+        });
+        return buttons;
+    }
+
+    private static string CollectAllTextDisplays(MessageComponent root)
+    {
+        var texts = new List<string>();
+        Walk(root.Components, item =>
+        {
+            if (item is TextDisplayComponent td)
+            {
+                texts.Add(td.Content);
+            }
+        });
+        return string.Join("\n", texts);
+    }
+
+    private static void Walk(IEnumerable<IMessageComponent> components, Action<IMessageComponent> visitor)
+    {
+        foreach (var item in components)
+        {
+            visitor(item);
+            switch (item)
+            {
+                case ContainerComponent container:
+                    Walk(container.Components, visitor);
+                    break;
+                case ActionRowComponent row:
+                    Walk(row.Components, visitor);
+                    break;
+                case SectionComponent section:
+                    Walk(section.Components, visitor);
+                    if (section.Accessory is not null)
+                    {
+                        visitor(section.Accessory);
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static ILogger CreateLogger() =>
+        new LoggerBuilder().SetLoggerName($"ConfigEditorTest-{Guid.NewGuid():N}").Build();
+
+    private static async Task DisposeLoggerAsync(ILogger logger)
+    {
+        if (logger is IAsyncDisposable asyncDisposable)
+        {
+            await asyncDisposable.DisposeAsync();
+        }
+    }
+
+    private static string CreateTempDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"lunarium-mod-cfgeditor-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void TryDeleteDir(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch
+        {
+            // 测试清理忽略文件锁
+        }
+    }
+
+    private sealed class StubInteractionContext(IGuild? guild, IMessageChannel? channel, IUser user) : IInteractionContext
+    {
+        public IDiscordClient Client => null!;
+        public IGuild Guild => guild!;
+        public IMessageChannel Channel => channel!;
+        public IUser User => user;
+        public IDiscordInteraction Interaction => null!;
+    }
+
+    private class FakeIdProxy : DispatchProxy
+    {
+        public ulong Id { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Id")
+            {
+                return Id;
+            }
+
+            return targetMethod?.ReturnType.IsValueType == true
+                ? Activator.CreateInstance(targetMethod.ReturnType)
+                : null;
+        }
+    }
+
+    private class FakeGuildUserProxy : DispatchProxy
+    {
+        public ulong UserId { get; set; }
+        public IReadOnlyCollection<ulong> RoleIds { get; set; } = [];
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            return targetMethod?.Name switch
+            {
+                "get_Id" => UserId,
+                "get_RoleIds" => RoleIds,
+                _ => targetMethod?.ReturnType.IsValueType == true
+                    ? Activator.CreateInstance(targetMethod.ReturnType)
+                    : null,
+            };
+        }
+    }
+
+    private class FakeModalDataProxy : DispatchProxy
+    {
+        public IReadOnlyCollection<IComponentInteractionData> Components { get; set; } = [];
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Components")
+            {
+                return Components;
+            }
+
+            return targetMethod?.ReturnType.IsValueType == true
+                ? Activator.CreateInstance(targetMethod.ReturnType)
+                : null;
+        }
+    }
+
+    private class FakeModalComponentProxy : DispatchProxy
+    {
+        public string CustomId { get; set; } = string.Empty;
+        public string? Value { get; set; }
+        public string[]? Values { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            return targetMethod?.Name switch
+            {
+                "get_CustomId" => CustomId,
+                "get_Value" => Value,
+                "get_Values" => (IReadOnlyCollection<string>?)Values,
+                _ => targetMethod?.ReturnType.IsValueType == true
+                    ? Activator.CreateInstance(targetMethod.ReturnType)
+                    : null,
+            };
+        }
+    }
+}
