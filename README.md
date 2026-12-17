@@ -10,7 +10,7 @@
 | 层次 | 位置 | 职责 |
 | --- | --- | --- |
 | 应用 | `src/Lunarium.Bot.*` | 各 bot 的业务实现，独立进程、独立部署 |
-| 仓库内基础设施 | `src/Lunarium.Bot.Framework`、`src/Lunarium.Bot.AI` | Bot 通用基建（DI / 配置 / 鉴权 / 会话 / 通知 / 健康监控）与 LLM 客户端 |
+| 仓库内基础设施 | `src/Lunarium.Bot.Framework`、`src/Lunarium.Bot.AI`、`src/Lunarium.Bot.AI.Interaction` | Bot 通用基建、零 Discord 依赖 LLM 客户端与通用 `/llm配置` 交互桥接层 |
 | 通用基础库（NuGet） | `Lunarium.Common`、`Lunarium.Logging`、`Lunarium.Scheduler` | 与 Discord 无关，独立仓库维护并发布 |
 
 **参考实现**：`src/Lunarium.Bot.Ticket`。它是最新从头开发、且完整走通上述三层协作的项目。
@@ -33,6 +33,7 @@
 | `Lunarium.Bot.Moderation` | 应用 | ✅ 标准 | 论坛防刷屏与反恶意顶帖风控；采用 `BotConfig<T>` / `AiConfig` / `RpcConfig` / `HealthConfig` 单文件配置与多轮 AI 预审 Agent |
 | `Lunarium.Bot.Framework` | 共享库 | ✅ 标准 | 仓库内 bot 基础设施的唯一来源（原 `Lunarium.Bot.Extensions`） |
 | `Lunarium.Bot.AI` | 共享库 | ✅ 标准 | DeepSeek Responses 推理客户端（单次 `IAiClient` + 多轮工具调用 `IAiAgentRunner`），含公共 `AiConfig`、密钥文件与热更新 |
+| `Lunarium.Bot.AI.Interaction` | 共享库 | ✅ 标准 | `Framework` × `AI` 交互桥接层：通用 `/llm配置`（编辑 / 状态 / 设置·清除·重载·覆盖密钥）与缺 Key 运维频道入口按钮 |
 | `Lunarium.Bot.Archive` | 应用 | 🚧 迁移中 | 已切到 Framework，现代化改造尚未完成 |
 | `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 扩展 / 健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`；仍自带 `ConfigLoader`、`AuthUtils` 与旧消息拼装 |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
@@ -229,6 +230,7 @@ if (failure is not null)
 | 健康监控 | `AddHealthMonitor<TConfig>()` / `AddHealthMonitor()` | 新标准从主配置 `IBotConfig.HealthConfig` 读取目标 Monitor 地址与端口（`Enabled` 默认关闭）；无参重载保留兼容旧项目 `appsettings.health.json` |
 | 交互会话 | `AddSessionManager()` | 见 §2.6 |
 | LLM | `AddLunariumAi(proxyUrl, ...)` | 见 §3.2；支持静态 `Action<AiOptions>` 与动态 `Func<IServiceProvider, AiConfig>`；未配置 Key 时 `IsAvailable == false`，调用方需降级 |
+| LLM 交互维护 | `AddLunariumAiInteraction<TConfig>()` + `AddLunariumAiInteractionModulesAsync(...)` | 见 §3.2.1；零样板提供 `/llm配置` 六项运维命令（含交互编辑、热重载与 `0600` 原子覆写密钥文件）与启动缺 Key 入口按钮 |
 
 ## 3. 共享库
 
@@ -260,6 +262,13 @@ Bot 基础设施的唯一来源。按目录划分：
 - **配置与热更新**：公共配置模型 `AiConfig`（仅实现 BCL `IValidatableObject`，可直接嵌入各 Bot 的 `appsettings.json`）；通过 `services.AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<TConfig>>().Value.AiConfig)` 实现免重启配置热更新（静态 `Action<AiOptions>` 重载保持兼容）
 - **密钥解析优先级**：显式 `AiOptions.ApiKey` > 运行期内存注入（`IAiKeyConfigurator`）> 密钥文件（`ApiKeyFile`，每次按 4 KB 上限热读并 Trim）> 环境变量（默认 `DEEPSEEK_API_KEY`）；可通过 `IAiKeyProvider.GetActiveKeySource()` 查询当前生效来源
 - **明确不做**：长会话持久化、MCP 客户端、流式输出、本地 token 估算
+
+#### 3.2.1 `Lunarium.Bot.AI.Interaction`（`Framework` × `AI` 交互桥接层）
+
+为所有接入 AI 的 Bot 提供即插即用的运维交互（保持 `AI` 零 Discord.Net 依赖，同时避免非 AI Bot 被拖入 `Tokenizers.DotNet` / `Sqlite` 原生依赖）：
+
+- **接口与注册**：根配置实现 `IAiConfigHost`（继承 `IBotConfig` 并暴露 `AiConfig`），私有容器注册 `.AddLunariumAiInteraction<TConfig>()`，启动时调用 `await _interactions.AddLunariumAiInteractionModulesAsync(_privateServices)`，就绪时可选调用 `_aiKeyEntryNotifier.NotifyIfKeyMissingAsync(...)`。
+- **顶层命令组 `/llm配置`**（全部严格 `RequireMaintainer`）：`编辑`（公开交互面板，仅编辑 6 项运行时参数并热生效；`AllowModifyByInteraction == false` 时只读预览；绝不暴露或修改 `ApiKeyFile` 路径）、`状态`、`设置密钥`（进程内存）、`清除密钥`、`重载密钥`（校验重读文件并清除运行期覆盖）、`覆盖密钥`（需 `AllowModifyByInteraction == true`，`0600` 原子覆写已配置的 `ApiKeyFile`）。
 
 ### 3.3 NuGet 基础库（独立仓库）
 
@@ -380,7 +389,7 @@ Bot 基础设施的唯一来源。按目录划分：
 
 已知待收敛项：
 
-1. `tests/Lunarium.Bot.Framework.Tests`、`tests/Lunarium.Bot.AI.Tests`、`tests/Lunarium.Bot.Proto.Tests`、`tests/Lunarium.Bot.Archive.Tests`、`tests/Lunarium.Bot.Moderation.Tests` 及 `tests/Lunarium.Bot.Archive.E2ETests` 已覆盖核心共享库与风控/归档模块；其余项目与真实 Discord E2E 待补
+1. `tests/Lunarium.Bot.Framework.Tests`、`tests/Lunarium.Bot.AI.Tests`、`tests/Lunarium.Bot.AI.Interaction.Tests`、`tests/Lunarium.Bot.Proto.Tests`、`tests/Lunarium.Bot.Archive.Tests`、`tests/Lunarium.Bot.Moderation.Tests` 及 `tests/Lunarium.Bot.Archive.E2ETests` 已覆盖核心共享库与风控/归档模块；其余项目与真实 Discord E2E 待补
 
 ## 9. 参考资料
 
