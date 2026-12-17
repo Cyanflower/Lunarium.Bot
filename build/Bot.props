@@ -43,7 +43,9 @@
 
   <!--
     把当前 git commit 写入程序集 InformationalVersion；
-    存在未提交的已跟踪修改时追加 -dirty 后缀。运行时由 Framework 的 BuildInfo 读取。
+    仅当当前 Bot 项目目录内存在未提交修改或未忽略的新增文件时追加 -dirty 后缀。
+    并行开发时仓库其他目录可能长期有改动，不能以整仓状态判断当前产物；
+    运行时由 Framework 的 BuildInfo 读取。
   -->
   <PropertyGroup>
     <GenerateAssemblyInformationalVersionAttribute>false</GenerateAssemblyInformationalVersionAttribute>
@@ -69,7 +71,7 @@
     </PropertyGroup>
 
     <Exec Condition="'$(_GitCommitExitCode)' == '0'"
-          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=no"
+          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=normal -- &quot;$(MSBuildProjectDirectory)&quot;"
           ConsoleToMSBuild="true"
           StandardOutputImportance="low"
           IgnoreExitCode="true">
