@@ -73,7 +73,7 @@ public class TemplateBotService : IHostedService
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
             .AddCommandSynchronizer()
-            .AddHealthMonitor()
+            .AddHealthMonitor<TemplateConfig>()
             .AddSessionManager()
             // ==== 业务（在此登记）====
             // .AddSingleton<MyFeatureService>()
@@ -133,18 +133,18 @@ public class TemplateBotService : IHostedService
                 _healthMonitoring.AddConnectEventHandler();
                 _isFirstTime = false;
 
-                var guildIds = _configLoader.Value.DeployGuildConfig.Keys.ToList();
+                var guildIds = _configLoader.Value.GuildConfigs.Keys.ToList();
 
                 await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(guildIds);
 
                 await _notifier.SendLoginNotificationAsync(
-                    _configLoader.Value.DeployerConfig.StatusChannel,
+                    _configLoader.Value.DeployerConfig.LogChannelId,
                     guildIds);
             }
             else
             {
                 await _notifier.ReConnect(
-                    _configLoader.Value.DeployerConfig.MaintainerId,
+                    _configLoader.Value.DeployerConfig.PrimaryMaintainerId,
                     _healthMonitoring);
             }
         }
@@ -160,8 +160,8 @@ public class TemplateBotService : IHostedService
         {
             await _commandSynchronizer.HandleMessageAsync(
                 message,
-                _configLoader.Value.DeployerConfig.MaintainerId,
-                _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                _configLoader.Value.DeployerConfig.GetMaintainerIds(),
+                _configLoader.Value.GuildConfigs.Keys.ToList());
         }
         catch (Exception ex)
         {
