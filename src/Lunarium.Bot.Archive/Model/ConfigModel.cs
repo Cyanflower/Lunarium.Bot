@@ -154,7 +154,7 @@ public sealed class DeployerConfig : IValidatableObject
     /// </summary>
     public List<ulong> DeployerIds { get; set; } = new();
 
-    /// <summary>维护者用户ID（用于 @ 提及 / 私信）。</summary>
+    /// <summary>维护者用户ID（与部署者一同拥有维护侧鉴权，并用于 @ 提及/私信）。</summary>
     [SnowflakeId]
     public ulong MaintainerId { get; set; }
 

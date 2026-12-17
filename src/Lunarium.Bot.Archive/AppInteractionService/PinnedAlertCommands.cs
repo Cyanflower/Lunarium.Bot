@@ -81,9 +81,9 @@ public sealed class PinnedAlertCommands : InteractionModuleBase<SocketInteractio
                     return;
             }
 
-            var bypassIds = _configLoader.Value.DeployerConfig.DeployerIds
-                .Append(_configLoader.Value.DeployerConfig.MaintainerId)
-                .ToHashSet();
+            var bypassIds = MaintainerIds.Build(
+                _configLoader.Value.DeployerConfig.DeployerIds,
+                _configLoader.Value.DeployerConfig.MaintainerId);
 
             var failure = await RuleEngine.ValidateAsync(
                 Context,

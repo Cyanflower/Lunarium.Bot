@@ -479,9 +479,10 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
     }
 
     private HashSet<ulong> BuildBypassSet()
-        => _configLoader.Value.DeployerConfig.DeployerIds
-            .Append(_configLoader.Value.DeployerConfig.MaintainerId)
-            .ToHashSet();
+    {
+        var deployer = _configLoader.Value.DeployerConfig;
+        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
+    }
 
     /// <summary>
     /// 组件/模态回调的二次鉴权：管理频道 + 已有配置看角色，无配置时看部署者。

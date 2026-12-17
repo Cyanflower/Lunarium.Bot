@@ -335,9 +335,10 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
     }
 
     private HashSet<ulong> BuildBypassSet()
-        => _configLoader.Value.DeployerConfig.DeployerIds
-            .Append(_configLoader.Value.DeployerConfig.MaintainerId)
-            .ToHashSet();
+    {
+        var deployer = _configLoader.Value.DeployerConfig;
+        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
+    }
 
     private async Task ReplyErrorAsync(string message)
     {
