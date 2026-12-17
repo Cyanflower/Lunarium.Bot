@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Lunarium.Bot.AI.Interaction.Tests" />
+    <InternalsVisibleTo Include="Lunarium.Bot.Moderation.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj" />
+    <ProjectReference Include="../Lunarium.Bot.AI/Lunarium.Bot.AI.csproj" />
+  </ItemGroup>
+
+</Project>
