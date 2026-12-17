@@ -179,11 +179,14 @@ public sealed class LibraryIntegrationTests
                 DeployerConfig = new DeployerConfig
                 {
                     DeployerIds = [1001UL],
-                    MaintainerId = 1002UL,
-                    StatusChannelId = 900001UL,
-                    EnableAiTriage = false,
+                    PrimaryMaintainerId = 1002UL,
+                    LogChannelId = 900001UL,
                 },
-                DeployGuildConfig = new Dictionary<ulong, GuildConfig>
+                AiConfig = new AiConfig
+                {
+                    Enabled = false,
+                },
+                GuildConfigs = new Dictionary<ulong, GuildConfig>
                 {
                     [GuildId] = new()
                     {

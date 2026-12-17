@@ -1,6 +1,7 @@
 using System.Text.Json;
+using Lunarium.Bot.AI;
 using Lunarium.Bot.Framework.Configuration;
-using Lunarium.Bot.Framework.Health;
+using Lunarium.Bot.Framework.LocalHttp;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
 using Lunarium.Bot.Moderation.Model;
@@ -527,22 +528,24 @@ public sealed class DetectionAndCacheTests
     [Fact]
     public async Task ConfigModel_ValidatesTemplateFile_LoopbackRpc_AndThresholdBounds()
     {
-        // 1. 直接加载构建输出里的 appsettings.template.json 与默认 appsettings.health.json
+        // 1. 直接加载构建输出里的 appsettings.template.json，验证新共享配置结构与模板零漂移
         var templatePath = Path.Combine(AppContext.BaseDirectory, "appsettings.template.json");
-        var healthPath = Path.Combine(AppContext.BaseDirectory, HealthMonitorConfig.DefaultFileName);
         Assert.True(File.Exists(templatePath), $"未找到模板文件: {templatePath}");
-        Assert.True(File.Exists(healthPath), $"未找到默认健康配置文件: {healthPath}");
 
         var logger = new LoggerBuilder().SetLoggerName($"CfgTest-{Guid.NewGuid():N}").Build();
         try
         {
             var loader = new ConfigLoader<ModerationConfig>(logger, templatePath);
-            Assert.Equal("http://127.0.0.1:52001/", loader.Value.DeployerConfig.ArchiveRpcBaseUrl);
-            Assert.True(loader.Value.DeployerConfig.EnableAiTriage);
-
-            var healthLoader = new ConfigLoader<HealthMonitorConfig>(logger, healthPath);
-            Assert.False(healthLoader.Value.EnableHttpServer);
-            Assert.False(healthLoader.Value.EnableHeartbeat);
+            Assert.False(loader.Value.HealthConfig.Enabled);
+            Assert.Equal("127.0.0.1", loader.Value.HealthConfig.Host);
+            Assert.Equal(52000, loader.Value.HealthConfig.Port);
+            Assert.True(loader.Value.AiConfig.Enabled);
+            Assert.Equal(300, loader.Value.AiConfig.RequestTimeoutSeconds);
+            Assert.True(loader.Value.RpcConfig.TryGetRemote("Archive", out var archiveRpc));
+            Assert.Equal(new Uri("http://127.0.0.1:52002/"), archiveRpc.BuildBaseAddress());
+            Assert.NotNull(loader.Value.RpcConfig.Local);
+            Assert.False(loader.Value.RpcConfig.Local!.Enabled);
+            Assert.Single(loader.Value.GuildConfigs);
         }
         finally
         {
@@ -552,19 +555,32 @@ public sealed class DetectionAndCacheTests
             }
         }
 
-        // 2. 非环回 RPC / 非法 Effort / 越界阈值均报错
+        // 2. 非环回 RPC / 非法 Effort / 空模型 / 越界阈值均报错
         var bad = new ModerationConfig
         {
             DeployerConfig = new DeployerConfig
             {
                 DeployerIds = [1],
-                MaintainerId = 1,
-                StatusChannelId = 1,
-                ArchiveRpcBaseUrl = "https://example.com/",
-                AiReasoningEffort = "InvalidEffort",
-                AiModel = "",
+                PrimaryMaintainerId = 0,
+                LogChannelId = 0,
             },
-            DeployGuildConfig = new Dictionary<ulong, GuildConfig>
+            AiConfig = new AiConfig
+            {
+                ReasoningEffort = "InvalidEffort",
+                DefaultModel = "",
+            },
+            RpcConfig = new RpcConfig
+            {
+                Remote = new Dictionary<string, RemoteRpcTargetConfig>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Archive"] = new()
+                    {
+                        Host = "example.com",
+                        Port = 52002,
+                    },
+                },
+            },
+            GuildConfigs = new Dictionary<ulong, GuildConfig>
             {
                 [GuildId] = new()
                 {
@@ -579,9 +595,9 @@ public sealed class DetectionAndCacheTests
         };
 
         var errors = ConfigLoader<ModerationConfig>.Validate(bad);
-        Assert.Contains(errors, e => e.Contains("ArchiveRpcBaseUrl"));
-        Assert.Contains(errors, e => e.Contains("AiReasoningEffort"));
-        Assert.Contains(errors, e => e.Contains("AiModel"));
+        Assert.Contains(errors, e => e.Contains("RpcConfig.Remote[Archive].Host"));
+        Assert.Contains(errors, e => e.Contains("AiConfig.ReasoningEffort"));
+        Assert.Contains(errors, e => e.Contains("AiConfig.DefaultModel"));
         Assert.Contains(errors, e => e.Contains("MinSubstantiveChars"));
         Assert.Contains(errors, e => e.Contains("CleanResetDays"));
     }

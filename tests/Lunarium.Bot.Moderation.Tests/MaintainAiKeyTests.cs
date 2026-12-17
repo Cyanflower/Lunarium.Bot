@@ -63,60 +63,74 @@ public sealed class MaintainAiKeyTests
         Assert.Equal(ModerationAiKeyEntry.CustomIdString, (string)ModerationAiKeyEntry.ButtonCustomId);
 
         const string fakeSecret = "sk-top-secret-never-echo-987654";
-        var deployer = new DeployerConfig
+        var aiConfig = new AiConfig
         {
-            EnableAiTriage = true,
-            AiModel = "deepseek-flash",
-            AiReasoningEffort = "Low",
+            Enabled = true,
+            DefaultModel = "deepseek-flash",
+            ReasoningEffort = "Low",
+            ApiKeyFile = "/tmp/non-existent-secret",
+            ApiKeyEnvironmentVariable = "DEEPSEEK_API_KEY",
+            RequestTimeoutSeconds = 300,
         };
 
         // 1. 显式配置 ApiKey：显示来源但不回显密钥本身
-        var explicitOptions = new AiOptions { ApiKey = fakeSecret };
-        var explicitCard = MaintainCommands.BuildAiStatusCard(deployer, explicitOptions, hasRuntimeKey: false, isAvailable: true, hasEnvKey: false);
+        var explicitCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.ExplicitOption, hasReadableFileKey: false, hasEnvKey: false);
         var explicitText = CollectAllTextDisplays(explicitCard);
         Assert.Contains("显式配置", explicitText);
         Assert.Contains("正常执行 AI 预审", explicitText);
         Assert.DoesNotContain(fakeSecret, explicitText);
 
-        // 2. 运行期覆盖（存在环境变量回落）
-        var defaultOptions = new AiOptions();
-        var runtimeOverrideCard = MaintainCommands.BuildAiStatusCard(deployer, defaultOptions, hasRuntimeKey: true, isAvailable: true, hasEnvKey: true);
-        var runtimeOverrideText = CollectAllTextDisplays(runtimeOverrideCard);
-        Assert.Contains("运行期已覆盖", runtimeOverrideText);
-        Assert.Contains("回落到环境变量 `DEEPSEEK_API_KEY`", runtimeOverrideText);
+        // 2. 运行期覆盖（存在密钥文件回落）
+        var runtimeFileCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.Runtime, hasReadableFileKey: true, hasEnvKey: false);
+        var runtimeFileText = CollectAllTextDisplays(runtimeFileCard);
+        Assert.Contains("运行期已覆盖", runtimeFileText);
+        Assert.Contains("AiConfig.ApiKeyFile", runtimeFileText);
 
-        // 3. 运行期设置（无环境变量回落）
-        var runtimeOnlyCard = MaintainCommands.BuildAiStatusCard(deployer, defaultOptions, hasRuntimeKey: true, isAvailable: true, hasEnvKey: false);
+        // 3. 运行期覆盖（存在环境变量回落）
+        var runtimeEnvCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.Runtime, hasReadableFileKey: false, hasEnvKey: true);
+        var runtimeEnvText = CollectAllTextDisplays(runtimeEnvCard);
+        Assert.Contains("运行期已覆盖", runtimeEnvText);
+        Assert.Contains("回落到环境变量 `DEEPSEEK_API_KEY`", runtimeEnvText);
+
+        // 4. 运行期设置（无回落）
+        var runtimeOnlyCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.Runtime, hasReadableFileKey: false, hasEnvKey: false);
         var runtimeOnlyText = CollectAllTextDisplays(runtimeOnlyCard);
         Assert.Contains("运行期已设置", runtimeOnlyText);
-        Assert.Contains("未检测到环境变量", runtimeOnlyText);
+        Assert.Contains("未检测到可读密钥文件或环境变量", runtimeOnlyText);
 
-        // 4. 仅环境变量
-        var envCard = MaintainCommands.BuildAiStatusCard(deployer, defaultOptions, hasRuntimeKey: false, isAvailable: true, hasEnvKey: true);
+        // 5. 密钥文件生效
+        var fileCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.SecretFile, hasReadableFileKey: true, hasEnvKey: false);
+        var fileText = CollectAllTextDisplays(fileCard);
+        Assert.Contains("密钥文件", fileText);
+        Assert.Contains("正常执行 AI 预审", fileText);
+
+        // 6. 仅环境变量
+        var envCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.EnvironmentVariable, hasReadableFileKey: false, hasEnvKey: true);
         var envText = CollectAllTextDisplays(envCard);
         Assert.Contains("环境变量 `DEEPSEEK_API_KEY`", envText);
         Assert.Contains("正常执行 AI 预审", envText);
 
-        // 5. 未配置密钥
-        var missingCard = MaintainCommands.BuildAiStatusCard(deployer, defaultOptions, hasRuntimeKey: false, isAvailable: false, hasEnvKey: false);
+        // 7. 未配置密钥
+        var missingCard = MaintainCommands.BuildAiStatusCard(aiConfig, AiKeySource.None, hasReadableFileKey: false, hasEnvKey: false);
         var missingText = CollectAllTextDisplays(missingCard);
         Assert.Contains("未配置", missingText);
         Assert.Contains("降级转人工", missingText);
 
-        // 6. 配置中主动关闭 EnableAiTriage
-        var disabledDeployer = new DeployerConfig { EnableAiTriage = false, AiModel = "deepseek-flash", AiReasoningEffort = "Low" };
-        var disabledCard = MaintainCommands.BuildAiStatusCard(disabledDeployer, defaultOptions, hasRuntimeKey: false, isAvailable: true, hasEnvKey: true);
+        // 8. 配置中主动关闭 AiConfig.Enabled
+        var disabledAiConfig = new AiConfig { Enabled = false, DefaultModel = "deepseek-flash", ReasoningEffort = "Low" };
+        var disabledCard = MaintainCommands.BuildAiStatusCard(disabledAiConfig, AiKeySource.SecretFile, hasReadableFileKey: true, hasEnvKey: false);
         var disabledText = CollectAllTextDisplays(disabledCard);
         Assert.Contains("已关闭", disabledText);
         Assert.Contains("直接转人工审批", disabledText);
 
-        // 7. 设置 / 清除回执文案覆盖
-        Assert.DoesNotContain("EnableAiTriage = false", MaintainCommands.FormatSetKeySuccessMessage(32, enableAiTriage: true));
-        Assert.Contains("EnableAiTriage = false", MaintainCommands.FormatSetKeySuccessMessage(32, enableAiTriage: false));
-        Assert.Contains("已回落至环境变量", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: true, stillAvailable: true));
-        Assert.Contains("降级转人工", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: true, stillAvailable: false));
-        Assert.Contains("当前使用环境变量", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: false, stillAvailable: true));
-        Assert.Contains("未检测到可用环境变量", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: false, stillAvailable: false));
+        // 9. 设置 / 清除回执文案覆盖
+        Assert.DoesNotContain("AiConfig.Enabled = false", MaintainCommands.FormatSetKeySuccessMessage(32, aiEnabled: true));
+        Assert.Contains("AiConfig.Enabled = false", MaintainCommands.FormatSetKeySuccessMessage(32, aiEnabled: false));
+        Assert.Contains("已回落至密钥文件", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: true, AiKeySource.SecretFile));
+        Assert.Contains("已回落至环境变量", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: true, AiKeySource.EnvironmentVariable));
+        Assert.Contains("降级转人工", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: true, AiKeySource.None));
+        Assert.Contains("当前使用环境变量", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: false, AiKeySource.EnvironmentVariable));
+        Assert.Contains("未检测到可用密钥文件或环境变量", MaintainCommands.FormatClearKeyResult(hadRuntimeKey: false, AiKeySource.None));
     }
 
     [Fact]
@@ -227,13 +241,16 @@ public sealed class MaintainAiKeyTests
             DeployerConfig = new DeployerConfig
             {
                 DeployerIds = [.. deployerIds],
-                MaintainerId = maintainerId,
-                StatusChannelId = 900001UL,
-                EnableAiTriage = true,
-                AiModel = "deepseek-flash",
-                AiReasoningEffort = "Low",
+                PrimaryMaintainerId = maintainerId,
+                LogChannelId = 900001UL,
             },
-            DeployGuildConfig = new Dictionary<ulong, GuildConfig>
+            AiConfig = new AiConfig
+            {
+                Enabled = true,
+                DefaultModel = "deepseek-flash",
+                ReasoningEffort = "Low",
+            },
+            GuildConfigs = new Dictionary<ulong, GuildConfig>
             {
                 [GuildId] = new()
                 {

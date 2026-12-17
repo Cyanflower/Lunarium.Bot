@@ -332,14 +332,23 @@ public sealed class WorkflowStateMachineTests
             {
               "DeployerConfig": {
                 "DeployerIds": [1],
-                "MaintainerId": 1,
-                "StatusChannelId": 1,
-                "ArchiveRpcBaseUrl": "http://127.0.0.1:52001/",
-                "EnableAiTriage": true,
-                "AiModel": "deepseek-flash",
-                "AiReasoningEffort": "Low"
+                "PrimaryMaintainerId": 1,
+                "LogChannelId": 1
               },
-              "DeployGuildConfig": {
+              "AiConfig": {
+                "Enabled": true,
+                "DefaultModel": "deepseek-flash",
+                "ReasoningEffort": "Low"
+              },
+              "RpcConfig": {
+                "Remote": {
+                  "Archive": {
+                    "Host": "127.0.0.1",
+                    "Port": 52002
+                  }
+                }
+              },
+              "GuildConfigs": {
                 "{{GuildId}}": {
                   "MonitorForumChannelIds": [{{ForumId}}],
                   "StaffRoleIds": [10],
