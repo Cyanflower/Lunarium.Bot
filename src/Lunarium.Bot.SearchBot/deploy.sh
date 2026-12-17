@@ -1,8 +1,8 @@
 #!/bin/bash
 
 SOURCE_DIR="./dist/Lunarium.Bot.SearchBot/"
-REMOTE_DEST_URL="BotCenterVPS-Proxy:~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.SearchBot"
-REMOTE_DEST_PATH="~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.SearchBot"
+REMOTE_DEST_URL="BotCenterVPS-Proxy:~/services/Lunarium.Bot/Lunarium.Bot.SearchBot"
+REMOTE_DEST_PATH="~/services/Lunarium.Bot/Lunarium.Bot.SearchBot"
 
 echo "正在连接远程服务器并确保目标目录存在..."
 ssh BotCenterVPS-Proxy "mkdir -p $REMOTE_DEST_PATH"

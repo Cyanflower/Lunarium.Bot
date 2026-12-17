@@ -117,7 +117,7 @@ dotnet run --project src/Lunarium.Bot.Archive
 # 3. 部署时在服务器上修改
 """
 # 在服务器上编辑
-nano ~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Archive/start.sh
+nano ~/services/Lunarium.Bot/Lunarium.Bot.Archive/start.sh
 # 修改后仅存在于服务器，不会同步回本地仓库
 """
 

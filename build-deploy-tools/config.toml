@@ -6,7 +6,7 @@
 # 备选：BotCenterVPS（直连 22）、BotCenterVPS-Proxy（经本机 7897 代理，22 被阻断时用）。
 [host.BotCenterVPS]
 ssh_host = "BotCenterVPS-Jump"
-remote_lum_base_path = "/home/cyanflower/services/cyanflower/Lunarium.Bot"
+remote_lum_base_path = "/home/cyanflower/services/Lunarium.Bot"
 # 远端是用户级 systemd：~/.config/systemd/user + systemctl --user（loginctl linger 已开）
 systemd_scope = "user"
 

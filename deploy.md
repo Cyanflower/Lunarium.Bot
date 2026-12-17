@@ -9,7 +9,7 @@
 
 | 项目 | 产物 / ExecStart 名 | 远端目录 | systemd 用户单元 |
 |---|---|---|---|
-| Ticket | `Lunarium.Bot.Ticket` | `/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket` | `lunariumbot-ticket` |
+| Ticket | `Lunarium.Bot.Ticket` | `/home/cyanflower/services/Lunarium.Bot/Lunarium.Bot.Ticket` | `lunariumbot-ticket` |
 | Archive | `Lunarium.Bot.Archive` | `…/Lunarium.Bot.Archive` | `lunariumbot-archive` |
 | DataCenter | `Lunarium.Bot.DataCenter` | `…/Lunarium.Bot.DataCenter` | `lunariumbot-datacenter` |
 
@@ -66,7 +66,7 @@ ssh BotCenterVPS-Proxy '
     printf "%-28s %-8s %s\n" "$u" "$(systemctl --user is-active $u)" \
       "$(systemctl --user show $u -p ExecStart --value | sed "s/.*path=//;s/ ;.*//")"
   done
-  echo "--- 部署目录 ---"; ls -1 /home/cyanflower/services/cyanflower/Lunarium.Bot/
+  echo "--- 部署目录 ---"; ls -1 /home/cyanflower/services/Lunarium.Bot/
   echo "--- linger ---"; loginctl show-user "$USER" -p Linger --value
   echo "--- 磁盘 ---"; df -h "$HOME" | tail -1
   echo "--- 运行时 ---"; command -v dotnet || echo "dotnet: 不存在"
@@ -87,7 +87,7 @@ ssh BotCenterVPS-Proxy '
 
 | 事实 | 值 |
 |---|---|
-| 部署根 | `/home/cyanflower/services/cyanflower/Lunarium.Bot` |
+| 部署根 | `/home/cyanflower/services/Lunarium.Bot` |
 | 部署目录结构 | `<根>/<产物名>`，目录名与产物名相同 |
 | SSH | `BotCenterVPS-Proxy` → `cyanflower@107.172.30.66:2222`，经 `127.0.0.1:7897` 代理 |
 | 服务托管 | **用户级 systemd**：`systemctl --user`，单元在 `~/.config/systemd/user/` |
@@ -172,7 +172,7 @@ CLI：`push` / `deploy` 会在推送前自动把远端旧二进制与 `appsettin
 纯 bash 路径等价命令：
 
 ```bash
-REMOTE=/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
+REMOTE=/home/cyanflower/services/Lunarium.Bot/Lunarium.Bot.Ticket
 BD="$REMOTE/deploy-backup"
 TS=$(date +%Y%m%d_%H%M%S)
 ssh BotCenterVPS-Proxy "mkdir -p $BD && cp -p $REMOTE/Lunarium.Bot.Ticket $BD/Lunarium.Bot.Ticket.bak_$TS && ls -1 $BD/Lunarium.Bot.Ticket.bak_* | sort -r | tail -n +3 | xargs -r rm -f --"
@@ -252,7 +252,7 @@ CLI：`python3 build-deploy-tools/deploy.py rollback Ticket`（取 `deploy-backu
 
 ```bash
 ssh BotCenterVPS-Proxy '
-  D=/home/cyanflower/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Ticket
+  D=/home/cyanflower/services/Lunarium.Bot/Lunarium.Bot.Ticket
   BAK=$(ls -1 "$D/deploy-backup/Lunarium.Bot.Ticket.bak_"* | sort -r | head -1)
   cp -p "$BAK" "$D/.rollback.tmp"
   mv -f "$D/.rollback.tmp" "$D/Lunarium.Bot.Ticket"
@@ -308,10 +308,10 @@ ssh BotCenterVPS-Proxy '
 
 | 项 | 状态 |
 |---|---|
-| `Lunarium.Bot.ReleaseBot` 目录 | 源码已移出仓库，不是部署目标；清理需先问人 |
-| `lunariumbot-releasebot.service`（用户单元） | 停用。`ExecStart` 仍指向旧名 `LunariumBot.Net.ReleaseBot` |
-| `Lunarium.Bot.ReleaseBotTest` 目录 | 历史测试目录，无单元 |
-| 单元备份 | `~/services/cyanflower/Lunarium.Bot/_unit-backup-<ts>/` |
+| `Lunarium.Bot.ReleaseBot` 目录 | 已归档至本地 `Reference/Old/Lunarium.Bot.ReleaseBot.tar.xz`，远端已清理；不是部署目标 |
+| `lunariumbot-releasebot.service`（用户单元） | 停用，当前远端无单元文件；`releasebot.env` 已删除 |
+| `Lunarium.Bot.ReleaseBotTest` 目录 | 已删除，无单元 |
+| 单元备份 | 2026-10-28 旧单元备份已移除；路径迁移备份位于 `~/migration-archive/20261217_182851/units/` |
 | 旧服务器 `BotCenterVPS-Old`（`107.175.79.24`） | `/root/services/...` 是历史现场，新部署不再使用；除非明确要求，不要连 |
 | `SearchBot` | 仓库内仍无法编译（引用已删除的 Logger/Scheduler），**不可部署** |
 

@@ -49,7 +49,7 @@ cd src/Lunarium.Bot.Archive
 
 # 在服务器上启动（需要先 SSH 到服务器并配置 Token）
 ssh Lunarium.Bot
-cd ~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Archive
+cd ~/services/Lunarium.Bot/Lunarium.Bot.Archive
 # 编辑 start.sh，取消注释并填写 Token
 ./start.sh
 ```
@@ -67,8 +67,8 @@ cd ~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Archive
 
 | 项目名 | Token 变量 | 服务器路径 |
 |--------|-----------|-----------|
-| Lunarium.Bot.Archive | `ARCHIVE_BOT_TOKEN` | `~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Archive` |
-| Lunarium.Bot.DataCenter | `DATACENTER_BOT_TOKEN` | `~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.DataCenter` |
+| Lunarium.Bot.Archive | `ARCHIVE_BOT_TOKEN` | `~/services/Lunarium.Bot/Lunarium.Bot.Archive` |
+| Lunarium.Bot.DataCenter | `DATACENTER_BOT_TOKEN` | `~/services/Lunarium.Bot/Lunarium.Bot.DataCenter` |
 
 ### 3. 安全部署策略
 
@@ -106,7 +106,7 @@ cd src/Lunarium.Bot.Archive
 
 # 3. SSH 到服务器配置 Token
 ssh Lunarium.Bot
-cd ~/services/cyanflower/Lunarium.Bot/Lunarium.Bot.Archive
+cd ~/services/Lunarium.Bot/Lunarium.Bot.Archive
 nano start.sh  # 取消注释并填写真实 Token
 
 # 4. 启动应用
@@ -134,7 +134,7 @@ EXCLUDED_DIRS = {
 
 ```python
 REMOTE_HOST = "BotCenterVPS-Proxy"  # SSH 配置名（2222 + 本机 7897 代理）
-REMOTE_BASE_PATH = "~/services/cyanflower/Lunarium.Bot"
+REMOTE_BASE_PATH = "~/services/Lunarium.Bot"
 ```
 
 ## 🔒 安全最佳实践
