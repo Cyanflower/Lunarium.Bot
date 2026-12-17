@@ -8,7 +8,7 @@
 - **新代码 / 重构照 `src/Lunarium.Bot.Ticket`**；共享设施只加到 `Lunarium.Bot.Framework` / `Lunarium.Bot.AI` / `Lunarium.Bot.AI.Interaction`。
 - **不要引用已删除的工程**：`Lunarium.Bot.Extensions`、`Lunarium.Bot.Logger`、`Lunarium.Bot.Scheduler`（2026-10-29 删除，统一用 NuGet `Lunarium.Logging` / `Lunarium.Scheduler`）；`SearchBot` 仍引用后两者，**当前无法编译**。
 - **不要引用已移出仓库的项目**：`ReleaseBot`、`VoteBot`、`LunariumProxy`、`Examples`（2026-10-29 移出，前三个见提交 `97d4c89`，Examples 见 `3ea8a1d`）；也不要参考 `SearchBot` 的架构。
-- **配置文件**：`appsettings.json` 是本地运行配置，**不入库**；只提交 `appsettings.template.json`。标准 Bot（`Ticket` / `Archive` / `Moderation` / `_template`）通过 `BotConfig<T>` 将 `DeployerConfig` / `HealthConfig` / `RpcConfig` 合并至单文件 `appsettings.json`；存量未迁移项目（`DataCenter`）的 `appsettings.health.json` 可入库。密钥只走环境变量、密钥文件（`ApiKeyFile` / `AuthTokenFile`）或运行期内存，不进配置文件。
+- **配置文件**：`appsettings.json` 是本地运行配置，**不入库**；只提交 `appsettings.template.json`。标准 Bot（`Ticket` / `Archive` / `Moderation` / `_template`）通过 `BotConfig<T>` 将 `DeployerConfig` / `HealthConfig` / `RpcConfig` 合并至单文件 `appsettings.json`；存量未迁移项目（`DataCenter`）的 `appsettings.health.json` 可入库。密钥只走独立密钥文件（`BotTokenFile` / `ApiKeyFile` / `AuthTokenFile`）、环境变量或运行期内存，不进配置文件。
 - **配置写回**只能走 `ConfigLoader<T>.TryUpdate`；不要直接改 `.Value` 上的属性。
 - **鉴权**用 `RuleEngine` + `BaseRuleSet`；不要新写 `AuthUtils`。
 - **消息**用 `MessagePrefab` / `ModalWindowPrefab`；不要新写 `EmbedBuilder` 拼装。

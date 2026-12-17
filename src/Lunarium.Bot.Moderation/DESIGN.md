@@ -171,7 +171,7 @@ public interface IAiAgentRunner
 ### 3.1 配置模型（`Model/ConfigModel.cs`）
 
 遵循 `ConfigLoader<ModerationConfig>` + `BotConfig<GuildConfig>`（来自 `Lunarium.Bot.Framework`）+ `AiConfig`（来自 `Lunarium.Bot.AI`）+ `UnmappedMemberHandling.Disallow`；健康上报配置已合并进主配置的 `HealthConfig` 节（不再使用独立 `appsettings.health.json`）。**所有密钥不写入配置文件**：
-- `MODERATION_BOT_TOKEN`（环境变量，必填）：Moderation Bot Token
+- Bot Token（必填）：按 `DeployerConfig.BotTokenFile`（绝对路径密钥文件，优先；缺失时自动回落）> `DeployerConfig.BotTokenEnvVar` / `MODERATION_BOT_TOKEN` 环境变量解析
 - AI API Key（可选，缺省自动降级直推人工）：按 `运行期内存（/llm配置 设置密钥）> AiConfig.ApiKeyFile（支持 /llm配置 重载密钥 / 覆盖密钥）> AiConfig.ApiKeyEnvironmentVariable（默认 DEEPSEEK_API_KEY）` 解析
 - Archive RPC Token（可选）：按 `RpcConfig.Remote.Archive.AuthTokenFile > AuthTokenEnvVar / ARCHIVE_RPC_TOKEN` 解析
 
@@ -181,7 +181,7 @@ public sealed class ModerationConfig : BotConfig<GuildConfig>
     public const string ArchiveRpcServiceName = "Archive";
 
     // 继承自 BotConfig<GuildConfig>：
-    // - DeployerConfig { DeployerIds, PrimaryMaintainerId, LogChannelId, AllowModifyByInteraction, GetMaintainerIds() }
+    // - DeployerConfig { DeployerIds, PrimaryMaintainerId, LogChannelId, AllowModifyByInteraction, BotTokenFile, BotTokenEnvVar, GetMaintainerIds(), ResolveRequiredBotToken() }
     // - HealthConfig   { Enabled = false, Host = "127.0.0.1", Port = 52000 }
     // - RpcConfig      { Local = null, Remote["Archive"] = { Scheme = "http", Host = "127.0.0.1", Port = 52002, TimeoutSeconds = 30, AuthTokenFile, AuthTokenEnvVar } }
     // - GuildConfigs   { Dictionary<ulong, GuildConfig> }

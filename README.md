@@ -62,9 +62,8 @@ public static async Task Main(string[] args)
     // ① 日志引导（失败时退回 Console）
     var rootLogger = LogConfigurator.Initialize();
 
-    // ② 环境变量：代理 + Token
+    // ② 环境准备：代理（Bot Token 在 BotService 内通过 DeployerConfig.BotTokenFile > 环境变量解析）
     var proxyUrl = ProxyUrl.FromEnvironment();
-    var token = EnvVar.GetRequired("TICKET_BOT_TOKEN");
 
     // ③ Host 装配（只注册日志与 BotService）
     var host = Host.CreateDefaultBuilder(args)
@@ -72,7 +71,7 @@ public static async Task Main(string[] args)
         .ConfigureServices(services => services
             .Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(120))
             .AddHostedService<TicketBotService>(_ =>
-                new TicketBotService(token, rootLogger, proxyUrl)))
+                new TicketBotService(rootLogger, proxyUrl)))
         .Build();
 
     // ④ 全局异常兜底，然后 RunAsync
@@ -83,7 +82,7 @@ public static async Task Main(string[] args)
 约束：
 
 - 主机 DI 容器**只放**日志与 `IHostedService`；业务对象一律进私有容器
-- Token / 代理只从环境变量读，不写进配置文件
+- 代理从环境变量读，Bot Token 从独立密钥文件（`DeployerConfig.BotTokenFile`）或环境变量读，均不写进配置文件
 - 结束时 `await ((IAsyncDisposable)rootLogger).DisposeAsync()`，确保日志落盘
 
 ### 2.3 双层 DI
@@ -121,7 +120,7 @@ new ServiceCollection()
 | 新标准（`Ticket` / `Archive` / `Moderation` / `_template`） | `appsettings.json` | 继承 `BotConfig<TGuildConfig>` 的完整单文件配置（`DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`，AI Bot 另含 `AiConfig`） | 否，只提交 `appsettings.template.json` |
 | 存量旧项目（`DataCenter`） | `appsettings.json` + `appsettings.health.json` | 业务配置与独立健康监控配置分文件 | 主配置不入库；`appsettings.health.json` 无敏感信息可入库 |
 
-> **密钥规范**：Bot Token、AI API Key、RPC 内部 Token 均禁止写入 `appsettings.json`。新标准通过环境变量、独立密钥文件（`AiConfig.ApiKeyFile`、`RpcConfig.*AuthTokenFile`，由 `SecretFileReader` 按 4 KB 上限读取并自动 Trim）或运行期内存注入（`IAiKeyConfigurator`）提供。
+> **密钥规范**：Bot Token、AI API Key、RPC 内部 Token 均禁止写入 `appsettings.json`。新标准统一按「独立密钥文件（`DeployerConfig.BotTokenFile`、`AiConfig.ApiKeyFile`、`RpcConfig.*AuthTokenFile`，由 `SecretFileReader` 按 4 KB 上限读取并自动 Trim）→ 环境变量」解析（`BotTokenFile` 须为绝对路径，文件不存在时自动回落环境变量）；AI Key 另支持运行期内存注入（`IAiKeyConfigurator`）。
 
 **读取规则**
 
@@ -135,7 +134,7 @@ new ServiceCollection()
 public sealed class XxxConfig : BotConfig<GuildConfig>
 {
     // 继承自 BotConfig<GuildConfig>：
-    //   DeployerConfig（DeployerIds / PrimaryMaintainerId / LogChannelId / AllowModifyByInteraction / GetMaintainerIds()）
+    //   DeployerConfig（DeployerIds / PrimaryMaintainerId / LogChannelId / AllowModifyByInteraction / BotTokenFile / BotTokenEnvVar / GetMaintainerIds() / ResolveRequiredBotToken()）
     //   HealthConfig  （Enabled / Host / Port，指向 Monitor 服务端）
     //   RpcConfig     （Local / Remote，强制环回地址校验与 AuthTokenFile > Env 解析）
     //   GuildConfigs  （Dictionary<ulong, GuildConfig>）

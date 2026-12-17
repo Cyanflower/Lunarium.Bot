@@ -98,7 +98,7 @@ ssh BotCenterVPS-Jump '
 | 开机自启 | `loginctl` linger 已开启（`Linger=yes`） |
 | 服务器运行时 | **没有 .NET**，只能跑自包含单文件 |
 | 单文件解压目录 | 单元里设了 `DOTNET_BUNDLE_EXTRACT_BASE_DIR=<部署目录>/.bundle` |
-| Token 位置 | `~/.config/lunariumbot/<slug>.env`（`600 cyanflower:cyanflower`，slug = ticket / archive / datacenter） |
+| Token 位置 | 标准 Bot 支持 `DeployerConfig.BotTokenFile` 独立 `0600` 绝对路径密钥文件（优先）或回落到 `~/.config/lunariumbot/<slug>.env` 环境变量（`600 cyanflower:cyanflower`，slug = ticket / archive / datacenter） |
 | 服务依赖 | 单元 `After=`/`Wants=` 含用户单元 `LunariumBot.NET.DB.service` |
 | 停机预算 | 单元 `TimeoutStopSec=150`，程序 `ShutdownTimeout=120` |
 | 重启策略 | `Restart=always` + `RestartSec=10` + `StartLimitIntervalSec=300`/`Burst=10` |
