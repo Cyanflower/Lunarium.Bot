@@ -93,6 +93,48 @@ internal static class StaffGuard
             context,
             new BaseRuleSet.RequireMaintainer(BuildBypassSet(configLoader)));
 
+    /// <summary>
+    /// 校验 <c>/维护 编辑配置</c> 入口及组件/模态二次鉴权：
+    /// <list type="bullet">
+    /// <item>已有配置（修改模式）：前置 <c>StaffCommandChannelId</c> 频道收窄（非 0 时）→ <c>MaintainerBypass</c> → <c>RequireRole(StaffRoleIds)</c>。</item>
+    /// <item>无配置（新建模式）：严格走 <c>RequireMaintainer</c>（不限频道）。</item>
+    /// </list>
+    /// </summary>
+    public static async Task<MessageComponent?> ValidateConfigEditorAsync(
+        IInteractionContext context,
+        ConfigLoader<ModerationConfig> configLoader,
+        ulong? expectedGuildId = null)
+    {
+        if (context.Guild is null)
+        {
+            return MessagePrefab.AuthFail("该命令仅限服务器内使用");
+        }
+
+        if (expectedGuildId.HasValue && context.Guild.Id != expectedGuildId.Value)
+        {
+            return MessagePrefab.AuthFail("配置会话不属于当前服务器");
+        }
+
+        var guildId = context.Guild.Id;
+        if (configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
+        {
+            var rules = new List<IAuthRule>();
+            if (guildConfig.StaffCommandChannelId != 0)
+            {
+                rules.Add(new BaseRuleSet.RequireInChannel(new HashSet<ulong> { guildConfig.StaffCommandChannelId }));
+            }
+
+            rules.Add(new BaseRuleSet.MaintainerBypass(BuildBypassSet(configLoader)));
+            rules.Add(new BaseRuleSet.RequireRole(guildConfig.StaffRoleIds.ToHashSet()));
+
+            return await RuleEngine.ValidateAsync(context, [.. rules]);
+        }
+
+        return await RuleEngine.ValidateAsync(
+            context,
+            new BaseRuleSet.RequireMaintainer(BuildBypassSet(configLoader)));
+    }
+
     private static HashSet<ulong> BuildBypassSet(ConfigLoader<ModerationConfig> configLoader) =>
         configLoader.Value.DeployerConfig.GetMaintainerIds();
 }

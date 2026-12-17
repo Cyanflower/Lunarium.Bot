@@ -1,0 +1,458 @@
+using Discord;
+using Lunarium.Bot.Framework;
+using Lunarium.Bot.Framework.Interaction;
+using Lunarium.Bot.Moderation.Model;
+
+namespace Lunarium.Bot.Moderation.InteractionSession;
+
+/// <summary>
+/// 风控配置编辑器会话上下文（不耦合 <c>SocketGuild</c>，便于直接单元测试）。
+/// </summary>
+public sealed record ModerationConfigEditorContext(
+    ulong GuildId,
+    string GuildName,
+    GuildConfig Config,
+    bool IsNew,
+    bool AllowModify) : ISessionContext<ModerationConfigEditorSession>
+{
+    public ModerationConfigEditorSession CreateSession(string cacheId, DateTimeOffset expiresAt) =>
+        new(cacheId, expiresAt, this);
+}
+
+/// <summary>
+/// 当前服务器风控配置（<c>GuildConfigs[guildId]</c>）的交互编辑会话。
+/// <para>
+/// 编辑期间仅操作独立深拷贝草稿；点击「应用」后才由交互模块走 <c>ConfigLoader.TryUpdate</c> 校验并原子落盘。
+/// 当 <c>AllowModify == false</c> 时，可通过 <see cref="RenderReadOnlyPreview"/> 直接渲染只读面板而无需注册会话。
+/// </para>
+/// </summary>
+public sealed class ModerationConfigEditorSession : BaseInteractionsSession<ModerationConfigEditorContext>
+{
+    /// <summary>自定义组件 ID 前缀（与审单按钮前缀 <c>mod</c> 隔离）。</summary>
+    public const string ScopeName = "modcfg";
+
+    public const string ActionEditRoles = "editRoles";
+    public const string ActionEditForums = "editForums";
+    public const string ActionEditChannels = "editChannels";
+    public const string ActionEditBase = "editBase";
+    public const string ActionEditNonOp = "editNonOp";
+    public const string ActionEditOpBump = "editOpBump";
+    public const string ActionEditGhost = "editGhost";
+    public const string ActionResetDefaults = "resetDefaults";
+    public const string ActionApply = "apply";
+    public const string ActionCancel = "cancel";
+
+    private readonly object _sync = new();
+    private readonly GuildConfig _guildConfig;
+    private bool _isApplying;
+    private bool _isCancel;
+    private bool _isComplete;
+
+    protected override string Scope => ScopeName;
+
+    public ModerationConfigEditorSession(
+        string sessionId,
+        DateTimeOffset expiresAt,
+        ModerationConfigEditorContext context)
+        : base(sessionId, expiresAt, context)
+    {
+        _guildConfig = context.IsNew ? new GuildConfig() : context.Config.GetDeepCopy();
+    }
+
+    /// <summary>当前草稿实时视图，仅用于预填模态窗或读取只读状态。</summary>
+    public GuildConfig Snapshot => _guildConfig;
+
+    public bool IsCancelled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _isCancel;
+            }
+        }
+    }
+
+    public bool IsCompleted
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _isComplete;
+            }
+        }
+    }
+
+    public bool IsFinished
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _isCancel || _isComplete;
+            }
+        }
+    }
+
+    /// <summary>无须注册会话，直接渲染当前服务器的只读配置预览卡片。</summary>
+    public static MessageComponent RenderReadOnlyPreview(
+        ulong guildId,
+        string guildName,
+        GuildConfig config,
+        bool isNew)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var context = new ModerationConfigEditorContext(guildId, guildName, config, isNew, AllowModify: false);
+        var draft = isNew ? new GuildConfig() : config.GetDeepCopy();
+        return RenderCore(context, draft, customIdFactory: null, isCancel: false, isComplete: false);
+    }
+
+    public override MessageComponent Render()
+    {
+        lock (_sync)
+        {
+            return RenderCore(Context, _guildConfig.GetDeepCopy(), CustomId, _isCancel, _isComplete);
+        }
+    }
+
+    public GuildConfig BuildConfig()
+    {
+        lock (_sync)
+        {
+            return _guildConfig.GetDeepCopy();
+        }
+    }
+
+    /// <summary>尝试抢占「应用」执行权，防止并发双击「应用」或与「取消」竞态。</summary>
+    public bool TryBeginApply()
+    {
+        lock (_sync)
+        {
+            if (_isApplying || _isCancel || _isComplete)
+            {
+                return false;
+            }
+
+            _isApplying = true;
+            return true;
+        }
+    }
+
+    /// <summary>结束一次「应用」尝试；成功时进入终态，失败时释放锁允许用户修正后重试。</summary>
+    public void EndApply(bool succeeded)
+    {
+        lock (_sync)
+        {
+            _isApplying = false;
+            if (succeeded)
+            {
+                _isComplete = true;
+            }
+        }
+    }
+
+    /// <summary>尝试进入已取消终态；若正在应用或已终结则返回 <see langword="false"/>。</summary>
+    public bool TryCancel()
+    {
+        lock (_sync)
+        {
+            if (_isApplying || _isCancel || _isComplete)
+            {
+                return false;
+            }
+
+            _isCancel = true;
+            return true;
+        }
+    }
+
+    public void Complete()
+    {
+        lock (_sync)
+        {
+            _isApplying = false;
+            _isComplete = true;
+        }
+    }
+
+    public void Cancel()
+    {
+        lock (_sync)
+        {
+            _isApplying = false;
+            _isCancel = true;
+        }
+    }
+
+    public void SetRoles(IReadOnlyList<ulong> staffRoleIds, IReadOnlyList<ulong> exemptRoleIds)
+    {
+        ArgumentNullException.ThrowIfNull(staffRoleIds);
+        ArgumentNullException.ThrowIfNull(exemptRoleIds);
+
+        lock (_sync)
+        {
+            _guildConfig.StaffRoleIds = NormalizeIds(staffRoleIds);
+            _guildConfig.ExemptRoleIds = NormalizeIds(exemptRoleIds);
+        }
+    }
+
+    public void SetMonitorForumChannelIds(IReadOnlyList<ulong> forumChannelIds)
+    {
+        ArgumentNullException.ThrowIfNull(forumChannelIds);
+
+        lock (_sync)
+        {
+            _guildConfig.MonitorForumChannelIds = NormalizeIds(forumChannelIds);
+        }
+    }
+
+    public void SetChannels(
+        ulong reviewChannelId,
+        ulong auditLogChannelId,
+        ulong publicityChannelId,
+        ulong staffCommandChannelId)
+    {
+        lock (_sync)
+        {
+            _guildConfig.ReviewChannelId = reviewChannelId;
+            _guildConfig.AuditLogChannelId = auditLogChannelId;
+            _guildConfig.PublicityChannelId = publicityChannelId;
+            _guildConfig.StaffCommandChannelId = staffCommandChannelId;
+        }
+    }
+
+    public void SetBaseThresholds(int minSubstantiveChars, int burstMergeMinutes, int cleanResetDays)
+    {
+        lock (_sync)
+        {
+            _guildConfig.Thresholds.MinSubstantiveChars = minSubstantiveChars;
+            _guildConfig.Thresholds.BurstMergeMinutes = burstMergeMinutes;
+            _guildConfig.Thresholds.CleanResetDays = cleanResetDays;
+        }
+    }
+
+    public void SetNonOpThresholds(
+        int repeatWindowMinutes,
+        int repeatMinCount,
+        int crossThreadWindowMinutes,
+        int crossThreadMinThreads)
+    {
+        lock (_sync)
+        {
+            _guildConfig.Thresholds.NonOpRepeatWindowMinutes = repeatWindowMinutes;
+            _guildConfig.Thresholds.NonOpRepeatMinCount = repeatMinCount;
+            _guildConfig.Thresholds.CrossThreadWindowMinutes = crossThreadWindowMinutes;
+            _guildConfig.Thresholds.CrossThreadMinThreads = crossThreadMinThreads;
+        }
+    }
+
+    public void SetOpSelfBumpThresholds(int windowHours, int minCount, int otherReplyExemptMinutes)
+    {
+        lock (_sync)
+        {
+            _guildConfig.Thresholds.OpSelfBumpWindowHours = windowHours;
+            _guildConfig.Thresholds.OpSelfBumpMinCount = minCount;
+            _guildConfig.Thresholds.OpOtherReplyExemptMinutes = otherReplyExemptMinutes;
+        }
+    }
+
+    public void SetGhostBumpThresholds(
+        int deleteMaxAgeMinutes,
+        int followupWaitMinutes,
+        int windowHours,
+        int minCount)
+    {
+        lock (_sync)
+        {
+            _guildConfig.Thresholds.GhostDeleteMaxAgeMinutes = deleteMaxAgeMinutes;
+            _guildConfig.Thresholds.GhostFollowupWaitMinutes = followupWaitMinutes;
+            _guildConfig.Thresholds.GhostBumpWindowHours = windowHours;
+            _guildConfig.Thresholds.GhostBumpMinCount = minCount;
+        }
+    }
+
+    public void ResetThresholdsToDefault()
+    {
+        lock (_sync)
+        {
+            _guildConfig.Thresholds = new RuleThresholds();
+        }
+    }
+
+    private static MessageComponent RenderCore(
+        ModerationConfigEditorContext context,
+        GuildConfig config,
+        Func<string, string>? customIdFactory,
+        bool isCancel,
+        bool isComplete)
+    {
+        var interactive = context.AllowModify && customIdFactory is not null;
+        var disabled = !interactive || isCancel || isComplete;
+        var thresholds = config.Thresholds;
+
+        var accentColor = isComplete
+            ? Color.DarkGreen
+            : isCancel
+                ? Color.LightGrey
+                : !context.AllowModify
+                    ? Color.Gold
+                    : Color.Blue;
+
+        var title = !context.AllowModify
+            ? (context.IsNew ? "## 风控配置预览（未配置）" : "## 风控配置预览（只读）")
+            : (context.IsNew ? "## 风控配置新建" : "## 风控配置编辑");
+
+        var component = new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(accentColor);
+            container.WithTextDisplay($"""
+                {title}
+                - 服务器: {context.GuildName} (`{context.GuildId}`)
+                """);
+
+            // ==== 身份组 ====
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+                ### 身份组
+                - 管理身份组: {FormatRoleList(config.StaffRoleIds, "未设置（仅维护者可操作）")}
+                - 额外豁免身份组: {FormatRoleList(config.ExemptRoleIds, "无")}
+                """);
+            if (interactive)
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "编辑身份组",
+                        customId: customIdFactory!(ActionEditRoles),
+                        style: ButtonStyle.Primary,
+                        emote: new Emoji("👥"),
+                        disabled: disabled);
+                });
+            }
+
+            // ==== 频道 ====
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+                ### 频道
+                - 监控论坛白名单: {FormatChannelList(config.MonitorForumChannelIds, "未设置（暂停监控）")}
+                - 管理待审频道（必填）: {FormatChannel(config.ReviewChannelId, "⚠️ 未设置（应用前必填）")}
+                - 全量审计日志频道: {FormatChannel(config.AuditLogChannelId, "已关闭（0）")}
+                - 对外脱敏公示频道: {FormatChannel(config.PublicityChannelId, "已关闭（0）")}
+                - `/风控` 命令频道收窄: {FormatChannel(config.StaffCommandChannelId, "不限频道（0）")}
+                """);
+            if (interactive)
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "监控论坛",
+                        customId: customIdFactory!(ActionEditForums),
+                        style: ButtonStyle.Primary,
+                        emote: new Emoji("🗂️"),
+                        disabled: disabled);
+                    row.WithButton(
+                        label: "管理与输出频道",
+                        customId: customIdFactory!(ActionEditChannels),
+                        style: ButtonStyle.Primary,
+                        emote: new Emoji("📢"),
+                        disabled: disabled);
+                });
+            }
+
+            // ==== 规则阈值 ====
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+                ### 规则阈值
+                - 基础与清零: 有效字数 ≥ **{thresholds.MinSubstantiveChars}** 字 · 连发合并 **{thresholds.BurstMergeMinutes}** 分钟 · 无违规清零 **{thresholds.CleanResetDays}** 天
+                - 非 OP 规则: 同贴重复 **{thresholds.NonOpRepeatWindowMinutes}** 分钟内 ≥ **{thresholds.NonOpRepeatMinCount}** 条 · 跨贴扫楼 **{thresholds.CrossThreadWindowMinutes}** 分钟内 ≥ **{thresholds.CrossThreadMinThreads}** 帖
+                - OP 自顶: **{thresholds.OpSelfBumpWindowHours}** 小时内 ≥ **{thresholds.OpSelfBumpMinCount}** 次 · 他人回复豁免 **{thresholds.OpOtherReplyExemptMinutes}** 分钟
+                - 幽灵顶帖: **{thresholds.GhostDeleteMaxAgeMinutes}** 分钟内删帖 · 补发等待 **{thresholds.GhostFollowupWaitMinutes}** 分钟 · **{thresholds.GhostBumpWindowHours}** 小时内 ≥ **{thresholds.GhostBumpMinCount}** 次
+                """);
+            if (interactive)
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "基础与清零",
+                        customId: customIdFactory!(ActionEditBase),
+                        style: ButtonStyle.Secondary,
+                        disabled: disabled);
+                    row.WithButton(
+                        label: "非 OP 规则",
+                        customId: customIdFactory!(ActionEditNonOp),
+                        style: ButtonStyle.Secondary,
+                        disabled: disabled);
+                    row.WithButton(
+                        label: "OP 自顶",
+                        customId: customIdFactory!(ActionEditOpBump),
+                        style: ButtonStyle.Secondary,
+                        disabled: disabled);
+                    row.WithButton(
+                        label: "幽灵顶帖",
+                        customId: customIdFactory!(ActionEditGhost),
+                        style: ButtonStyle.Secondary,
+                        disabled: disabled);
+                    row.WithButton(
+                        label: "恢复默认",
+                        customId: customIdFactory!(ActionResetDefaults),
+                        style: ButtonStyle.Secondary,
+                        emote: new Emoji("↩️"),
+                        disabled: disabled);
+                });
+            }
+
+            // ==== 底部状态 / 操作 ====
+            container.WithSeparator();
+            if (!context.AllowModify)
+            {
+                var readOnlyNote = context.IsNew
+                    ? "-# 只读预览模式：本服务器尚未配置且当前未开启交互修改（`DeployerConfig.AllowModifyByInteraction = false`），请手工编辑 `appsettings.json`。"
+                    : "-# 只读预览模式：当前未开启交互修改（`DeployerConfig.AllowModifyByInteraction = false`），请手工编辑 `appsettings.json`。";
+                container.WithTextDisplay(readOnlyNote);
+            }
+            else if (isCancel)
+            {
+                container.WithTextDisplay("-# 配置编辑已取消（未写入磁盘）。");
+            }
+            else if (isComplete)
+            {
+                container.WithTextDisplay("-# 配置已应用并即时热生效。");
+            }
+            else
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "应用",
+                        customId: customIdFactory!(ActionApply),
+                        style: ButtonStyle.Success,
+                        emote: new Emoji("✅"),
+                        disabled: disabled);
+                    row.WithButton(
+                        label: "取消",
+                        customId: customIdFactory!(ActionCancel),
+                        style: ButtonStyle.Danger,
+                        emote: new Emoji("✖️"),
+                        disabled: disabled);
+                });
+            }
+        });
+
+        // 交互态总组件数 23（Discord Component V2 上限 40），为后续字段留出充足余量。
+        return component.Build();
+    }
+
+    private static List<ulong> NormalizeIds(IReadOnlyList<ulong> ids) =>
+        ids.Where(id => id != 0).Distinct().ToList();
+
+    private static string FormatRoleList(IReadOnlyCollection<ulong> ids, string emptyFallback) =>
+        ids.Count == 0 ? emptyFallback : ids.JoinRoleMentions(" ");
+
+    private static string FormatChannelList(IReadOnlyCollection<ulong> ids, string emptyFallback) =>
+        ids.Count == 0 ? emptyFallback : ids.JoinChannelMentions(" ");
+
+    private static string FormatChannel(ulong id, string emptyFallback) =>
+        id == 0 ? emptyFallback : id.ToChannelMention();
+}

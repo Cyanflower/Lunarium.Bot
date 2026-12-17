@@ -468,13 +468,12 @@ stateDiagram-v2
 
 #### 维护斜杠命令（`/维护`）
 
-仅限维护者集合（`DeployerConfig.GetMaintainerIds()`，走 `RuleEngine` 的 `RequireMaintainer`），回复与 Modal 输入全程 ephemeral 且绝不在日志或回复中回显密钥明文：
-
-| 命令 | 行为 |
-|---|---|
-| `/维护 设置ai密钥` | 弹出模态窗写入运行期内存 AI Key（覆盖密钥文件与环境变量，重启后自动回落） |
-| `/维护 清除ai密钥` | 清除运行期内存 Key，并回报当前实际回落来源（密钥文件 / 环境变量 / 无） |
-| `/维护 ai状态` | 展示当前 AI 开关、模型、思考力度、超时与实际生效的密钥来源（`IAiKeyProvider.GetActiveKeySource()`） |
+| 命令 | 权限 | 行为 |
+|---|---|---|
+| `/维护 编辑配置` | 已有配置：`RequireInChannel(StaffCommandChannelId)`（非 0 时）→ `MaintainerBypass` → `RequireRole(StaffRoleIds)`；无配置：`RequireMaintainer` | 公开展示本服务器 `GuildConfigs[guildId]` 面板（带 `AllowedMentions.None` 避免提及刷屏）：开启 `AllowModifyByInteraction` 时创建 `SessionManager` 会话（前缀 `modcfg`），支持编辑身份组、监控论坛白名单、管理与输出频道及 4 组规则阈值/恢复默认，点「应用」经二次鉴权后通过 `ConfigLoader.TryUpdate` 原子落盘并记 `Audit.ConfigEditor`；关闭 `AllowModifyByInteraction` 时直接渲染只读预览 |
+| `/维护 设置ai密钥` | 仅维护者（`RequireMaintainer`） | ephemeral 模态窗写入运行期内存 AI Key（覆盖密钥文件与环境变量，重启后自动回落） |
+| `/维护 清除ai密钥` | 仅维护者（`RequireMaintainer`） | 清除运行期内存 Key，ephemeral 回报当前实际回落来源（密钥文件 / 环境变量 / 无） |
+| `/维护 ai状态` | 仅维护者（`RequireMaintainer`） | ephemeral 展示当前 AI 开关、模型、思考力度、超时与实际生效的密钥来源（`IAiKeyProvider.GetActiveKeySource()`），不回显密钥内容 |
 
 ---
 
@@ -537,9 +536,12 @@ src/
     ├── Component/
     │   ├── ModerationCardBuilder.cs        # 审批卡 / AI 放行灰卡 / 终态卡 / 完整证据 / 脱敏公示卡
     │   └── ModerationModalBuilder.cs       # 自定义理由 / 跳级执行 Modal
+    ├── InteractionSession/
+    │   └── ModerationConfigEditorSession.cs # /维护 编辑配置 会话草稿、并发互斥与面板渲染（modcfg）
     └── AppInteraction/
         ├── StaffGuard.cs                   # 统一 RuleEngine 规则构造
-        ├── MaintainCommands.cs             # /维护 设置ai密钥 | 清除ai密钥 | ai状态
+        ├── MaintainCommands.cs             # /维护 编辑配置 | 设置ai密钥 | 清除ai密钥 | ai状态
+        ├── ConfigEditorModule.cs           # modcfg:*:* 配置编辑器按钮 & Modal 交互（二次鉴权 + TryUpdate）
         ├── ModerationButtonModule.cs       # 按钮 & Modal 交互（ignoreGroupNames: true + 二次鉴权）
         └── ModerationCommands.cs           # /风控 查询 | 处罚 | 撤销 | 清零
 ```

@@ -112,6 +112,69 @@ public sealed class GuildConfig : IValidatableObject
     }
 }
 
+/// <summary>
+/// 风控规则阈值的统一边界与校验方法（供 <see cref="RuleThresholds.Validate"/> 与交互配置面板共用，避免两处口径漂移）。
+/// </summary>
+public static class ModerationThresholdLimits
+{
+    public const int MinSubstantiveCharsMin = 1;
+    public const int MinSubstantiveCharsMax = 100;
+
+    public const int BurstMergeMinutesMin = 1;
+    public const int BurstMergeMinutesMax = 30;
+
+    public const int NonOpRepeatWindowMinutesMin = 1;
+    public const int NonOpRepeatWindowMinutesMax = 1440;
+
+    public const int NonOpRepeatMinCountMin = 2;
+    public const int NonOpRepeatMinCountMax = 50;
+
+    public const int CrossThreadWindowMinutesMin = 1;
+    public const int CrossThreadWindowMinutesMax = 180;
+
+    public const int CrossThreadMinThreadsMin = 2;
+    public const int CrossThreadMinThreadsMax = 50;
+
+    public const int OpSelfBumpWindowHoursMin = 1;
+    public const int OpSelfBumpWindowHoursMax = 168;
+
+    public const int OpSelfBumpMinCountMin = 2;
+    public const int OpSelfBumpMinCountMax = 50;
+
+    public const int OpOtherReplyExemptMinutesMin = 0;
+    public const int OpOtherReplyExemptMinutesMax = 1440;
+
+    public const int GhostDeleteMaxAgeMinutesMin = 1;
+    public const int GhostDeleteMaxAgeMinutesMax = 180;
+
+    public const int GhostFollowupWaitMinutesMin = 1;
+    public const int GhostFollowupWaitMinutesMax = 60;
+
+    public const int GhostBumpWindowHoursMin = 1;
+    public const int GhostBumpWindowHoursMax = 168;
+
+    public const int GhostBumpMinCountMin = 1;
+    public const int GhostBumpMinCountMax = 20;
+
+    public const int CleanResetDaysMin = 1;
+    public const int CleanResetDaysMax = 365;
+
+    public static bool IsValidMinSubstantiveChars(int value) => value is >= MinSubstantiveCharsMin and <= MinSubstantiveCharsMax;
+    public static bool IsValidBurstMergeMinutes(int value) => value is >= BurstMergeMinutesMin and <= BurstMergeMinutesMax;
+    public static bool IsValidNonOpRepeatWindowMinutes(int value) => value is >= NonOpRepeatWindowMinutesMin and <= NonOpRepeatWindowMinutesMax;
+    public static bool IsValidNonOpRepeatMinCount(int value) => value is >= NonOpRepeatMinCountMin and <= NonOpRepeatMinCountMax;
+    public static bool IsValidCrossThreadWindowMinutes(int value) => value is >= CrossThreadWindowMinutesMin and <= CrossThreadWindowMinutesMax;
+    public static bool IsValidCrossThreadMinThreads(int value) => value is >= CrossThreadMinThreadsMin and <= CrossThreadMinThreadsMax;
+    public static bool IsValidOpSelfBumpWindowHours(int value) => value is >= OpSelfBumpWindowHoursMin and <= OpSelfBumpWindowHoursMax;
+    public static bool IsValidOpSelfBumpMinCount(int value) => value is >= OpSelfBumpMinCountMin and <= OpSelfBumpMinCountMax;
+    public static bool IsValidOpOtherReplyExemptMinutes(int value) => value is >= OpOtherReplyExemptMinutesMin and <= OpOtherReplyExemptMinutesMax;
+    public static bool IsValidGhostDeleteMaxAgeMinutes(int value) => value is >= GhostDeleteMaxAgeMinutesMin and <= GhostDeleteMaxAgeMinutesMax;
+    public static bool IsValidGhostFollowupWaitMinutes(int value) => value is >= GhostFollowupWaitMinutesMin and <= GhostFollowupWaitMinutesMax;
+    public static bool IsValidGhostBumpWindowHours(int value) => value is >= GhostBumpWindowHoursMin and <= GhostBumpWindowHoursMax;
+    public static bool IsValidGhostBumpMinCount(int value) => value is >= GhostBumpMinCountMin and <= GhostBumpMinCountMax;
+    public static bool IsValidCleanResetDays(int value) => value is >= CleanResetDaysMin and <= CleanResetDaysMax;
+}
+
 public sealed class RuleThresholds : IValidatableObject
 {
     public int MinSubstantiveChars { get; set; } = 5;
@@ -149,74 +212,102 @@ public sealed class RuleThresholds : IValidatableObject
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
-        if (MinSubstantiveChars is < 1 or > 100)
+        if (!ModerationThresholdLimits.IsValidMinSubstantiveChars(MinSubstantiveChars))
         {
-            yield return new ValidationResult("必须在 1 到 100 之间", [nameof(MinSubstantiveChars)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.MinSubstantiveCharsMin} 到 {ModerationThresholdLimits.MinSubstantiveCharsMax} 之间",
+                [nameof(MinSubstantiveChars)]);
         }
 
-        if (BurstMergeMinutes is < 1 or > 30)
+        if (!ModerationThresholdLimits.IsValidBurstMergeMinutes(BurstMergeMinutes))
         {
-            yield return new ValidationResult("必须在 1 到 30 之间", [nameof(BurstMergeMinutes)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.BurstMergeMinutesMin} 到 {ModerationThresholdLimits.BurstMergeMinutesMax} 之间",
+                [nameof(BurstMergeMinutes)]);
         }
 
-        if (NonOpRepeatWindowMinutes is < 1 or > 1440)
+        if (!ModerationThresholdLimits.IsValidNonOpRepeatWindowMinutes(NonOpRepeatWindowMinutes))
         {
-            yield return new ValidationResult("必须在 1 到 1440 之间", [nameof(NonOpRepeatWindowMinutes)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.NonOpRepeatWindowMinutesMin} 到 {ModerationThresholdLimits.NonOpRepeatWindowMinutesMax} 之间",
+                [nameof(NonOpRepeatWindowMinutes)]);
         }
 
-        if (NonOpRepeatMinCount is < 2 or > 50)
+        if (!ModerationThresholdLimits.IsValidNonOpRepeatMinCount(NonOpRepeatMinCount))
         {
-            yield return new ValidationResult("必须在 2 到 50 之间", [nameof(NonOpRepeatMinCount)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.NonOpRepeatMinCountMin} 到 {ModerationThresholdLimits.NonOpRepeatMinCountMax} 之间",
+                [nameof(NonOpRepeatMinCount)]);
         }
 
-        if (CrossThreadWindowMinutes is < 1 or > 180)
+        if (!ModerationThresholdLimits.IsValidCrossThreadWindowMinutes(CrossThreadWindowMinutes))
         {
-            yield return new ValidationResult("必须在 1 到 180 之间", [nameof(CrossThreadWindowMinutes)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.CrossThreadWindowMinutesMin} 到 {ModerationThresholdLimits.CrossThreadWindowMinutesMax} 之间",
+                [nameof(CrossThreadWindowMinutes)]);
         }
 
-        if (CrossThreadMinThreads is < 2 or > 50)
+        if (!ModerationThresholdLimits.IsValidCrossThreadMinThreads(CrossThreadMinThreads))
         {
-            yield return new ValidationResult("必须在 2 到 50 之间", [nameof(CrossThreadMinThreads)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.CrossThreadMinThreadsMin} 到 {ModerationThresholdLimits.CrossThreadMinThreadsMax} 之间",
+                [nameof(CrossThreadMinThreads)]);
         }
 
-        if (OpSelfBumpWindowHours is < 1 or > 168)
+        if (!ModerationThresholdLimits.IsValidOpSelfBumpWindowHours(OpSelfBumpWindowHours))
         {
-            yield return new ValidationResult("必须在 1 到 168 之间", [nameof(OpSelfBumpWindowHours)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OpSelfBumpWindowHoursMin} 到 {ModerationThresholdLimits.OpSelfBumpWindowHoursMax} 之间",
+                [nameof(OpSelfBumpWindowHours)]);
         }
 
-        if (OpSelfBumpMinCount is < 2 or > 50)
+        if (!ModerationThresholdLimits.IsValidOpSelfBumpMinCount(OpSelfBumpMinCount))
         {
-            yield return new ValidationResult("必须在 2 到 50 之间", [nameof(OpSelfBumpMinCount)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OpSelfBumpMinCountMin} 到 {ModerationThresholdLimits.OpSelfBumpMinCountMax} 之间",
+                [nameof(OpSelfBumpMinCount)]);
         }
 
-        if (OpOtherReplyExemptMinutes is < 0 or > 1440)
+        if (!ModerationThresholdLimits.IsValidOpOtherReplyExemptMinutes(OpOtherReplyExemptMinutes))
         {
-            yield return new ValidationResult("必须在 0 到 1440 之间", [nameof(OpOtherReplyExemptMinutes)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OpOtherReplyExemptMinutesMin} 到 {ModerationThresholdLimits.OpOtherReplyExemptMinutesMax} 之间",
+                [nameof(OpOtherReplyExemptMinutes)]);
         }
 
-        if (GhostDeleteMaxAgeMinutes is < 1 or > 180)
+        if (!ModerationThresholdLimits.IsValidGhostDeleteMaxAgeMinutes(GhostDeleteMaxAgeMinutes))
         {
-            yield return new ValidationResult("必须在 1 到 180 之间", [nameof(GhostDeleteMaxAgeMinutes)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMin} 到 {ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMax} 之间",
+                [nameof(GhostDeleteMaxAgeMinutes)]);
         }
 
-        if (GhostFollowupWaitMinutes is < 1 or > 60)
+        if (!ModerationThresholdLimits.IsValidGhostFollowupWaitMinutes(GhostFollowupWaitMinutes))
         {
-            yield return new ValidationResult("必须在 1 到 60 之间", [nameof(GhostFollowupWaitMinutes)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.GhostFollowupWaitMinutesMin} 到 {ModerationThresholdLimits.GhostFollowupWaitMinutesMax} 之间",
+                [nameof(GhostFollowupWaitMinutes)]);
         }
 
-        if (GhostBumpWindowHours is < 1 or > 168)
+        if (!ModerationThresholdLimits.IsValidGhostBumpWindowHours(GhostBumpWindowHours))
         {
-            yield return new ValidationResult("必须在 1 到 168 之间", [nameof(GhostBumpWindowHours)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.GhostBumpWindowHoursMin} 到 {ModerationThresholdLimits.GhostBumpWindowHoursMax} 之间",
+                [nameof(GhostBumpWindowHours)]);
         }
 
-        if (GhostBumpMinCount is < 1 or > 20)
+        if (!ModerationThresholdLimits.IsValidGhostBumpMinCount(GhostBumpMinCount))
         {
-            yield return new ValidationResult("必须在 1 到 20 之间", [nameof(GhostBumpMinCount)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.GhostBumpMinCountMin} 到 {ModerationThresholdLimits.GhostBumpMinCountMax} 之间",
+                [nameof(GhostBumpMinCount)]);
         }
 
-        if (CleanResetDays is < 1 or > 365)
+        if (!ModerationThresholdLimits.IsValidCleanResetDays(CleanResetDays))
         {
-            yield return new ValidationResult("必须在 1 到 365 之间", [nameof(CleanResetDays)]);
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.CleanResetDaysMin} 到 {ModerationThresholdLimits.CleanResetDaysMax} 之间",
+                [nameof(CleanResetDays)]);
         }
     }
 }
