@@ -15,7 +15,6 @@ using Lunarium.Bot.Moderation.Jobs;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Moderation.Triage;
 using Lunarium.Bot.Moderation.Workflow;
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
@@ -35,7 +34,9 @@ namespace Lunarium.Bot.Moderation;
 /// </summary>
 public sealed class ModerationBotService : IHostedService
 {
-    private readonly EnvVar _token;
+    private const string DefaultBotTokenEnvVar = "MODERATION_BOT_TOKEN";
+
+    private readonly string _token;
     private readonly ILogger _logger;
     private readonly IServiceProvider _privateServices;
     private readonly ConfigLoader<ModerationConfig> _configLoader;
@@ -51,25 +52,33 @@ public sealed class ModerationBotService : IHostedService
     private readonly AiKeyEntryNotifier _aiKeyEntryNotifier;
     private bool _isFirstTime = true;
 
-    public ModerationBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
+    public ModerationBotService(ILogger logger, ProxyUrl? proxyUrl)
     {
-        _token = token;
         _logger = logger.ForContext(LogConfigurator.RootContext);
         _logger.Info("初始化 ModerationBotService...");
 
         _privateServices = ConfigurePrivateServices(_logger, proxyUrl);
+        try
+        {
+            _configLoader = _privateServices.GetRequiredService<ConfigLoader<ModerationConfig>>();
+            _token = _configLoader.Value.DeployerConfig.ResolveRequiredBotToken(DefaultBotTokenEnvVar, _logger);
 
-        _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
-        _configLoader = _privateServices.GetRequiredService<ConfigLoader<ModerationConfig>>();
-        _client = _privateServices.GetRequiredService<DiscordSocketClient>();
-        _interactions = _privateServices.GetRequiredService<InteractionService>();
-        _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
-        _notifier = _privateServices.GetRequiredService<Notifier>();
-        _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
-        _workflow = _privateServices.GetRequiredService<ModerationWorkflowService>();
-        _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
-        _agentRunner = _privateServices.GetRequiredService<IAiAgentRunner>();
-        _aiKeyEntryNotifier = _privateServices.GetRequiredService<AiKeyEntryNotifier>();
+            _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
+            _client = _privateServices.GetRequiredService<DiscordSocketClient>();
+            _interactions = _privateServices.GetRequiredService<InteractionService>();
+            _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _notifier = _privateServices.GetRequiredService<Notifier>();
+            _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
+            _workflow = _privateServices.GetRequiredService<ModerationWorkflowService>();
+            _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
+            _agentRunner = _privateServices.GetRequiredService<IAiAgentRunner>();
+            _aiKeyEntryNotifier = _privateServices.GetRequiredService<AiKeyEntryNotifier>();
+        }
+        catch
+        {
+            (_privateServices as IDisposable)?.Dispose();
+            throw;
+        }
 
         _logger.Info("✅ ModerationBotService 初始化完成。");
     }
@@ -154,7 +163,7 @@ public sealed class ModerationBotService : IHostedService
         await _interactions.AddLunariumAiInteractionModulesAsync(_privateServices);
         _logger.Info("斜杠命令与交互模块已加载。");
 
-        await _client.LoginAsync(TokenType.Bot, _token.Value);
+        await _client.LoginAsync(TokenType.Bot, _token);
         await _client.StartAsync();
 
         _logger.Info("ModerationBotService 已启动，等待连接完成...");

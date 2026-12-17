@@ -1,4 +1,3 @@
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
@@ -20,7 +19,6 @@ public static class Program
             var mainLogger = rootLogger.ForContext("Program");
 
             var proxyUrl = ProxyUrl.FromEnvironment();
-            var token = EnvVar.GetRequired("MODERATION_BOT_TOKEN");
 
             var host = Host.CreateDefaultBuilder(args)
                 .ConfigureLogging((_, logging) =>
@@ -34,7 +32,7 @@ public static class Program
                         {
                             opts.ShutdownTimeout = TimeSpan.FromSeconds(120);
                         })
-                        .AddHostedService(_ => new ModerationBotService(token, rootLogger, proxyUrl));
+                        .AddHostedService(_ => new ModerationBotService(rootLogger, proxyUrl));
                 })
                 .Build();
 
