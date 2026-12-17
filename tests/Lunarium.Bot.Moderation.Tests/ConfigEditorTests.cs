@@ -4,6 +4,8 @@ using Discord;
 using Discord.Interactions;
 using Discord.WebSocket;
 using Lunarium.Bot.AI;
+using Lunarium.Bot.AI.Interaction;
+using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.Interaction;
 using Lunarium.Bot.Moderation.AppInteraction;
@@ -191,20 +193,28 @@ public sealed class ConfigEditorTests
             var services = new ServiceCollection()
                 .AddSingleton(logger)
                 .AddSingleton(loader)
+                .AddSingleton(client)
+                .AddStatusNotifier()
                 .AddSingleton(sessionManager)
                 .AddLunariumAi(proxyUrl: null, _ => loader.Value.AiConfig)
+                .AddLunariumAiInteraction<ModerationConfig>()
                 .BuildServiceProvider();
 
             await using (services)
             {
                 var maintainModule = await interactions.AddModuleAsync<MaintainCommands>(services);
                 var editorModule = await interactions.AddModuleAsync<ConfigEditorModule>(services);
+                var aiModule = await interactions.AddLunariumAiInteractionModulesAsync(services);
 
                 Assert.Equal("维护", maintainModule.SlashGroupName);
+                Assert.Single(maintainModule.SlashCommands);
                 Assert.Contains(maintainModule.SlashCommands, cmd => cmd.Name == "编辑配置");
-                Assert.Contains(maintainModule.SlashCommands, cmd => cmd.Name == "ai状态");
+
                 Assert.Contains(editorModule.ComponentCommands, cmd => cmd.Name == "modcfg:*:*");
                 Assert.Contains(editorModule.ModalCommands, cmd => cmd.Name == "modcfg:*:*");
+
+                Assert.Equal(AiMaintenanceIds.SlashGroupName, aiModule.SlashGroupName);
+                Assert.Equal(6, aiModule.SlashCommands.Count);
             }
         }
         finally
