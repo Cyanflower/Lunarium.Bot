@@ -62,7 +62,7 @@ public sealed class MaintainCommand : InteractionModuleBase<SocketInteractionCon
 
                 validationResult = await RuleEngine.ValidateAsync(
                     Context,
-                    new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()),
+                    new BaseRuleSet.MaintainerBypass(BuildMaintainerSet()),
                     new BaseRuleSet.RequireAdminRole(_configLoader.Value.DeployGuildConfig[Context.Guild.Id].AllowManageTicketAdminRoleIds.ToHashSet()));
                 
                 if (validationResult is not null)
@@ -80,7 +80,7 @@ public sealed class MaintainCommand : InteractionModuleBase<SocketInteractionCon
 
                 validationResult = await RuleEngine.ValidateAsync(
                     Context,
-                    new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()));
+                    new BaseRuleSet.RequireMaintainer(BuildMaintainerSet()));
                 
                 if (validationResult is not null)
                 {
@@ -244,7 +244,7 @@ public sealed class MaintainCommand : InteractionModuleBase<SocketInteractionCon
     {
         var failure = await RuleEngine.ValidateAsync(
             Context,
-            new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()));
+            new BaseRuleSet.RequireMaintainer(BuildMaintainerSet()));
 
         if (failure is null)
         {
@@ -255,6 +255,12 @@ public sealed class MaintainCommand : InteractionModuleBase<SocketInteractionCon
             action, Context.Guild?.Id, Context.User.Id);
         await RespondAsync(components: failure, ephemeral: true);
         return false;
+    }
+
+    private HashSet<ulong> BuildMaintainerSet()
+    {
+        var deployer = _configLoader.Value.DeployerConfig;
+        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
     }
 
     private static Modal CreateAiKeyModal()

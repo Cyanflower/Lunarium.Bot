@@ -78,7 +78,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
 
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
-                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()),
+                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
                 new BaseRuleSet.RequireAdminRole(_configLoader.Value.DeployGuildConfig[guild.Id].AllowManageTicketAdminRoleIds.ToHashSet()));
 
             if (validationResult is not null)
@@ -194,7 +194,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
                 new BaseRuleSet.RequireInChannel(allowedChannels),
-                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()),
+                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
                 new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
             if (validationResult is not null)
@@ -287,7 +287,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
 
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
-                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()),
+                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
                 new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
             if (validationResult is not null)

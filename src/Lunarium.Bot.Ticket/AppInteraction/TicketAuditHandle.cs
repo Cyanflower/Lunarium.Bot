@@ -235,7 +235,7 @@ public sealed class TicketAuditHandle : InteractionModuleBase<SocketInteractionC
 
         var validation = await RuleEngine.ValidateAsync(
             Context,
-            new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()),
+            new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
             new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
         return validation is not null

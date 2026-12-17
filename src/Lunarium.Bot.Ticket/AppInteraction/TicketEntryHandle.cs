@@ -90,7 +90,7 @@ public sealed class TicketEntryHandle : InteractionModuleBase<SocketInteractionC
 
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
-                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.DeployerIds.ToHashSet()),
+                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
                 new BaseRuleSet.RequireRole(_configLoader.Value.DeployGuildConfig[guild.Id].AllowTicketRoleIds.ToHashSet()));
 
             if (validationResult is not null)
