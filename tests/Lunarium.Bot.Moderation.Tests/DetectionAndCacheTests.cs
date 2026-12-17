@@ -1,6 +1,10 @@
+using System.Text.Json;
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Moderation.Detection;
+using Lunarium.Bot.Moderation.Enforcement;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Moderation.Triage;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -449,11 +453,85 @@ public sealed class DetectionAndCacheTests
     }
 
     [Fact]
+    public async Task ExemptAuthor_RecordedInCacheForConversationAndAiContext_NeverTriggersRulesOrGhostBump()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var auditor = new StubDeleteAuditor();
+            await using var harness = CreateCacheHarness(dir, auditor);
+            var thresholds = new RuleThresholds { OpSelfBumpMinCount = 2 };
+            var t0 = DateTimeOffset.UtcNow;
+            var meta = MakeMeta(threadId: 950, ownerId: 55);
+            var staffOpMeta = MakeMeta(threadId: 951, ownerId: 88);
+
+            // 1. 管理员（豁免身份组）插话应打断普通用户的同贴连刷，且自身连刷绝不触发
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9501, 10, "<:kaifan:1>", t0));
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9502, 10, "<:kaifan:1>", t0.AddSeconds(10)));
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9503, 88, "请勿刷屏", t0.AddSeconds(20), isExemptAuthor: true));
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9504, 10, "<:kaifan:1>", t0.AddSeconds(30)));
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9505, 10, "<:kaifan:1>", t0.AddSeconds(40)));
+
+            // 2. 管理员在 OP 帖子里回复，OP 3 分钟后短回复应享受 10m 对话豁免（不计自顶）
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9506, 88, "这个排版建议调整一下", t0.AddMinutes(5), isExemptAuthor: true));
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9507, 55, "好的", t0.AddMinutes(8)));
+            // 再过 20 分钟冷场自顶 1 次 -> 仅累计 1 次（阈值 2），不触发
+            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9508, 55, "up", t0.AddMinutes(30)));
+
+            // 3. 管理员作为自己帖子的 OP 连发低信息量且秒删 -> 不触发自顶、不调用 AuditLog、不记幽灵顶帖，但缓存仍标记 DeletedAt
+            Assert.Null(RecordAndEvaluate(harness, staffOpMeta, thresholds, 9511, 88, "顶", t0, isExemptAuthor: true));
+            Assert.Null(RecordAndEvaluate(harness, staffOpMeta, thresholds, 9512, 88, "顶", t0.AddMinutes(5), isExemptAuthor: true));
+            Assert.Null(RecordAndEvaluate(harness, staffOpMeta, thresholds, 9513, 88, "顶", t0.AddMinutes(10), isExemptAuthor: true));
+
+            await harness.GhostTracker.HandleMessageDeletedAsync(GuildId, 9511, t0.AddSeconds(5), thresholds, CancellationToken.None);
+            await harness.GhostTracker.HandleMessageDeletedAsync(GuildId, 9512, t0.AddMinutes(5).AddSeconds(5), thresholds, CancellationToken.None);
+
+            Assert.Equal(0, auditor.CallCount);
+            Assert.NotNull(harness.Cache.GetMessage(GuildId, 9511)!.DeletedAt);
+            Assert.Empty(harness.GhostTracker.ProcessDueChecks(t0.AddMinutes(30), _ => thresholds));
+
+            // 4. AI 工具 get_thread_context 能看到管理员发言并标注「管理/豁免」
+            var toolLogger = new LoggerBuilder().SetLoggerName($"ToolTest-{Guid.NewGuid():N}").Build();
+            try
+            {
+                await using var ledgerStore = new DocumentStore<ViolationLedgerDocument>(
+                    "ExemptToolLedger",
+                    ModerationJsonContext.Relaxed.ViolationLedgerDocument,
+                    _ => { },
+                    true,
+                    dir);
+                await using var ledger = new ViolationLedgerService(toolLogger, ledgerStore);
+                var tools = ModerationTriageTools.BuildForGuild(GuildId, suspectUserId: 55, cleanResetDays: 7, harness.Cache, ledger);
+                var getContext = tools.Single(t => t.Name == "get_thread_context");
+                using var argsDoc = JsonDocument.Parse("""{"thread_id":950,"limit":20}""");
+                var rawJson = await getContext.ExecuteAsync(argsDoc.RootElement, CancellationToken.None);
+                var parsed = JsonSerializer.Deserialize(rawJson, ModerationJsonContext.Relaxed.GetThreadContextResult)!;
+
+                var staffItem = Assert.Single(parsed.Messages, m => m.MessageId == 9506);
+                Assert.Equal("管理/豁免", staffItem.RoleTag);
+            }
+            finally
+            {
+                if (toolLogger is IAsyncDisposable disposableLogger)
+                {
+                    await disposableLogger.DisposeAsync();
+                }
+            }
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task ConfigModel_ValidatesTemplateFile_LoopbackRpc_AndThresholdBounds()
     {
-        // 1. 直接加载构建输出里的 appsettings.template.json，同时验证 CopyToOutputDirectory 与字段零漂移
+        // 1. 直接加载构建输出里的 appsettings.template.json 与默认 appsettings.health.json
         var templatePath = Path.Combine(AppContext.BaseDirectory, "appsettings.template.json");
+        var healthPath = Path.Combine(AppContext.BaseDirectory, HealthMonitorConfig.DefaultFileName);
         Assert.True(File.Exists(templatePath), $"未找到模板文件: {templatePath}");
+        Assert.True(File.Exists(healthPath), $"未找到默认健康配置文件: {healthPath}");
 
         var logger = new LoggerBuilder().SetLoggerName($"CfgTest-{Guid.NewGuid():N}").Build();
         try
@@ -461,6 +539,10 @@ public sealed class DetectionAndCacheTests
             var loader = new ConfigLoader<ModerationConfig>(logger, templatePath);
             Assert.Equal("http://127.0.0.1:52001/", loader.Value.DeployerConfig.ArchiveRpcBaseUrl);
             Assert.True(loader.Value.DeployerConfig.EnableAiTriage);
+
+            var healthLoader = new ConfigLoader<HealthMonitorConfig>(logger, healthPath);
+            Assert.False(healthLoader.Value.EnableHttpServer);
+            Assert.False(healthLoader.Value.EnableHeartbeat);
         }
         finally
         {
@@ -511,7 +593,8 @@ public sealed class DetectionAndCacheTests
         ulong messageId,
         ulong authorId,
         string content,
-        DateTimeOffset createdAt)
+        DateTimeOffset createdAt,
+        bool isExemptAuthor = false)
     {
         var analyzed = MessageAnalyzer.Analyze(new RawMessageInput
         {
@@ -523,6 +606,7 @@ public sealed class DetectionAndCacheTests
             AuthorDisplayName = $"User-{authorId}",
             CreatedAt = createdAt,
             Content = content,
+            IsExemptAuthor = isExemptAuthor,
         }, thresholds.MinSubstantiveChars);
 
         var recorded = harness.Cache.RecordMessage(analyzed, meta, thresholds);
@@ -577,13 +661,18 @@ public sealed class DetectionAndCacheTests
     private sealed class StubDeleteAuditor : IGhostDeleteAuditor
     {
         public DeleteActorKind NextResult { get; set; } = DeleteActorKind.Self;
+        public int CallCount { get; private set; }
 
         public Task<DeleteActorKind> ResolveDeleteActorAsync(
             ulong guildId,
             ulong threadId,
             ulong authorId,
             DateTimeOffset deletedAt,
-            CancellationToken cancellationToken) => Task.FromResult(NextResult);
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return Task.FromResult(NextResult);
+        }
     }
 
     private sealed class CacheHarness(

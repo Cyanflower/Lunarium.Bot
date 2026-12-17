@@ -149,7 +149,47 @@ public sealed class CardSanitizationAndModalTests
         Assert.NotNull(ModerationCardBuilder.BuildAiDismissedLogCard(modCase));
         Assert.NotNull(ModerationCardBuilder.BuildAuditStatusCard(modCase));
         Assert.NotNull(ModerationCardBuilder.BuildEvidenceDetailCard(modCase));
-        Assert.NotNull(ModerationCardBuilder.BuildUserQueryCard("TestGuild", 777, userStatus, 7));
+
+        var dmCard = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
+            GuildId: 10001,
+            UserId: 777,
+            PrimaryRule: ModerationRuleKind.NonOpCrossThreadSweep,
+            Reason: "短时间内在多个不同帖子连续发送低信息量回复",
+            ThreadPenaltySummary: null,
+            NextEscalationHint: "下次违规将禁言 1 小时",
+            CleanResetDays: 7));
+        var dmText = CollectAllTextDisplays(dmCard);
+        Assert.Contains("第 1 档", dmText);
+        Assert.DoesNotContain("嫌疑人", dmText);
+
+        var queryStatus = new UserViolationStatus
+        {
+            ActiveStreakCount = 2,
+            RecommendedTier = 3,
+            ActiveRecords = [],
+            RecentRecords =
+            [
+                new ViolationRecord
+                {
+                    RecordId = 2,
+                    EffectiveTier = 3,
+                    TimeoutMinutes = null,
+                    Reason = "高档未禁言记录",
+                    ExecutedAt = now,
+                },
+                new ViolationRecord
+                {
+                    RecordId = 1,
+                    EffectiveTier = 1,
+                    TimeoutMinutes = null,
+                    Reason = "第1档提醒记录",
+                    ExecutedAt = now.AddMinutes(-5),
+                },
+            ],
+        };
+        var queryText = CollectAllTextDisplays(ModerationCardBuilder.BuildUserQueryCard("TestGuild", 777, queryStatus, 7));
+        Assert.Contains("第3档 (未禁言)", queryText);
+        Assert.Contains("第1档 (仅提醒)", queryText);
 
         var modal = ModerationModalBuilder.BuildCustomExecutionModal(modCase, 6);
         Assert.Equal("mod:custom_submit:12", modal.CustomId);

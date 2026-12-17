@@ -379,6 +379,9 @@ public sealed class TriageLedgerAndEnforcementTests
             Assert.Equal(ExecutionStepStatus.Failed, first.Case.Execution.ThreadSteps[1].Status);
             Assert.Equal(ExecutionStepStatus.SucceededWithWarning, first.Case.Execution.ThreadSteps[2].Status); // 409
             Assert.Equal(ExecutionStepStatus.SucceededWithWarning, first.Case.Execution.ThreadSteps[3].Status); // 404
+            Assert.Empty(gateway.PublicityPayloads); // 核心步骤仍有失败，不提前发失真公示
+            var recordBeforeRetry = Assert.Single(ledger.GetUserStatus(GuildId, 777, 7, DateTimeOffset.UtcNow).ActiveRecords);
+            Assert.Contains("1 帖", recordBeforeRetry.ThreadActionsSummary);
             var seq2First = first.Case.Execution.ThreadSteps[1].SequenceId;
 
             // 断点重试：仅用同一 SequenceId 重调 2002，2001/2003/2004 均跳过
@@ -393,8 +396,11 @@ public sealed class TriageLedgerAndEnforcementTests
             Assert.Equal(1, gateway.TimeoutCalls);
             Assert.Equal(5, lockCalls.Count); // 首次 4 帖 + 重试仅 2002
             Assert.Equal((2002UL, seq2First), lockCalls[4]);
-            Assert.Single(gateway.PublicityPayloads);
-            Assert.Equal(1, ledger.GetUserStatus(GuildId, 777, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+            var publicity = Assert.Single(gateway.PublicityPayloads);
+            // 仅统计实际成功的 2 帖（2001/2002），不把 409 置顶跳过与 404 已删帖算进公示数量
+            Assert.Equal(2, publicity.AffectedThreadCount);
+            var recordAfterRetry = Assert.Single(ledger.GetUserStatus(GuildId, 777, 7, DateTimeOffset.UtcNow).ActiveRecords);
+            Assert.Contains("2 帖", recordAfterRetry.ThreadActionsSummary);
 
             await DisposeLoggerAsync(logger);
         }
@@ -544,6 +550,156 @@ public sealed class TriageLedgerAndEnforcementTests
         }
     }
 
+    [Fact]
+    public async Task EnforcementExecutor_TimeoutFailedWithArchiveSucceeded_DefersPublicity_RecordsNullTimeout_AndSyncsOnRetry()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var logger = CreateLogger();
+            var gateway = new StubDiscordGateway { TimeoutShouldSucceed = false };
+            var rpcStub = new StubArchiveRpcClient();
+
+            await using var caseDoc = CreateCaseStoreDoc(logger, dir);
+            await using var caseStore = new ModerationCaseStore(logger, caseDoc);
+            await using var ledgerDoc = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, ledgerDoc);
+
+            var executor = new EnforcementExecutor(logger, caseStore, ledger, rpcStub, gateway);
+            var created = await caseStore.CreateCaseAsync(id =>
+            {
+                var c = MakePendingCase(id, userId: 404);
+                c.IsOpViolation = true;
+                c.TriggeredRules = [ModerationRuleKind.OpGhostBump];
+                return c;
+            });
+
+            // 1. 禁言 403 失败但归档成功 -> PartialFailed，不提前发虚假「禁言 6 小时」公示，账本 TimeoutMinutes 为 null
+            var first = await executor.ExecuteCaseAsync(
+                created.CaseId,
+                new CaseExecutionInput
+                {
+                    Tier = 3,
+                    ApplyOpThreadPenalty = true,
+                    EffectiveReason = "24h 幽灵顶帖",
+                    PublicityChannelId = 88888,
+                },
+                actorId: 9001,
+                CancellationToken.None);
+
+            Assert.True(first.Accepted);
+            Assert.Equal(ModerationCaseStatus.PartialFailed, first.Case!.Status);
+            Assert.Empty(gateway.PublicityPayloads);
+            var rec1 = Assert.Single(ledger.GetUserStatus(GuildId, 404, 7, DateTimeOffset.UtcNow).ActiveRecords);
+            Assert.Null(rec1.TimeoutMinutes);
+            Assert.Contains("1 帖", rec1.ThreadActionsSummary);
+
+            // 2. 修复禁言权限后重试 -> 禁言成功，账本同步更新为 360 分钟，公示补发 1 次且口径一致
+            gateway.TimeoutShouldSucceed = true;
+            var retry = await executor.ExecuteCaseAsync(created.CaseId, initialInput: null, actorId: 9002, CancellationToken.None);
+            Assert.True(retry.Accepted);
+            Assert.Equal(ModerationCaseStatus.Executed, retry.Case!.Status);
+            var rec2 = Assert.Single(ledger.GetUserStatus(GuildId, 404, 7, DateTimeOffset.UtcNow).ActiveRecords);
+            Assert.Equal(360, rec2.TimeoutMinutes);
+            var pub = Assert.Single(gateway.PublicityPayloads);
+            Assert.Equal(360, pub.TimeoutMinutes);
+            Assert.Equal(1, pub.AffectedThreadCount);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task EnforcementExecutor_Tier1UsesNeutralUserDmNotice_AndHighTierDisableTimeoutSkipsDm()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var logger = CreateLogger();
+            var gateway = new StubDiscordGateway();
+            var rpcStub = new StubArchiveRpcClient();
+
+            await using var caseDoc = CreateCaseStoreDoc(logger, dir);
+            await using var caseStore = new ModerationCaseStore(logger, caseDoc);
+            await using var ledgerDoc = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, ledgerDoc);
+
+            var executor = new EnforcementExecutor(logger, caseStore, ledger, rpcStub, gateway);
+
+            // 1. 第 1 档未显式传 DmNoticeReason 时，DM 使用中性规则说明而非 AI 审单第三人称摘要；账本仍保留内部摘要
+            var c1 = await caseStore.CreateCaseAsync(id =>
+            {
+                var c = MakePendingCase(id, userId: 501);
+                c.TriggeredRules = [ModerationRuleKind.NonOpCrossThreadSweep, ModerationRuleKind.NonOpSameThreadRepeat];
+                return c;
+            });
+
+            var r1 = await executor.ExecuteCaseAsync(
+                c1.CaseId,
+                new CaseExecutionInput
+                {
+                    Tier = 1,
+                    ApplyOpThreadPenalty = false,
+                    EffectiveReason = "嫌疑人（非OP）在 10:33:56 跨 4 帖扫楼",
+                    DmNoticeReason = null,
+                    PublicityChannelId = 88888,
+                },
+                actorId: 9001,
+                CancellationToken.None);
+
+            Assert.Equal(ModerationCaseStatus.Executed, r1.Case!.Status);
+            var dm = Assert.Single(gateway.DmPayloads);
+            Assert.DoesNotContain("嫌疑人", dm.Reason);
+            Assert.DoesNotContain("10:33:56", dm.Reason);
+            Assert.Contains("多个不同帖子", dm.Reason);
+            Assert.Contains("连续发送多条重复内容", dm.Reason);
+            var rec1 = Assert.Single(ledger.GetUserStatus(GuildId, 501, 7, DateTimeOffset.UtcNow).ActiveRecords);
+            Assert.Contains("嫌疑人", rec1.Reason);
+
+            // 2. 第 5 档显式覆盖禁言为 0（DisableTimeout = true）-> UserStep 为 Skipped，绝不误发第 1 档 DM，公示不含禁言
+            gateway.DmPayloads.Clear();
+            var c2 = await caseStore.CreateCaseAsync(id =>
+            {
+                var c = MakePendingCase(id, userId: 502);
+                c.IsOpViolation = true;
+                c.TriggeredRules = [ModerationRuleKind.OpHighFreqSelfBump];
+                return c;
+            });
+
+            var r2 = await executor.ExecuteCaseAsync(
+                c2.CaseId,
+                new CaseExecutionInput
+                {
+                    Tier = 5,
+                    ApplyOpThreadPenalty = true,
+                    EffectiveReason = "手动第 5 档仅锁帖",
+                    DmNoticeReason = "手动第 5 档仅锁帖",
+                    DisableTimeout = true,
+                    PublicityChannelId = 88888,
+                },
+                actorId: 9001,
+                CancellationToken.None);
+
+            Assert.Equal(ModerationCaseStatus.Executed, r2.Case!.Status);
+            Assert.Equal(ExecutionStepStatus.Skipped, r2.Case.Execution!.UserStep.Status);
+            Assert.Empty(gateway.DmPayloads);
+            Assert.Equal(0, gateway.TimeoutCalls);
+            var pub2 = Assert.Single(gateway.PublicityPayloads);
+            Assert.Null(pub2.TimeoutMinutes);
+            Assert.Equal(1, pub2.AffectedThreadCount);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
     private static ModerationCase MakePendingCase(int id, ulong userId) => new()
     {
         CaseId = id,
@@ -679,10 +835,14 @@ public sealed class TriageLedgerAndEnforcementTests
         public bool PublicityShouldSucceed { get; set; } = true;
         public TimeSpan TimeoutDelay { get; set; } = TimeSpan.Zero;
         public int TimeoutCalls { get; private set; }
+        public List<DmReminderPayload> DmPayloads { get; } = [];
         public List<PublicityPayload> PublicityPayloads { get; } = [];
 
-        public Task<(bool Sent, string? Error)> SendDmReminderAsync(DmReminderPayload payload, CancellationToken cancellationToken) =>
-            Task.FromResult(DmShouldSucceed ? (true, (string?)null) : (false, "Cannot send messages to this user"));
+        public Task<(bool Sent, string? Error)> SendDmReminderAsync(DmReminderPayload payload, CancellationToken cancellationToken)
+        {
+            DmPayloads.Add(payload);
+            return Task.FromResult(DmShouldSucceed ? (true, (string?)null) : (false, "Cannot send messages to this user"));
+        }
 
         public async Task<(bool Success, string? Error)> ApplyTimeoutAsync(ulong guildId, ulong userId, TimeSpan duration, string auditReason, CancellationToken cancellationToken)
         {

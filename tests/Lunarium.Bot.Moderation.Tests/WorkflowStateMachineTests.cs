@@ -73,6 +73,8 @@ public sealed class WorkflowStateMachineTests
             Assert.Equal(2, merged.InvolvedThreadIds.Count);
             Assert.Equal(2, merged.TriggeredRules.Count);
             Assert.Equal(2, merged.EvidenceSnapshots.Count);
+            Assert.Contains("跨贴连续扫楼", merged.TriggerSummary);
+            Assert.Contains("同贴连续重复刷屏", merged.TriggerSummary);
             Assert.Contains(merged.OperationLogs, l => l.Action == "合并新触发证据");
         }
         finally
@@ -228,14 +230,57 @@ public sealed class WorkflowStateMachineTests
         }
     }
 
-    private static void SeedCachedMessage(
-        ForumMessageCache cache, ulong threadId, ulong msgId, ulong userId, ulong ownerId, string content, DateTimeOffset at)
+    [Fact]
+    public async Task HandleMessageDeleted_ResolvesFromCacheWithoutSocketThread_AndFiltersInvalidTargets()
     {
+        var dir = CreateTempDir();
+        try
+        {
+            await using var h = CreateWorkflowHarness(dir, (_, _) => Task.FromResult(new TriageVerdict
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.High,
+                Summary = "幽灵顶帖确认",
+            }));
+
+            var t0 = DateTimeOffset.UtcNow;
+            // 监控论坛内 OP 的两条消息
+            SeedCachedMessage(h.Cache, threadId: 7001, msgId: 8001, userId: 55, ownerId: 55, content: ".", t0);
+            SeedCachedMessage(h.Cache, threadId: 7001, msgId: 8002, userId: 55, ownerId: 55, content: ".", t0.AddMinutes(2));
+
+            // 非白名单论坛的消息（模拟配置移除后仍在缓存中的旧消息）
+            SeedCachedMessage(h.Cache, threadId: 7999, msgId: 8999, userId: 55, ownerId: 55, content: ".", t0, forumChannelId: ForumId + 999);
+
+            // 未缓存消息、频道 ID 不匹配、非白名单论坛均应跳过
+            Assert.False(await h.Workflow.HandleMessageDeletedForTestAsync(999999, 7001, t0.AddSeconds(10), CancellationToken.None));
+            Assert.False(await h.Workflow.HandleMessageDeletedForTestAsync(8001, 7002, t0.AddSeconds(10), CancellationToken.None));
+            Assert.False(await h.Workflow.HandleMessageDeletedForTestAsync(8999, 7999, t0.AddSeconds(10), CancellationToken.None));
+
+            // 脱离 Discord.Net SocketThreadChannel 缓存，仅凭 messageId + channelId 反查命中并完成幽灵顶帖追踪
+            Assert.True(await h.Workflow.HandleMessageDeletedForTestAsync(8001, 7001, t0.AddSeconds(10), CancellationToken.None));
+            Assert.True(await h.Workflow.HandleMessageDeletedForTestAsync(8002, 7001, t0.AddMinutes(2).AddSeconds(10), CancellationToken.None));
+
+            var triggers = h.GhostTracker.ProcessDueChecks(t0.AddMinutes(20), _ => new RuleThresholds());
+            var trigger = Assert.Single(triggers);
+            Assert.True(trigger.IsOpViolation);
+            Assert.Contains(ModerationRuleKind.OpGhostBump, trigger.MatchedRules);
+            Assert.Equal([8001UL, 8002UL], trigger.EvidenceMessageIds);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void SeedCachedMessage(
+        ForumMessageCache cache, ulong threadId, ulong msgId, ulong userId, ulong ownerId, string content, DateTimeOffset at, ulong? forumChannelId = null)
+    {
+        var actualForumId = forumChannelId ?? ForumId;
         var meta = new CachedThreadMeta
         {
             ThreadId = threadId,
             GuildId = GuildId,
-            ForumChannelId = ForumId,
+            ForumChannelId = actualForumId,
             ForumName = "测试区",
             Title = $"帖{threadId}",
             OwnerId = ownerId,
@@ -246,7 +291,7 @@ public sealed class WorkflowStateMachineTests
         {
             MessageId = msgId,
             GuildId = GuildId,
-            ForumChannelId = ForumId,
+            ForumChannelId = actualForumId,
             ThreadId = threadId,
             AuthorId = userId,
             AuthorDisplayName = $"User{userId}",
@@ -323,7 +368,7 @@ public sealed class WorkflowStateMachineTests
         var executor = new EnforcementExecutor(logger, caseStore, ledger, rpc, gateway);
         var workflow = new ModerationWorkflowService(logger, configLoader, cache, ruleEngine, ghostTracker, triage, ledger, caseStore, executor, gateway);
 
-        return new WorkflowHarness(logger, msgStore, ledgerStore, caseStoreDoc, cache, ledger, caseStore, rpc, gateway, workflow);
+        return new WorkflowHarness(logger, msgStore, ledgerStore, caseStoreDoc, cache, ghostTracker, ledger, caseStore, rpc, gateway, workflow);
     }
 
     private static string CreateTempDir()
@@ -444,6 +489,7 @@ public sealed class WorkflowStateMachineTests
         DocumentStore<ViolationLedgerDocument> ledgerStore,
         DocumentStore<ModerationCaseDocument> caseStoreDoc,
         ForumMessageCache cache,
+        GhostBumpTracker ghostTracker,
         ViolationLedgerService ledger,
         ModerationCaseStore caseStore,
         CountingArchiveRpc rpc,
@@ -451,6 +497,7 @@ public sealed class WorkflowStateMachineTests
         ModerationWorkflowService workflow) : IAsyncDisposable
     {
         public ForumMessageCache Cache { get; } = cache;
+        public GhostBumpTracker GhostTracker { get; } = ghostTracker;
         public ViolationLedgerService Ledger { get; } = ledger;
         public ModerationCaseStore CaseStore { get; } = caseStore;
         public CountingArchiveRpc Rpc { get; } = rpc;
