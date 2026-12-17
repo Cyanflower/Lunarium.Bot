@@ -1,106 +1,51 @@
 using System.ComponentModel.DataAnnotations;
 using Lunarium.Bot.AI;
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.LocalHttp;
 
 namespace Lunarium.Bot.Moderation.Model;
 
 /// <summary>
 /// Moderation 机器人的完整配置（对应 <c>appsettings.json</c>）。
 /// <para>
-/// 所有密钥（<c>MODERATION_BOT_TOKEN</c>、<c>DEEPSEEK_API_KEY</c>、<c>ARCHIVE_RPC_TOKEN</c>）
-/// 仅从环境变量读取，不写入本配置文件。
+/// 公共节（<c>DeployerConfig</c> / <c>HealthConfig</c> / <c>RpcConfig</c> / <c>GuildConfigs</c>）继承自 <see cref="BotConfig{TGuildConfig}"/>，
+/// AI 配置节来自 <see cref="AiConfig"/>；所有密钥仅从密钥文件、环境变量或运行期内存读取，不写入本配置文件。
 /// </para>
 /// </summary>
-public sealed class ModerationConfig : IValidatableObject
+public sealed class ModerationConfig : BotConfig<GuildConfig>
 {
-    public DeployerConfig DeployerConfig { get; set; } = new();
+    /// <summary><see cref="RpcConfig.Remote"/> 中的 Archive 服务名称。</summary>
+    public const string ArchiveRpcServiceName = "Archive";
 
-    public Dictionary<ulong, GuildConfig> DeployGuildConfig { get; set; } = new();
+    /// <summary>LLM 预审配置。</summary>
+    public AiConfig AiConfig { get; set; } = new();
 
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    public ModerationConfig()
     {
-        foreach (var result in ConfigValidation.Check(DeployerConfig, nameof(DeployerConfig)))
+        RpcConfig = new RpcConfig
         {
-            yield return result;
-        }
-
-        if (DeployGuildConfig is null)
-        {
-            yield return new ValidationResult("不能为空", [nameof(DeployGuildConfig)]);
-            yield break;
-        }
-
-        foreach (var (guildId, guildConfig) in DeployGuildConfig)
-        {
-            if (guildId == 0)
+            Remote = new Dictionary<string, RemoteRpcTargetConfig>(StringComparer.OrdinalIgnoreCase)
             {
-                yield return new ValidationResult("中存在为 0 的服务器ID", [nameof(DeployGuildConfig)]);
-            }
-
-            foreach (var result in ConfigValidation.Check(guildConfig, $"{nameof(DeployGuildConfig)}[{guildId}]"))
-            {
-                yield return result;
-            }
-        }
+                [ArchiveRpcServiceName] = new RemoteRpcTargetConfig
+                {
+                    Port = 52002,
+                },
+            },
+        };
     }
-}
 
-public sealed class DeployerConfig : IValidatableObject
-{
-    public List<ulong> DeployerIds { get; set; } = [];
-
-    [SnowflakeId]
-    public ulong MaintainerId { get; set; }
-
-    [SnowflakeId]
-    public ulong StatusChannelId { get; set; }
-
-    public bool AllowModifyByInteraction { get; set; }
-
-    /// <summary>本机 <c>Lunarium.Bot.Archive</c> RPC 地址（必须为环回 http/https URI）。</summary>
-    public string ArchiveRpcBaseUrl { get; set; } = "http://127.0.0.1:52001/";
-
-    /// <summary>是否启用 LLM 预审 Agent。</summary>
-    public bool EnableAiTriage { get; set; } = true;
-
-    /// <summary>AI 预审使用的模型名。</summary>
-    public string AiModel { get; set; } = "deepseek-flash";
-
-    /// <summary>AI 预审思考力度：<c>None</c> / <c>Low</c> / <c>High</c> / <c>Max</c>。</summary>
-    public string AiReasoningEffort { get; set; } = "Low";
-
-    public AiReasoningEffort ParseReasoningEffort() =>
-        Enum.TryParse<AiReasoningEffort>(AiReasoningEffort, ignoreCase: true, out var parsed)
-            ? parsed
-            : AI.AiReasoningEffort.Low;
-
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    protected override IEnumerable<ValidationResult> ValidateAdditional(ValidationContext validationContext)
     {
-        foreach (var result in ConfigValidation.CheckIdList(DeployerIds, nameof(DeployerIds)))
+        foreach (var result in ConfigValidation.Check(AiConfig, nameof(AiConfig)))
         {
             yield return result;
         }
 
-        if (!Uri.TryCreate(ArchiveRpcBaseUrl, UriKind.Absolute, out var rpcUri)
-            || (!string.Equals(rpcUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(rpcUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-            || !rpcUri.IsLoopback)
+        if (RpcConfig is not null && !RpcConfig.TryGetRemote(ArchiveRpcServiceName, out _))
         {
             yield return new ValidationResult(
-                $"必须是有效的本机环回 http/https 地址，当前值为 '{ArchiveRpcBaseUrl}'",
-                [nameof(ArchiveRpcBaseUrl)]);
-        }
-
-        if (string.IsNullOrWhiteSpace(AiModel))
-        {
-            yield return new ValidationResult("不能为空", [nameof(AiModel)]);
-        }
-
-        if (!Enum.TryParse<AiReasoningEffort>(AiReasoningEffort, ignoreCase: true, out _))
-        {
-            yield return new ValidationResult(
-                $"必须是 None / Low / High / Max 之一，当前值为 '{AiReasoningEffort}'",
-                [nameof(AiReasoningEffort)]);
+                $"必须配置 Remote.{ArchiveRpcServiceName} 目标节点",
+                [nameof(RpcConfig)]);
         }
     }
 }
@@ -130,6 +75,18 @@ public sealed class GuildConfig : IValidatableObject
     public ulong StaffCommandChannelId { get; set; }
 
     public RuleThresholds Thresholds { get; set; } = new();
+
+    public GuildConfig GetDeepCopy() => new()
+    {
+        MonitorForumChannelIds = [.. MonitorForumChannelIds],
+        StaffRoleIds = [.. StaffRoleIds],
+        ExemptRoleIds = [.. ExemptRoleIds],
+        ReviewChannelId = ReviewChannelId,
+        AuditLogChannelId = AuditLogChannelId,
+        PublicityChannelId = PublicityChannelId,
+        StaffCommandChannelId = StaffCommandChannelId,
+        Thresholds = Thresholds.GetDeepCopy(),
+    };
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
@@ -171,6 +128,24 @@ public sealed class RuleThresholds : IValidatableObject
     public int GhostBumpWindowHours { get; set; } = 24;
     public int GhostBumpMinCount { get; set; } = 2;
     public int CleanResetDays { get; set; } = 7;
+
+    public RuleThresholds GetDeepCopy() => new()
+    {
+        MinSubstantiveChars = MinSubstantiveChars,
+        BurstMergeMinutes = BurstMergeMinutes,
+        NonOpRepeatWindowMinutes = NonOpRepeatWindowMinutes,
+        NonOpRepeatMinCount = NonOpRepeatMinCount,
+        CrossThreadWindowMinutes = CrossThreadWindowMinutes,
+        CrossThreadMinThreads = CrossThreadMinThreads,
+        OpSelfBumpWindowHours = OpSelfBumpWindowHours,
+        OpSelfBumpMinCount = OpSelfBumpMinCount,
+        OpOtherReplyExemptMinutes = OpOtherReplyExemptMinutes,
+        GhostDeleteMaxAgeMinutes = GhostDeleteMaxAgeMinutes,
+        GhostFollowupWaitMinutes = GhostFollowupWaitMinutes,
+        GhostBumpWindowHours = GhostBumpWindowHours,
+        GhostBumpMinCount = GhostBumpMinCount,
+        CleanResetDays = CleanResetDays,
+    };
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {

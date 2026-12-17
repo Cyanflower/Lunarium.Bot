@@ -89,9 +89,9 @@ public sealed class ModerationBotService : IHostedService
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
             .AddCommandSynchronizer()
-            .AddHealthMonitor()
+            .AddHealthMonitor<ModerationConfig>()
             .AddSessionManager()
-            .AddLunariumAi(proxyUrl)
+            .AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<ModerationConfig>>().Value.AiConfig)
             // ==== 限流与持久化 ====
             .AddSingleton(provider => RateLimitedExecutor.CreateSmoothPerRequest(
                 concurrency: 10,
@@ -206,21 +206,21 @@ public sealed class ModerationBotService : IHostedService
 
                 _isFirstTime = false;
 
-                var guildIds = _configLoader.Value.DeployGuildConfig.Keys.ToList();
+                var guildIds = _configLoader.Value.GuildConfigs.Keys.ToList();
 
                 await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(guildIds);
 
                 await _notifier.SendLoginNotificationAsync(
-                    _configLoader.Value.DeployerConfig.StatusChannelId,
+                    _configLoader.Value.DeployerConfig.LogChannelId,
                     guildIds);
 
-                // 启用 AI 预审但未配置 Key 时，在状态频道留一个仅部署者/维护者可用的输入入口
+                // 启用 AI 预审但未配置 Key 时，在运维日志频道留一个仅部署者/维护者可用的输入入口
                 await NotifyAiKeyEntryIfNeededAsync();
             }
             else
             {
                 await _notifier.ReConnect(
-                    _configLoader.Value.DeployerConfig.MaintainerId,
+                    _configLoader.Value.DeployerConfig.PrimaryMaintainerId,
                     _healthMonitoring);
             }
         }
@@ -232,37 +232,38 @@ public sealed class ModerationBotService : IHostedService
 
     private void LogAiTriageStatusOnStartup()
     {
-        var deployer = _configLoader.Value.DeployerConfig;
-        if (!deployer.EnableAiTriage)
+        var aiConfig = _configLoader.Value.AiConfig;
+        if (!aiConfig.Enabled)
         {
-            _logger.Info("AI 预审: 已在配置中关闭（DeployerConfig.EnableAiTriage = false）");
+            _logger.Info("AI 预审: 已在配置中关闭（AiConfig.Enabled = false）");
         }
         else if (_agentRunner.IsAvailable)
         {
             _logger.Info("AI 预审: 已启用（Model={Model}, ReasoningEffort={Effort}）",
-                deployer.AiModel, deployer.AiReasoningEffort);
+                aiConfig.DefaultModel, aiConfig.ReasoningEffort);
         }
         else
         {
             _logger.Warning(
-                "AI 预审: 未找到 API Key，将暂降级转人工。请设置环境变量 DEEPSEEK_API_KEY，或使用 /维护 设置ai密钥 在运行期设置");
+                "AI 预审: 未找到 API Key，将暂降级转人工。请配置 AiConfig.ApiKeyFile、设置环境变量 {EnvVar}，或使用 /维护 设置ai密钥 在运行期设置",
+                aiConfig.ApiKeyEnvironmentVariable);
         }
     }
 
-    /// <summary>启用 AI 预审且未配置 Key 时，在状态频道发一条带"输入"按钮的提示（仅首次就绪）。</summary>
+    /// <summary>启用 AI 预审且未配置 Key 时，在运维日志频道发一条带"输入"按钮的提示（仅首次就绪）。</summary>
     private async Task NotifyAiKeyEntryIfNeededAsync()
     {
-        if (!_configLoader.Value.DeployerConfig.EnableAiTriage || _agentRunner.IsAvailable)
+        if (!_configLoader.Value.AiConfig.Enabled || _agentRunner.IsAvailable)
         {
             return;
         }
 
         await _notifier.SendKeyEntryMessageAsync(
-            _configLoader.Value.DeployerConfig.StatusChannelId,
+            _configLoader.Value.DeployerConfig.LogChannelId,
             ModerationAiKeyEntry.ButtonCustomId,
             """
             论坛风控 AI 预审需要 DeepSeek API Key。
-            仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到环境变量。
+            仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到密钥文件或环境变量。
             """);
     }
 
@@ -273,8 +274,8 @@ public sealed class ModerationBotService : IHostedService
         {
             await _commandSynchronizer.HandleMessageAsync(
                 message,
-                _configLoader.Value.DeployerConfig.MaintainerId,
-                _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                _configLoader.Value.DeployerConfig.GetMaintainerIds(),
+                _configLoader.Value.GuildConfigs.Keys.ToList());
         }
         catch (Exception ex)
         {

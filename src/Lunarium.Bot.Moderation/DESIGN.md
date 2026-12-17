@@ -1,6 +1,6 @@
 # `Lunarium.Bot.Moderation` & `Lunarium.Bot.AI` Agent 扩展 — 设计定稿
 
-> 定稿日期：2026-12-16
+> 定稿日期：2026-12-16（架构与配置同步：2026-12-17）
 > 规则依据：[论坛防刷屏与反恶意顶帖规则.md](../../Reference/论坛防刷屏与反恶意顶帖规则.md)、[论坛防刷屏规则_数据分析.md](../../Reference/论坛防刷屏规则_数据分析.md)
 > 参考实现：`Lunarium.Bot.Archive`（RPC 服务端与持久化规范）、`Lunarium.Bot.Ticket`（审核卡片状态流转与操作记录）、`Lunarium.Bot.AI`（DeepSeek Responses 客户端）
 
@@ -170,39 +170,30 @@ public interface IAiAgentRunner
 
 ### 3.1 配置模型（`Model/ConfigModel.cs`）
 
-遵循 `ConfigLoader<ModerationConfig>` + `IValidatableObject` + `UnmappedMemberHandling.Disallow`；**所有密钥仅来自环境变量**，不入配置文件：
-- `MODERATION_BOT_TOKEN`（必填）：Moderation Bot Token
-- `DEEPSEEK_API_KEY`（可选）：AI 预审 API Key（缺省时自动走降级直推人工）
-- `ARCHIVE_RPC_TOKEN`（可选）：调用 `Lunarium.Bot.Archive` RPC 的 `X-Internal-Token`
+遵循 `ConfigLoader<ModerationConfig>` + `BotConfig<GuildConfig>`（来自 `Lunarium.Bot.Framework`）+ `AiConfig`（来自 `Lunarium.Bot.AI`）+ `UnmappedMemberHandling.Disallow`；健康上报配置已合并进主配置的 `HealthConfig` 节（不再使用独立 `appsettings.health.json`）。**所有密钥不写入配置文件**：
+- `MODERATION_BOT_TOKEN`（环境变量，必填）：Moderation Bot Token
+- AI API Key（可选，缺省自动降级直推人工）：按 `运行期内存（/维护 设置ai密钥）> AiConfig.ApiKeyFile > AiConfig.ApiKeyEnvironmentVariable（默认 DEEPSEEK_API_KEY）` 解析
+- Archive RPC Token（可选）：按 `RpcConfig.Remote.Archive.AuthTokenFile > AuthTokenEnvVar / ARCHIVE_RPC_TOKEN` 解析
 
 ```csharp
-public sealed class ModerationConfig : IValidatableObject
+public sealed class ModerationConfig : BotConfig<GuildConfig>
 {
-    public DeployerConfig DeployerConfig { get; set; } = new();
-    public Dictionary<ulong, GuildConfig> DeployGuildConfig { get; set; } = new();
+    public const string ArchiveRpcServiceName = "Archive";
+
+    // 继承自 BotConfig<GuildConfig>：
+    // - DeployerConfig { DeployerIds, PrimaryMaintainerId, LogChannelId, AllowModifyByInteraction, GetMaintainerIds() }
+    // - HealthConfig   { Enabled = false, Host = "127.0.0.1", Port = 52000 }
+    // - RpcConfig      { Local = null, Remote["Archive"] = { Scheme = "http", Host = "127.0.0.1", Port = 52002, TimeoutSeconds = 30, AuthTokenFile, AuthTokenEnvVar } }
+    // - GuildConfigs   { Dictionary<ulong, GuildConfig> }
+
+    /// <summary>LLM 预审配置（支持免重启热更新）。</summary>
+    public AiConfig AiConfig { get; set; } = new();
 }
 
-public sealed class DeployerConfig : IValidatableObject
-{
-    public List<ulong> DeployerIds { get; set; } = [];
-    [SnowflakeId]
-    public ulong MaintainerId { get; set; }
-    [SnowflakeId]
-    public ulong StatusChannelId { get; set; }
-    public bool AllowModifyByInteraction { get; set; }
-
-    /// <summary>本机 Archive RPC 地址，必须为环回地址。</summary>
-    public string ArchiveRpcBaseUrl { get; set; } = "http://127.0.0.1:52001/";
-
-    /// <summary>是否启用 LLM 预审 Agent。</summary>
-    public bool EnableAiTriage { get; set; } = true;
-
-    /// <summary>预审使用的模型名。</summary>
-    public string AiModel { get; set; } = "deepseek-flash";
-
-    /// <summary>预审思考力度（None / Low / High / Max），默认 Low。</summary>
-    public string AiReasoningEffort { get; set; } = "Low";
-}
+// 来自 Lunarium.Bot.AI（0 依赖 Framework / Discord.Net）：
+// AiConfig { Enabled = true, BaseUrl = "https://api.deepseek.com", DefaultModel = "deepseek-flash",
+//            ReasoningEffort = "Low", ApiKeyFile = null, ApiKeyEnvironmentVariable = "DEEPSEEK_API_KEY",
+//            RequestTimeoutSeconds = 90, MaxRetries = 2 }
 
 public sealed class GuildConfig : IValidatableObject
 {
@@ -284,8 +275,8 @@ public sealed class RuleThresholds : IValidatableObject
   - `UserTimeline`（`Dictionary<ulong, List<CachedForumMessage>>`）：每用户最近 24h 跨帖发言记录。
 - `OwnerId` 获取：优先取 `SocketThreadChannel.OwnerId`；若为 0 则走 `RateLimitedExecutor` + `DiscordRetryPolicy` 调一次 REST 补齐并缓存到 `ThreadMeta`。
 - 维护与落盘：
-  - 后台 `PeriodicTimer` 每 10 分钟清理超过 24h（外加 1h 冗余）的历史记录，并清理已完成/超时的 `PendingGhostCheck`；
-  - 每 10 分钟及优雅停机时将近 24h 窗口 + `PendingGhostCheck` 轻度持久化到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），保证 Bot 重启不丢失 OP 24h 计数、正在等待的 10 分钟幽灵观察以及 AI 可查上下文。
+  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（30s 防抖）在缓存标脏时自动将近 24h 窗口落盘到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 OP 24h 计数、正在等待的 10 分钟幽灵观察以及 AI 可查上下文；
+  - 后台周期任务托管于私有容器的 `Lunarium.Scheduler`：`CacheMaintenanceJob`（每 10 分钟清理超过 24h 外加 1h 冗余的历史记录与过期幽灵任务）与 `GhostBumpScanJob`（每 1 分钟扫描到期幽灵观察并触发核验）。
 
 ---
 
@@ -337,7 +328,7 @@ public sealed class RuleThresholds : IValidatableObject
   }
   ```
 - **安全护栏与降级**：
-  - `EnableAiTriage == false`、API Key 缺失、超时或任何 `AiException`：自动降级为 `Escalate`，标记 `AiFallback = true` 并说明原因，照常推管理审批卡片。
+  - `AiConfig.Enabled == false`、API Key 缺失、超时或任何 `AiException`：自动降级为 `Escalate`，标记 `AiFallback = true` 并说明原因，照常推管理审批卡片。
   - 若 AI 返回 `Dismiss` 但 `Confidence == Low`：策略自动强制升格为 `Escalate`（宁可多让管理看一眼，不漏判模糊样本）。
   - AI 输出的 `InvolvedThreadIds` 与 `KeyEvidenceMessageIds` 均与规则触发集合做交集/白名单校验，防止模型幻觉编造不存在的 ID。
 
@@ -475,6 +466,16 @@ stateDiagram-v2
 | `/风控 撤销` | `<记录ID> <原因> [解除禁言=false]` | 软撤销账本记录并重算有效次数；可选同步解除 Discord 禁言；若关联 `ModCase`，原地刷新原审单卡片至 `Revoked` 并追加撤销日志（不自动解档帖子，提示可配合 `/锁帖 解锁` / `/优先归档 移除`） |
 | `/风控 清零` | `<用户> <原因>` | 更新该用户的 `LastManualResetAt`（不硬删历史记录），清零当前有效违规计数，并在日志频道留痕 |
 
+#### 维护斜杠命令（`/维护`）
+
+仅限维护者集合（`DeployerConfig.GetMaintainerIds()`，走 `RuleEngine` 的 `RequireMaintainer`），回复与 Modal 输入全程 ephemeral 且绝不在日志或回复中回显密钥明文：
+
+| 命令 | 行为 |
+|---|---|
+| `/维护 设置ai密钥` | 弹出模态窗写入运行期内存 AI Key（覆盖密钥文件与环境变量，重启后自动回落） |
+| `/维护 清除ai密钥` | 清除运行期内存 Key，并回报当前实际回落来源（密钥文件 / 环境变量 / 无） |
+| `/维护 ai状态` | 展示当前 AI 开关、模型、思考力度、超时与实际生效的密钥来源（`IAiKeyProvider.GetActiveKeySource()`） |
+
 ---
 
 ## 4. 工程目录与代码规范约束
@@ -492,7 +493,11 @@ src/
 │   │   ├── ResponsesWireModels.cs          # [扩展] 支持 tools / tool_choice / function_call / reasoning 输入输出
 │   │   └── AiJsonContext.cs                # [扩展] 注册新增 Wire 类型
 │   └── DependencyInjection/
-│       └── ServiceCollectionExtensions.cs  # [扩展] 自动注册 IAiAgentRunner
+│       ├── AiConfig.cs                     # [新增] 面向 appsettings.json 的公共 AI 配置模型
+│       ├── AiOptions.cs                    # [扩展] 新增 ApiKeyFile
+│       ├── IAiOptionsAccessor.cs           # [新增] 静态 IOptionsMonitor / 动态 AiConfig 适配抽象
+│       ├── InMemoryAiKeyProvider.cs        # [扩展] 支持密钥文件热读与 GetActiveKeySource()
+│       └── ServiceCollectionExtensions.cs  # [扩展] 自动注册 IAiAgentRunner + 动态 AiConfig 重载
 └── Lunarium.Bot.Moderation/                # [新增项目]
     ├── Lunarium.Bot.Moderation.csproj
     ├── DESIGN.md
@@ -501,24 +506,31 @@ src/
     ├── ModerationBot.cs
     ├── appsettings.template.json
     ├── Model/
-    │   ├── ConfigModel.cs
+    │   ├── ConfigModel.cs                  # ModerationConfig : BotConfig<GuildConfig> + AiConfig
     │   ├── ModerationCaseModel.cs
+    │   ├── ModerationEnums.cs
     │   ├── ViolationLedgerModel.cs
     │   ├── MessageCacheModel.cs
     │   └── ModerationJsonContext.cs
     ├── Detection/
     │   ├── MessageAnalyzer.cs              # 低信息量、纯 GIF/附件/转发、StrictKey、2 分钟 burst 合并
-    │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DocumentStore 定期/停机持久化
+    │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DirtyDebouncer / DocumentStore 持久化
     │   ├── GhostBumpTracker.cs             # 30m 删除捕获 + AuditLog 校验 + 10m 持久化观察器
     │   └── RuleDetectionEngine.cs          # 4 条规则 + 防抖/Pending 合并
+    ├── Jobs/
+    │   ├── CacheMaintenanceJob.cs          # Lunarium.Scheduler：每 10 分钟清理滑窗缓存
+    │   └── GhostBumpScanJob.cs             # Lunarium.Scheduler：每 1 分钟扫描到期幽灵观察
     ├── Triage/
     │   ├── ModerationTriagePrompts.cs      # 恒定系统指令（含规则全文）
     │   ├── ModerationTriageTools.cs        # 4 个纯缓存只读工具
     │   ├── TriageVerdict.cs                # 结构化裁决模型
     │   └── ModerationTriageService.cs      # 有界队列 Worker + AI 调用 + 降级兜底
+    ├── Workflow/
+    │   └── ModerationWorkflowService.cs    # 规则触发 -> Triage -> 卡片流转与合并编排
     ├── Enforcement/
     │   ├── PunishmentTierTable.cs          # 6 档处罚阶梯映射与自定义覆盖解析
-    │   ├── ArchiveRpcClient.cs             # 封装 LocalHttpClient + ArchiveProtoRoutes
+    │   ├── ArchiveRpcClient.cs             # 封装 LocalHttpClient + RpcConfig.Remote["Archive"]
+    │   ├── DiscordEnforcementGateway.cs    # Discord REST 提醒/禁言/公示隔离接口与实现
     │   ├── ViolationLedgerService.cs       # 违规账本 + 7 天清零纯函数重算
     │   ├── ModerationCaseStore.cs          # 持久化单据仓库 + 单据级互斥锁
     │   └── EnforcementExecutor.cs          # 幂等步骤执行器 + 断点重试 + 脱敏公示
@@ -527,6 +539,7 @@ src/
     │   └── ModerationModalBuilder.cs       # 自定义理由 / 跳级执行 Modal
     └── AppInteraction/
         ├── StaffGuard.cs                   # 统一 RuleEngine 规则构造
+        ├── MaintainCommands.cs             # /维护 设置ai密钥 | 清除ai密钥 | ai状态
         ├── ModerationButtonModule.cs       # 按钮 & Modal 交互（ignoreGroupNames: true + 二次鉴权）
         └── ModerationCommands.cs           # /风控 查询 | 处罚 | 撤销 | 清零
 ```

@@ -153,7 +153,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             }
 
             var guild = thread.Guild;
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var guildConfig))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var guildConfig))
             {
                 return;
             }
@@ -283,7 +283,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return false;
         }
 
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(cached.GuildId, out var guildConfig)
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(cached.GuildId, out var guildConfig)
             || !guildConfig.MonitorForumChannelIds.Contains(cached.ForumChannelId))
         {
             return false;
@@ -325,7 +325,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
         }
 
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(modCase.GuildId, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(modCase.GuildId, out var guildConfig))
         {
             return (false, "当前配置中已没有该服务器", modCase);
         }
@@ -374,7 +374,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
         }
 
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(modCase.GuildId, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(modCase.GuildId, out var guildConfig))
         {
             return (false, "当前配置中已没有该服务器", modCase);
         }
@@ -440,7 +440,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             });
         }))!;
 
-        if (_configLoader.Value.DeployGuildConfig.TryGetValue(updated.GuildId, out var guildConfig))
+        if (_configLoader.Value.GuildConfigs.TryGetValue(updated.GuildId, out var guildConfig))
         {
             await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
         }
@@ -470,7 +470,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return (false, $"单据 {current} 当前状态为 {current.Status}，无需重复捞回", current);
         }
 
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(current.GuildId, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(current.GuildId, out var guildConfig))
         {
             return (false, "当前配置中已没有该服务器", current);
         }
@@ -525,7 +525,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     {
         var result = await _executor.ExecuteCaseAsync(caseId, initialInput: null, actorId, cancellationToken);
         if (result.Case is not null
-            && _configLoader.Value.DeployGuildConfig.TryGetValue(result.Case.GuildId, out var guildConfig))
+            && _configLoader.Value.GuildConfigs.TryGetValue(result.Case.GuildId, out var guildConfig))
         {
             await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
         }
@@ -541,7 +541,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     {
         var result = await _executor.MarkManuallyResolvedAsync(caseId, actorId, cancellationToken);
         if (result.Case is not null
-            && _configLoader.Value.DeployGuildConfig.TryGetValue(result.Case.GuildId, out var guildConfig))
+            && _configLoader.Value.GuildConfigs.TryGetValue(result.Case.GuildId, out var guildConfig))
         {
             await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
         }
@@ -566,7 +566,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         bool customThreadPermanent,
         CancellationToken cancellationToken)
     {
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
         {
             return (false, "当前服务器尚未配置风控服务", null);
         }
@@ -672,7 +672,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             });
 
             if (updatedCase is not null
-                && _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+                && _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
             {
                 await SyncCaseCardsAsync(updatedCase, guildConfig, cancellationToken);
             }
@@ -777,7 +777,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
     private async Task ProcessSingleTriggerAsync(DetectionTrigger trigger, CancellationToken cancellationToken)
     {
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(trigger.GuildId, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(trigger.GuildId, out var guildConfig))
         {
             return;
         }
@@ -1000,7 +1000,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     {
         var triggers = _ghostTracker.ProcessDueChecks(
             now ?? DateTimeOffset.UtcNow,
-            guildId => _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var cfg)
+            guildId => _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var cfg)
                 ? cfg.Thresholds
                 : null);
 

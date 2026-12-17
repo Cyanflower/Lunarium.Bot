@@ -2,7 +2,6 @@ using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.LocalHttp;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Proto.Archive;
-using Lunarium.Common;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Moderation.Enforcement;
@@ -35,14 +34,26 @@ public sealed class LocalArchiveRpcClient : IArchiveRpcClient, IDisposable
     public LocalArchiveRpcClient(
         ILogger logger,
         ConfigLoader<ModerationConfig> configLoader)
-        : this(
-            logger,
-            new Uri(configLoader.Value.DeployerConfig.ArchiveRpcBaseUrl, UriKind.Absolute),
-            EnvVar.Get("ARCHIVE_RPC_TOKEN")?.Value)
+        : this(logger, ResolveArchiveTarget(configLoader.Value.RpcConfig))
     {
     }
 
-    public LocalArchiveRpcClient(ILogger logger, Uri baseAddress, string? authToken)
+    private LocalArchiveRpcClient(ILogger logger, RemoteRpcTargetConfig target)
+        : this(
+            logger,
+            target.BuildBaseAddress(),
+            target.ResolveAuthToken(
+                logger.ForContext("Enforcement.LocalArchiveRpcClient"),
+                fallbackEnvVar: "ARCHIVE_RPC_TOKEN"),
+            TimeSpan.FromSeconds(target.TimeoutSeconds))
+    {
+    }
+
+    public LocalArchiveRpcClient(
+        ILogger logger,
+        Uri baseAddress,
+        string? authToken,
+        TimeSpan? timeout = null)
     {
         _httpClient = new LocalHttpClient(
             logger.ForContext("Enforcement.LocalArchiveRpcClient"),
@@ -50,8 +61,19 @@ public sealed class LocalArchiveRpcClient : IArchiveRpcClient, IDisposable
             {
                 BaseAddress = baseAddress,
                 AuthToken = authToken,
-                Timeout = TimeSpan.FromSeconds(30),
+                Timeout = timeout ?? TimeSpan.FromSeconds(30),
             });
+    }
+
+    private static RemoteRpcTargetConfig ResolveArchiveTarget(RpcConfig rpcConfig)
+    {
+        if (!rpcConfig.TryGetRemote(ModerationConfig.ArchiveRpcServiceName, out var target))
+        {
+            throw new InvalidOperationException(
+                $"RpcConfig.Remote 中缺少目标服务 '{ModerationConfig.ArchiveRpcServiceName}'。");
+        }
+
+        return target;
     }
 
     public Task<RpcCallResult<PriorityArchiveAddResponse>> AddPriorityArchiveAsync(

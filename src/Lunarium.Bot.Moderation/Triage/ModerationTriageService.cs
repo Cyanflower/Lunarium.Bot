@@ -51,17 +51,17 @@ public sealed class ModerationTriageService
         int cleanResetDays,
         CancellationToken cancellationToken)
     {
-        var deployer = _configLoader.Value.DeployerConfig;
-        if (!deployer.EnableAiTriage)
+        var aiConfig = _configLoader.Value.AiConfig;
+        if (!aiConfig.Enabled)
         {
-            return BuildFallback(trigger, "已关闭 AI 预审（DeployerConfig.EnableAiTriage = false），直接转人工审批");
+            return BuildFallback(trigger, "已关闭 AI 预审（AiConfig.Enabled = false），直接转人工审批");
         }
 
         if (!_agentRunner.IsAvailable)
         {
             _logger.Warning("AI 预审未配置 API Key，已降级转人工: GuildId={GuildId}, UserId={UserId}",
                 trigger.GuildId, trigger.UserId);
-            return BuildFallback(trigger, "未配置 AI API Key（环境变量与运行期均未设置），已跳过 AI 预审并转人工审批");
+            return BuildFallback(trigger, "未配置 AI API Key（密钥文件、环境变量与运行期均未设置），已跳过 AI 预审并转人工审批");
         }
 
         var tools = ModerationTriageTools.BuildForGuild(
@@ -71,15 +71,17 @@ public sealed class ModerationTriageService
             _cache,
             _ledger);
 
+        var totalTimeout = TimeSpan.FromSeconds(Math.Max((int)TriageTotalTimeout.TotalSeconds, aiConfig.RequestTimeoutSeconds));
+
         var request = new AiAgentRequest
         {
             Instructions = ModerationTriagePrompts.SystemInstructions,
             Input = BuildTriggerInput(trigger),
             Tools = tools,
-            Model = deployer.AiModel,
-            Effort = deployer.ParseReasoningEffort(),
+            Model = aiConfig.DefaultModel,
+            Effort = aiConfig.ParseReasoningEffort(),
             MaxTurns = 6,
-            TotalTimeout = TriageTotalTimeout,
+            TotalTimeout = totalTimeout,
             MaxToolOutputChars = 12_000,
             MaxOutputTokens = 384000,
         };

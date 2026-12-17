@@ -24,7 +24,7 @@ internal static class StaffGuard
             return (null, MessagePrefab.AuthFail("该命令仅限服务器内使用"));
         }
 
-        if (!configLoader.Value.DeployGuildConfig.TryGetValue(context.Guild.Id, out var guildConfig))
+        if (!configLoader.Value.GuildConfigs.TryGetValue(context.Guild.Id, out var guildConfig))
         {
             return (null, MessagePrefab.ConfigFail("当前服务器尚未配置风控服务"));
         }
@@ -56,7 +56,7 @@ internal static class StaffGuard
             return (null, MessagePrefab.AuthFail("单据不属于当前服务器"));
         }
 
-        if (!configLoader.Value.DeployGuildConfig.TryGetValue(expectedGuildId, out var guildConfig))
+        if (!configLoader.Value.GuildConfigs.TryGetValue(expectedGuildId, out var guildConfig))
         {
             return (null, MessagePrefab.ConfigFail("当前配置中已没有该服务器"));
         }
@@ -93,9 +93,6 @@ internal static class StaffGuard
             context,
             new BaseRuleSet.RequireMaintainer(BuildBypassSet(configLoader)));
 
-    private static HashSet<ulong> BuildBypassSet(ConfigLoader<ModerationConfig> configLoader)
-    {
-        var deployer = configLoader.Value.DeployerConfig;
-        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
-    }
+    private static HashSet<ulong> BuildBypassSet(ConfigLoader<ModerationConfig> configLoader) =>
+        configLoader.Value.DeployerConfig.GetMaintainerIds();
 }

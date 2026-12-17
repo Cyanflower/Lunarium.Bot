@@ -10,7 +10,6 @@ using Lunarium.Bot.Moderation.Model;
 using Lunarium.Common;
 using Lunarium.Common.UID;
 using Lunarium.Logging;
-using Microsoft.Extensions.Options;
 
 namespace Lunarium.Bot.Moderation.AppInteraction;
 
@@ -18,7 +17,7 @@ namespace Lunarium.Bot.Moderation.AppInteraction;
 /// <c>/维护</c> 部署运维命令：运行期 AI API Key 设置/清除、状态频道入口按钮及 AI 预审状态查询。
 /// <para>
 /// 全部交互仅限部署者/维护者（<see cref="StaffGuard.ValidateMaintainerAsync"/>），不受管理命令频道收窄限制，
-/// 以便在全局状态频道中跨服务器点击密钥输入按钮。
+/// 以便在全局运维日志频道中跨服务器点击密钥输入按钮。
 /// </para>
 /// </summary>
 [Group("维护", "维护配置命令")]
@@ -27,25 +26,22 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
     private readonly ILogger _logger;
     private readonly ConfigLoader<ModerationConfig> _configLoader;
     private readonly IAiKeyConfigurator _aiKeyConfigurator;
-    private readonly IAiAgentRunner _agentRunner;
-    private readonly IOptionsMonitor<AiOptions> _aiOptions;
+    private readonly IAiKeyProvider _aiKeyProvider;
 
     public MaintainCommands(
         ILogger logger,
         ConfigLoader<ModerationConfig> configLoader,
         IAiKeyConfigurator aiKeyConfigurator,
-        IAiAgentRunner agentRunner,
-        IOptionsMonitor<AiOptions> aiOptions)
+        IAiKeyProvider aiKeyProvider)
     {
         _logger = logger.ForContext("AppInteraction.MaintainCommands");
         _configLoader = configLoader;
         _aiKeyConfigurator = aiKeyConfigurator;
-        _agentRunner = agentRunner;
-        _aiOptions = aiOptions;
+        _aiKeyProvider = aiKeyProvider;
     }
 
     /// <summary>在进程内存中设置 AI API Key。不落盘、不写环境变量，重启后自动失效。</summary>
-    [SlashCommand("设置ai密钥", "在进程内存中设置 AI API Key（重启后失效，不影响环境变量）")]
+    [SlashCommand("设置ai密钥", "在进程内存中设置 AI API Key（重启后失效，不影响密钥文件与环境变量）")]
     public async Task SetAiKeyAsync()
     {
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
@@ -68,7 +64,7 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
         }
     }
 
-    /// <summary>状态频道密钥输入消息上的按钮：仅部署者/维护者可打开设置模态窗，其他人只收到 ephemeral 拒绝。</summary>
+    /// <summary>运维日志频道密钥输入消息上的按钮：仅部署者/维护者可打开设置模态窗，其他人只收到 ephemeral 拒绝。</summary>
     [ComponentInteraction(ModerationAiKeyEntry.CustomIdString, ignoreGroupNames: true)]
     public async Task AiKeyEntryButtonAsync()
     {
@@ -92,8 +88,8 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
         }
     }
 
-    /// <summary>清除运行期设置的 Key；环境变量与 <see cref="AiOptions.ApiKey"/> 不受影响。</summary>
-    [SlashCommand("清除ai密钥", "清除运行期设置的 AI API Key（环境变量不受影响）")]
+    /// <summary>清除运行期设置的 Key；密钥文件与环境变量不受影响。</summary>
+    [SlashCommand("清除ai密钥", "清除运行期设置的 AI API Key（密钥文件与环境变量不受影响）")]
     public async Task ClearAiKeyAsync()
     {
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
@@ -106,13 +102,13 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
 
             var hadRuntimeKey = _aiKeyConfigurator.HasRuntimeKey;
             _aiKeyConfigurator.SetApiKey(null);
-            var stillAvailable = _agentRunner.IsAvailable;
+            var fallbackSource = _aiKeyProvider.GetActiveKeySource();
 
-            track.Info("运行期 AI 密钥已清除: HadRuntimeKey={HadRuntimeKey}, StillAvailable={StillAvailable}, GuildId={GuildId}, UserId={UserId}",
-                hadRuntimeKey, stillAvailable, Context.Guild?.Id, Context.User.Id);
+            track.Info("运行期 AI 密钥已清除: HadRuntimeKey={HadRuntimeKey}, FallbackSource={FallbackSource}, GuildId={GuildId}, UserId={UserId}",
+                hadRuntimeKey, fallbackSource, Context.Guild?.Id, Context.User.Id);
 
             await RespondAsync(
-                components: MessagePrefab.OperateSuccess(FormatClearKeyResult(hadRuntimeKey, stillAvailable)),
+                components: MessagePrefab.OperateSuccess(FormatClearKeyResult(hadRuntimeKey, fallbackSource)),
                 ephemeral: true);
         }
         catch (Exception ex)
@@ -134,20 +130,20 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
                 return;
             }
 
-            var deployer = _configLoader.Value.DeployerConfig;
-            var options = _aiOptions.CurrentValue;
-            var hasEnvKey = !string.IsNullOrWhiteSpace(options.ApiKeyEnvironmentVariable)
-                            && EnvVar.Get(options.ApiKeyEnvironmentVariable) is not null;
+            var aiConfig = _configLoader.Value.AiConfig;
+            var activeSource = _aiKeyProvider.GetActiveKeySource();
+            var hasFileKey = SecretFileReader.ReadFile(aiConfig.ApiKeyFile) is not null;
+            var hasEnvKey = !string.IsNullOrWhiteSpace(aiConfig.ApiKeyEnvironmentVariable)
+                            && EnvVar.Get(aiConfig.ApiKeyEnvironmentVariable) is not null;
 
             var card = BuildAiStatusCard(
-                deployer: deployer,
-                options: options,
-                hasRuntimeKey: _aiKeyConfigurator.HasRuntimeKey,
-                isAvailable: _agentRunner.IsAvailable,
+                aiConfig: aiConfig,
+                activeSource: activeSource,
+                hasReadableFileKey: hasFileKey,
                 hasEnvKey: hasEnvKey);
 
-            track.Info("查询 AI 预审状态: EnableAiTriage={Enable}, IsAvailable={Available}, HasRuntimeKey={HasRuntimeKey}, GuildId={GuildId}, UserId={UserId}",
-                deployer.EnableAiTriage, _agentRunner.IsAvailable, _aiKeyConfigurator.HasRuntimeKey, Context.Guild?.Id, Context.User.Id);
+            track.Info("查询 AI 预审状态: Enabled={Enable}, ActiveSource={Source}, HasRuntimeKey={HasRuntimeKey}, GuildId={GuildId}, UserId={UserId}",
+                aiConfig.Enabled, activeSource, _aiKeyConfigurator.HasRuntimeKey, Context.Guild?.Id, Context.User.Id);
 
             await RespondAsync(components: card, allowedMentions: AllowedMentions.None, ephemeral: true);
         }
@@ -190,9 +186,9 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
             track.Info("AI API Key 已在运行期设置: Length={Length}, GuildId={GuildId}, UserId={UserId}",
                 key.Length, Context.Guild?.Id, Context.User.Id);
 
-            var content = FormatSetKeySuccessMessage(key.Length, _configLoader.Value.DeployerConfig.EnableAiTriage);
+            var content = FormatSetKeySuccessMessage(key.Length, _configLoader.Value.AiConfig.Enabled);
 
-            // 来自状态频道密钥输入消息时，把原消息原地改成"已输入"；来自斜杠命令时用 ephemeral 回执
+            // 来自运维频道密钥输入消息时，把原消息原地改成"已输入"；来自斜杠命令时用 ephemeral 回执
             if (socketModal.Message is not null)
             {
                 await socketModal.UpdateAsync(message => message.Components = MessagePrefab.AfterEntryKey(content));
@@ -226,73 +222,78 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
         return false;
     }
 
-    internal static string FormatSetKeySuccessMessage(int keyLength, bool enableAiTriage)
+    internal static string FormatSetKeySuccessMessage(int keyLength, bool aiEnabled)
     {
         var baseLine = $"AI API Key 已设置（{keyLength} 字符），仅当前进程有效。";
-        return enableAiTriage
+        return aiEnabled
             ? baseLine
-            : $"{baseLine}\n注意：当前配置中 `DeployerConfig.EnableAiTriage = false`，开启后才会实际调用 AI 预审。";
+            : $"{baseLine}\n注意：当前配置中 `AiConfig.Enabled = false`，开启后才会实际调用 AI 预审。";
     }
 
-    internal static string FormatClearKeyResult(bool hadRuntimeKey, bool stillAvailable)
+    internal static string FormatClearKeyResult(bool hadRuntimeKey, AiKeySource fallbackSource)
     {
+        var fallbackLabel = fallbackSource switch
+        {
+            AiKeySource.ExplicitOption => "显式配置",
+            AiKeySource.SecretFile => "密钥文件",
+            AiKeySource.EnvironmentVariable => "环境变量",
+            _ => null,
+        };
+
         if (hadRuntimeKey)
         {
-            return stillAvailable
-                ? "已清除运行期设置的 AI API Key，当前已回落至环境变量/配置中的 Key（AI 预审仍可用）。"
-                : "已清除运行期设置的 AI API Key；当前未检测到可用环境变量 Key，AI 预审将自动降级转人工。";
+            return fallbackLabel is not null
+                ? $"已清除运行期设置的 AI API Key，当前已回落至{fallbackLabel}中的 Key（AI 预审仍可用）。"
+                : "已清除运行期设置的 AI API Key；当前未检测到可用密钥文件或环境变量，AI 预审将自动降级转人工。";
         }
 
-        return stillAvailable
-            ? "当前没有运行期设置的 AI API Key（当前使用环境变量/配置中的 Key，AI 预审可用）。"
-            : "当前没有运行期设置的 AI API Key，且未检测到可用环境变量 Key（AI 预审将自动降级转人工）。";
+        return fallbackLabel is not null
+            ? $"当前没有运行期设置的 AI API Key（当前使用{fallbackLabel}中的 Key，AI 预审可用）。"
+            : "当前没有运行期设置的 AI API Key，且未检测到可用密钥文件或环境变量（AI 预审将自动降级转人工）。";
     }
 
     internal static MessageComponent BuildAiStatusCard(
-        DeployerConfig deployer,
-        AiOptions options,
-        bool hasRuntimeKey,
-        bool isAvailable,
+        AiConfig aiConfig,
+        AiKeySource activeSource,
+        bool hasReadableFileKey,
         bool hasEnvKey)
     {
-        var envVarName = string.IsNullOrWhiteSpace(options.ApiKeyEnvironmentVariable)
+        var envVarName = string.IsNullOrWhiteSpace(aiConfig.ApiKeyEnvironmentVariable)
             ? "(未指定)"
-            : options.ApiKeyEnvironmentVariable;
+            : aiConfig.ApiKeyEnvironmentVariable;
+        var hasFilePath = !string.IsNullOrWhiteSpace(aiConfig.ApiKeyFile);
 
-        string keyStatus;
-        if (!string.IsNullOrWhiteSpace(options.ApiKey))
+        string keyStatus = activeSource switch
         {
-            keyStatus = "显式配置（`AiOptions.ApiKey`，优先级最高）";
-        }
-        else if (hasRuntimeKey)
-        {
-            keyStatus = hasEnvKey
-                ? $"运行期已覆盖（重启后将回落到环境变量 `{envVarName}`）"
-                : $"运行期已设置（未检测到环境变量 `{envVarName}`，重启后失效）";
-        }
-        else if (isAvailable)
-        {
-            keyStatus = $"环境变量 `{envVarName}`";
-        }
-        else
-        {
-            keyStatus = $"未配置（环境变量 `{envVarName}` 与运行期均未设置）";
-        }
+            AiKeySource.ExplicitOption => "显式配置（`AiOptions.ApiKey`，优先级最高）",
+            AiKeySource.Runtime => (hasReadableFileKey, hasEnvKey) switch
+            {
+                (true, _) => "运行期已覆盖（重启后将回落到 `AiConfig.ApiKeyFile`）",
+                (false, true) => $"运行期已覆盖（重启后将回落到环境变量 `{envVarName}`）",
+                _ => "运行期已设置（未检测到可读密钥文件或环境变量，重启后失效）",
+            },
+            AiKeySource.SecretFile => "密钥文件（`AiConfig.ApiKeyFile`）",
+            AiKeySource.EnvironmentVariable => $"环境变量 `{envVarName}`",
+            _ => hasFilePath
+                ? $"未配置（`ApiKeyFile` 不可读且环境变量 `{envVarName}` 与运行期均未设置）"
+                : $"未配置（密钥文件、环境变量 `{envVarName}` 与运行期均未设置）",
+        };
 
-        var runtimeBehavior = !deployer.EnableAiTriage
+        var isAvailable = activeSource != AiKeySource.None;
+        var runtimeBehavior = !aiConfig.Enabled
             ? "已关闭，触发事件直接转人工审批"
             : isAvailable
                 ? "正常执行 AI 预审"
                 : "缺少密钥，自动降级转人工审批";
 
         var sb = new StringBuilder();
-        sb.AppendLine($"- 预审开关: **{(deployer.EnableAiTriage ? "已启用" : "已关闭")}**");
-        sb.AppendLine($"- 模型 / 思考力度: `{deployer.AiModel}` / `{deployer.AiReasoningEffort}`");
-        sb.AppendLine($"- 接口地址: `{options.BaseUrl}`");
+        sb.AppendLine($"- 预审开关: **{(aiConfig.Enabled ? "已启用" : "已关闭")}**");
+        sb.AppendLine($"- 模型 / 思考力度: `{aiConfig.DefaultModel}` / `{aiConfig.ReasoningEffort}`");
+        sb.AppendLine($"- 接口地址 / 超时: `{aiConfig.BaseUrl}` / `{aiConfig.RequestTimeoutSeconds}s`（重试 {aiConfig.MaxRetries} 次）");
         sb.AppendLine($"- 密钥来源: {keyStatus}");
         sb.Append($"- 当前行为: **{runtimeBehavior}**");
 
-        return deployer.EnableAiTriage && isAvailable
+        return aiConfig.Enabled && isAvailable
             ? MessagePrefab.AnySuccess(sb.ToString(), "### 🤖 AI 预审状态")
             : MessagePrefab.AnyNotifier(sb.ToString(), "### 🤖 AI 预审状态");
     }
@@ -314,7 +315,7 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
     }
 }
 
-/// <summary>状态频道密钥输入消息的按钮标识（<c>scope:action:session</c>）。</summary>
+/// <summary>运维日志频道密钥输入消息的按钮标识（<c>scope:action:session</c>）。</summary>
 public static class ModerationAiKeyEntry
 {
     public const string CustomIdString = "mod:aikey:entry";
