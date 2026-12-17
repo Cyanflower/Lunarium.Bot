@@ -214,4 +214,83 @@ public sealed class BotConfigModelsTests
             }
         }
     }
+
+    [Fact]
+    public void DeployerConfig_BotTokenFile_ValidatesAbsolutePath_AndResolvesWithEnvFallback()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"lunarium-bottoken-test-{Guid.NewGuid():N}");
+        var defaultEnvVar = $"LUNARIUM_DEFAULT_BOT_TOKEN_{Guid.NewGuid():N}";
+        var customEnvVar = $"LUNARIUM_CUSTOM_BOT_TOKEN_{Guid.NewGuid():N}";
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            // 1. 相对路径应被 Validate 拒绝
+            var relativeCfg = new SampleBotConfig
+            {
+                DeployerConfig = new DeployerConfig
+                {
+                    BotTokenFile = "secrets/bot.token",
+                },
+            };
+            var relativeErrors = ConfigLoader<SampleBotConfig>.Validate(relativeCfg);
+            Assert.Contains(relativeErrors, e => e.Contains("DeployerConfig.BotTokenFile") && e.Contains("绝对路径"));
+
+            // 2. 绝对路径即使文件暂不存在也允许通过配置校验（启动时自动回落到环境变量）
+            var missingPath = Path.Combine(dir, "missing.token");
+            var missingCfg = new SampleBotConfig
+            {
+                DeployerConfig = new DeployerConfig
+                {
+                    BotTokenFile = missingPath,
+                },
+            };
+            Assert.Empty(ConfigLoader<SampleBotConfig>.Validate(missingCfg));
+
+            // 3. 文件不存在且未设置环境变量时，ResolveBotToken 返回 null，ResolveRequiredBotToken 抛明确异常
+            Assert.Null(missingCfg.DeployerConfig.ResolveBotToken(defaultEnvVar));
+            var missingEx = Assert.Throws<InvalidOperationException>(
+                () => missingCfg.DeployerConfig.ResolveRequiredBotToken(defaultEnvVar));
+            Assert.Contains(missingPath, missingEx.Message);
+            Assert.Contains(defaultEnvVar, missingEx.Message);
+
+            // 4. 文件不存在时回落到默认环境变量
+            Environment.SetEnvironmentVariable(defaultEnvVar, "  env-default-token  ");
+            Assert.Equal("env-default-token", missingCfg.DeployerConfig.ResolveBotToken(defaultEnvVar));
+            Assert.Equal("env-default-token", missingCfg.DeployerConfig.ResolveRequiredBotToken(defaultEnvVar));
+
+            // 5. BotTokenEnvVar 覆盖默认环境变量名
+            Environment.SetEnvironmentVariable(customEnvVar, "env-custom-token");
+            missingCfg.DeployerConfig.BotTokenEnvVar = customEnvVar;
+            Assert.Equal("env-custom-token", missingCfg.DeployerConfig.ResolveRequiredBotToken(defaultEnvVar));
+
+            // 6. BotTokenFile 存在且有效时优先于环境变量（并自动 Trim）
+            var tokenPath = Path.Combine(dir, "bot.token");
+            File.WriteAllText(tokenPath, "  file-bot-token\n");
+            var fileCfg = new DeployerConfig
+            {
+                BotTokenFile = tokenPath,
+                BotTokenEnvVar = customEnvVar,
+            };
+            Assert.Equal("file-bot-token", fileCfg.ResolveBotToken(defaultEnvVar));
+            Assert.Equal("file-bot-token", fileCfg.ResolveRequiredBotToken(defaultEnvVar));
+
+            // 7. 未配置 BotTokenFile 且环境变量缺失时的异常提示
+            Environment.SetEnvironmentVariable(defaultEnvVar, null);
+            var emptyCfg = new DeployerConfig();
+            var emptyEx = Assert.Throws<InvalidOperationException>(
+                () => emptyCfg.ResolveRequiredBotToken(defaultEnvVar));
+            Assert.Contains("BotTokenFile", emptyEx.Message);
+            Assert.Contains(defaultEnvVar, emptyEx.Message);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(defaultEnvVar, null);
+            Environment.SetEnvironmentVariable(customEnvVar, null);
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
 }
