@@ -336,7 +336,9 @@ public sealed class MessageComposerCommands : InteractionModuleBase<SocketIntera
 
     private async Task<MessageComponent?> ValidatePermissionAsync(SocketGuild guild)
     {
-        var deployerIds = _configLoader.Value.DeployerConfig.DeployerIds.ToHashSet();
+        var deployerIds = MaintainerIds.Build(
+            _configLoader.Value.DeployerConfig.DeployerIds,
+            _configLoader.Value.DeployerConfig.MaintainerId);
 
         var staffIds = _configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var guildConfig)
             ? guildConfig.StaffIds.ToHashSet()
