@@ -8,7 +8,7 @@
 - **新代码 / 重构照 `src/Lunarium.Bot.Ticket`**；共享设施只加到 `Lunarium.Bot.Framework` / `Lunarium.Bot.AI`。
 - **不要引用已删除的工程**：`Lunarium.Bot.Extensions`、`Lunarium.Bot.Logger`、`Lunarium.Bot.Scheduler`（2026-10-29 删除，统一用 NuGet `Lunarium.Logging` / `Lunarium.Scheduler`）；`SearchBot` 仍引用后两者，**当前无法编译**。
 - **不要引用已移出仓库的项目**：`ReleaseBot`、`VoteBot`、`LunariumProxy`、`Examples`（2026-10-29 移出，前三个见提交 `97d4c89`，Examples 见 `3ea8a1d`）；也不要参考 `SearchBot` 的架构。
-- **配置文件**：`appsettings.json` 是本地运行配置，**不入库**；只提交 `appsettings.template.json`。`appsettings.health.json` 可入库。
+- **配置文件**：`appsettings.json` 是本地运行配置，**不入库**；只提交 `appsettings.template.json`。新标准（`Moderation` / `_template`）通过 `BotConfig<T>` 将 `DeployerConfig` / `HealthConfig` / `RpcConfig` 合并至单文件 `appsettings.json`；存量旧项目的 `appsettings.health.json` 可入库。密钥只走环境变量、密钥文件（`ApiKeyFile` / `AuthTokenFile`）或运行期内存，不进配置文件。
 - **配置写回**只能走 `ConfigLoader<T>.TryUpdate`；不要直接改 `.Value` 上的属性。
 - **鉴权**用 `RuleEngine` + `BaseRuleSet`；不要新写 `AuthUtils`。
 - **消息**用 `MessagePrefab` / `ModalWindowPrefab`；不要新写 `EmbedBuilder` 拼装。
@@ -17,15 +17,20 @@
 ## 常用命令
 
 ```bash
-# 构建（Ticket 是当前唯一完整走通标准的参考实现）
+# 构建（Ticket 为参考实现，Moderation 为采用 BotConfig<T> 单文件配置基类的标准实现）
 dotnet build src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj
+dotnet build src/Lunarium.Bot.Moderation/Lunarium.Bot.Moderation.csproj
 
 # 构建共享库
 dotnet build src/Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj
+dotnet build src/Lunarium.Bot.AI/Lunarium.Bot.AI.csproj
 
 # 测试：dotnet test tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj
+#       dotnet test tests/Lunarium.Bot.AI.Tests/Lunarium.Bot.AI.Tests.csproj
 #       dotnet test tests/Lunarium.Bot.Proto.Tests/Lunarium.Bot.Proto.Tests.csproj
 #       dotnet test tests/Lunarium.Bot.Archive.Tests/Lunarium.Bot.Archive.Tests.csproj
+#       dotnet test tests/Lunarium.Bot.Moderation.Tests/Lunarium.Bot.Moderation.Tests.csproj
+#       dotnet test tests/Lunarium.Bot.Archive.E2ETests/Lunarium.Bot.Archive.E2ETests.csproj  # 真实测试服，需本地 env
 
 # 本地运行（CWD 必须是项目目录，配置按 CWD → 程序目录查找）
 cd src/Lunarium.Bot.Ticket

@@ -30,8 +30,9 @@
 | 项目 | 类型 | 架构状态 | 说明 |
 | --- | --- | --- | --- |
 | `Lunarium.Bot.Ticket` | 应用 | ✅ 标准 | 参考实现；工单提交 / 审批 / 归档 / LLM 建议 / 自动通过 / 安抚 |
+| `Lunarium.Bot.Moderation` | 应用 | ✅ 标准 | 论坛防刷屏与反恶意顶帖风控；采用 `BotConfig<T>` / `AiConfig` / `RpcConfig` / `HealthConfig` 单文件配置与多轮 AI 预审 Agent |
 | `Lunarium.Bot.Framework` | 共享库 | ✅ 标准 | 仓库内 bot 基础设施的唯一来源（原 `Lunarium.Bot.Extensions`） |
-| `Lunarium.Bot.AI` | 共享库 | ✅ 新增 | DeepSeek Responses 无状态推理客户端，按需接入 |
+| `Lunarium.Bot.AI` | 共享库 | ✅ 标准 | DeepSeek Responses 推理客户端（单次 `IAiClient` + 多轮工具调用 `IAiAgentRunner`），含公共 `AiConfig`、密钥文件与热更新 |
 | `Lunarium.Bot.Archive` | 应用 | 🚧 迁移中 | 已切到 Framework，现代化改造尚未完成 |
 | `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 扩展 / 健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`；仍自带 `ConfigLoader`、`AuthUtils` 与旧消息拼装 |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
@@ -99,7 +100,7 @@ new ServiceCollection()
     .AddDiscordLogAdapter()                  // 以下均为可选能力
     .AddStatusNotifier()
     .AddCommandSynchronizer()
-    .AddHealthMonitor()
+    .AddHealthMonitor<TConfig>()             // 新标准从主配置读取；旧项目用无参 AddHealthMonitor()
     .AddSessionManager()
     // ↓ 业务单例
     .AddSingleton<XxxService>()
@@ -114,10 +115,12 @@ new ServiceCollection()
 
 **文件分工**
 
-| 文件 | 内容 | 是否入库 |
-| --- | --- | --- |
-| `appsettings.json` | 业务配置（部署 guild、频道、角色、阈值） | 否，只提交 `appsettings.template.json` |
-| `appsettings.health.json` | 运维配置（健康监控端口、心跳） | 是（无敏感信息），另有 `.template.json` |
+| 模式 | 文件 | 内容 | 是否入库 |
+| --- | --- | --- | --- |
+| 新标准（`Moderation`、`_template`） | `appsettings.json` | 继承 `BotConfig<TGuildConfig>` 的完整单文件配置（`DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`，AI Bot 另含 `AiConfig`） | 否，只提交 `appsettings.template.json` |
+| 存量旧项目（`Ticket` / `Archive` / `DataCenter`） | `appsettings.json` + `appsettings.health.json` | 业务配置与独立健康监控配置分文件 | 主配置不入库；`appsettings.health.json` 无敏感信息可入库 |
+
+> **密钥规范**：Bot Token、AI API Key、RPC 内部 Token 均禁止写入 `appsettings.json`。新标准通过环境变量、独立密钥文件（`AiConfig.ApiKeyFile`、`RpcConfig.*AuthTokenFile`，由 `SecretFileReader` 按 4 KB 上限读取并自动 Trim）或运行期内存注入（`IAiKeyConfigurator`）提供。
 
 **读取规则**
 
@@ -125,20 +128,30 @@ new ServiceCollection()
 - 定位顺序：`Directory.GetCurrentDirectory()` → `AppContext.BaseDirectory`，兼容 `dotnet run` 与发布后启动
 - 启动时校验失败即抛 `ConfigValidationException`，**这是预期行为**，不要吞掉
 
-**模型约束**
+**模型约束（新标准基类 `BotConfig<TGuildConfig>`）**
 
 ```csharp
-public sealed class TicketConfig : IValidatableObject
+public sealed class XxxConfig : BotConfig<GuildConfig>
 {
-    public DeployerConfig DeployerConfig { get; set; } = new();
-    public Dictionary<ulong, GuildConfig> DeployGuildConfig { get; set; } = new();
+    // 继承自 BotConfig<GuildConfig>：
+    //   DeployerConfig（DeployerIds / PrimaryMaintainerId / LogChannelId / AllowModifyByInteraction / GetMaintainerIds()）
+    //   HealthConfig  （Enabled / Host / Port，指向 Monitor 服务端）
+    //   RpcConfig     （Local / Remote，强制环回地址校验与 AuthTokenFile > Env 解析）
+    //   GuildConfigs  （Dictionary<ulong, GuildConfig>）
 
-    public IEnumerable<ValidationResult> Validate(ValidationContext context) { ... }
+    public AiConfig AiConfig { get; set; } = new(); // 需要 LLM 时按需添加
+
+    protected override IEnumerable<ValidationResult> ValidateAdditional(ValidationContext context)
+    {
+        foreach (var r in ConfigValidation.Check(AiConfig, nameof(AiConfig)))
+            yield return r;
+    }
 }
 ```
 
-- 模型必须 `class` + 无参构造 + 实现 `IValidatableObject`
-- 校验工具：`ConfigValidation.Check` / `CheckIdList`，ID 字段加 `[SnowflakeId]`
+- 新项目优先继承 `BotConfig<TGuildConfig>`；自定义根配置须为 `class` + 无参构造 + 实现 `IValidatableObject`
+- 校验工具：`ConfigValidation.Check` / `CheckIdList`，非零 ID 字段加 `[SnowflakeId]`
+- `DeployerConfig.PrimaryMaintainerId` 与 `LogChannelId` 允许为 `0`（本地开发时 `Notifier` 静默跳过通知）
 - 业务规则写在模型自己身上，`ConfigLoader<T>` 不含任何业务判断
 
 **写回契约**
@@ -212,10 +225,10 @@ if (failure is not null)
 | --- | --- | --- |
 | Discord 日志桥接 | `AddDiscordLogAdapter()` | `_client.Log += _adapter.Handle` |
 | 上线 / 重连 / 审计通知 | `AddStatusNotifier()` | `Notifier.SendLoginNotificationAsync` / `ReConnect` / `SendAuditMessageTo*` / `SendKeyEntryMessageAsync` |
-| 文本命令 | `AddCommandSynchronizer()` | `重新注册` / `在本服务器重新注册` |
-| 健康监控 | `AddHealthMonitor()` | 读取 `appsettings.health.json`；HTTP 端口 / 心跳 |
+| 文本命令 | `AddCommandSynchronizer()` | `重新注册` / `在本服务器重新注册`；支持单维护者或 `IReadOnlySet<ulong>`（`DeployerConfig.GetMaintainerIds()`） |
+| 健康监控 | `AddHealthMonitor<TConfig>()` / `AddHealthMonitor()` | 新标准从主配置 `IBotConfig.HealthConfig` 读取目标 Monitor 地址与端口（`Enabled` 默认关闭）；无参重载保留兼容旧项目 `appsettings.health.json` |
 | 交互会话 | `AddSessionManager()` | 见 §2.6 |
-| LLM | `AddLunariumAi(proxyUrl, options)` | 见 §3.2；未配置 Key 时 `IsAvailable == false`，调用方需降级 |
+| LLM | `AddLunariumAi(proxyUrl, ...)` | 见 §3.2；支持静态 `Action<AiOptions>` 与动态 `Func<IServiceProvider, AiConfig>`；未配置 Key 时 `IsAvailable == false`，调用方需降级 |
 
 ## 3. 共享库
 
@@ -225,10 +238,11 @@ Bot 基础设施的唯一来源。按目录划分：
 
 | 目录 / 类型 | 内容 |
 | --- | --- |
-| `Configuration/` | `ConfigLoader<T>`、`ConfigFilePaths`、`ConfigValidation`、`ConfigValidationException`、`JsonConfigOptions`、`SnowflakeIdAttribute` |
-| `AuthRuleEngine/` | `RuleEngine`、`IAuthRule` / `IMsgBasedAuthRule`、`BaseRuleSet`、`ValidateResult` |
+| `Configuration/` | `ConfigLoader<T>`、`BotConfig<TGuildConfig>`、`IBotConfig`、`DeployerConfig`、`SecretFileReader`、`ConfigFilePaths`、`ConfigValidation`、`ConfigValidationException`、`JsonConfigOptions`、`SnowflakeIdAttribute` |
+| `AuthRuleEngine/` | `RuleEngine`、`IAuthRule` / `IMsgBasedAuthRule`、`BaseRuleSet`、`MaintainerIds`、`ValidateResult` |
 | `Interaction/` | `SessionManager`、`BaseInteractionsSession<T>`、`IInteractionSession`、`CustomId`、`HasPrefixSessionId` |
-| `Health/` | `HealthMonitor`、`HealthMonitorConfig`、`HealthMonitorRemote` |
+| `Health/` | `HealthMonitor`、`HealthConfig`（新标准主配置节）、`HealthMonitorConfig`（旧独立文件兼容） |
+| `LocalHttp/` | `LocalHttpServer`、`LocalHttpClient`、`IdempotencyGate`、`RpcConfig`（`LocalRpcServerConfig` / `RemoteRpcTargetConfig`），本机环回 HTTP 进程间 RPC |
 | 根目录 | `ServiceCollectionExtensions`（`AddDiscordSocketClient` / `AddInteractionService` / `AddDiscordLogAdapter` / `AddStatusNotifier` / `AddCommandSynchronizer` / `AddHealthMonitor` / `AddSessionManager`） |
 | 消息 | `MessagePrefab`、`ModalWindowPrefab`、`Notifier`、`SelectMenuOption` |
 | 其他 | `CommandSynchronizer`、`DiscordLogAdapter`、`RateLimiterExtensions`、`RetryPolicy`、`TypeExtensionMethod`、`OpenAPI/` |
@@ -239,13 +253,13 @@ Bot 基础设施的唯一来源。按目录划分：
 
 ### 3.2 `Lunarium.Bot.AI`（仓库内）
 
-无状态、单次、非流式的 LLM 推理客户端：
+基于 DeepSeek Responses API 的 LLM 推理与工具调用 Agent 客户端（零 Framework / Discord.Net 依赖）：
 
-- 接口：`IAiClient.CompleteAsync`，以及按 JSON Schema 反序列化的扩展方法
-- 实现：DeepSeek Responses API
-- 注册：`services.AddLunariumAi(proxyUrl, o => { o.DefaultModel = ...; o.BaseUrl = ...; o.ApiKeyEnvironmentVariable = ...; })`
-- 运行期可注入 Key：`IAiKeyConfigurator`（默认仅存内存，重启回落到环境变量）
-- **明确不做**：会话历史、工具调用、MCP、流式输出、本地 token 估算
+- **单次推理**：`IAiClient.CompleteAsync` 与按 JSON Schema 反序列化的扩展方法（保持无状态、单次、非流式）
+- **多轮工具调用 Agent**：`IAiAgentRunner.RunAsync<T>` + `AiToolDefinition`（支持思考模式 `reasoning` 原样回传、前缀 KV Cache、工具异常回喂自恢复、满轮次 `tool_choice="none"` 强制结构化收口）
+- **配置与热更新**：公共配置模型 `AiConfig`（仅实现 BCL `IValidatableObject`，可直接嵌入各 Bot 的 `appsettings.json`）；通过 `services.AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<TConfig>>().Value.AiConfig)` 实现免重启配置热更新（静态 `Action<AiOptions>` 重载保持兼容）
+- **密钥解析优先级**：显式 `AiOptions.ApiKey` > 运行期内存注入（`IAiKeyConfigurator`）> 密钥文件（`ApiKeyFile`，每次按 4 KB 上限热读并 Trim）> 环境变量（默认 `DEEPSEEK_API_KEY`）；可通过 `IAiKeyProvider.GetActiveKeySource()` 查询当前生效来源
+- **明确不做**：长会话持久化、MCP 客户端、流式输出、本地 token 估算
 
 ### 3.3 NuGet 基础库（独立仓库）
 
@@ -278,21 +292,27 @@ Bot 基础设施的唯一来源。按目录划分：
 
 阅读顺序建议：`Program.cs` → `TicketBot.cs` → `LogConfigurator.cs` → `Model/ConfigModel.cs` → `AppInteraction/` → `TicketService/`。
 
-### 4.2 `Lunarium.Bot.Archive`（迁移中）
+### 4.2 `Lunarium.Bot.Moderation`（标准）
+
+论坛防刷屏与反恶意顶帖风控机器人：实时监听白名单论坛消息并维护 24h 双索引滑动缓存（`DirtyDebouncer` + `DocumentStore`）与 `Lunarium.Scheduler` 定期清理/幽灵顶帖观察任务 → 规则检测 → `IAiAgentRunner` 多轮纯缓存工具预审 → 管理待审卡片 / AI 放行灰卡与人工捞回 → 管理员拍板后幂等执行提醒 / 禁言、通过 `LocalHttpClient` 调 `Archive` RPC 优先归档/锁帖、7 天清零违规账本与脱敏对外公示；另提供 `/风控` 与 `/维护` 命令组。
+
+采用最新单文件配置基类 `BotConfig<GuildConfig>` + `AiConfig`（详见 [`src/Lunarium.Bot.Moderation/DESIGN.md`](./src/Lunarium.Bot.Moderation/DESIGN.md)）。
+
+### 4.3 `Lunarium.Bot.Archive`（迁移中）
 
 论坛 / 线程生命周期管理：按上限自动归档最不活跃帖子（仅在超限时才逐帖取最后活跃时间），每轮向状态频道维护一条归档报告。已切到 Framework；旧的优先归档与置顶监控实现已移除，现有新实现：优先归档（`/优先归档` 与 `PriorityArchiveService`）、置顶监控（`PinnedMonitoring`，`/维护 置顶状态` 与置顶告警交互）、临时锁帖（`/锁帖` 与 `ThreadLockService`），以及内部 RPC / Proto 接口。配置走 `/维护 编辑配置` 面板，全局间隔用 `/维护 重设间隔`，立即执行用 `/维护 立即归档`。
 
-### 4.3 `Lunarium.Bot.DataCenter`（部分迁移）
+### 4.4 `Lunarium.Bot.DataCenter`（部分迁移）
 
 数据采集 / 分词 / PostgreSQL 持久化 / 活动分析。已完成：`Program.cs` 四段式、`EnvVar` / `ProxyUrl`、Framework 私有容器扩展与健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`（`SchedulerJob/*` 在私有容器内调度）。仍属迁移中间态：自带 `ConfigLoader` 与 `AuthUtils`，未使用 `ConfigLoader<T>`、`RuleEngine`、`MessagePrefab`、`CommandSynchronizer` 等标准设施。
 
-### 4.4 旧架构项目
+### 4.5 旧架构项目
 
 - `Lunarium.Bot.SearchBot`：搜索机器人，仍在开发，但仍是 NuGet Discord.Net 3.18.0 + 自带 `ConfigLoader` + 仓库内 Logger / Scheduler
 
 > 原 `Lunarium.Bot.Examples` 已于 2026-10-29 移除（新项目请直接复制 `src/_template/`）。
 
-### 4.5 冻结 / 废弃
+### 4.6 冻结 / 废弃
 
 | 项目 | 位置 | 说明 |
 | --- | --- | --- |
@@ -317,9 +337,8 @@ Bot 基础设施的唯一来源。按目录划分：
    - `ReadyAsync`：首次注册命令 / 发上线通知；重连走 `Notifier.ReConnect`
    - `StopAsync`：按 §2.1 的顺序收尾
 5. **配置**
-   - `Model/ConfigModel.cs`：`XxxConfig` / `DeployerConfig` / `GuildConfig`，实现 `IValidatableObject`
-   - `appsettings.json` + `appsettings.template.json`
-   - `appsettings.health.json` + `appsettings.health.template.json`
+   - `Model/ConfigModel.cs`：`XxxConfig : BotConfig<GuildConfig>`（自动获得 `DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`；需要 AI 时追加 `AiConfig` 并覆写 `ValidateAdditional`）
+   - `appsettings.json`（本地运行配置，不入库）+ `appsettings.template.json`（单文件模板，无需单独 `appsettings.health*.json`）
 6. **交互层**
    - 命令：`InteractionModuleBase<SocketInteractionContext>`，`BeforeExecuteAsync` 里 defer
    - 鉴权：`RuleEngine` + `BaseRuleSet`（§2.5）
@@ -347,20 +366,21 @@ Bot 基础设施的唯一来源。按目录划分：
 - 维护脚本：`Discord.Net.Local/sync-discordnet.sh`（按 tag 克隆 / 切换官方仓库，再注入 `Directory.Build.props`）
 - `Directory.Build.props` 做两件事：`InternalsVisibleTo → Lunarium.Bot.Framework`、关闭强签名
 - 全新 clone 后**必须**先跑一次同步脚本，否则项目无法编译；升级版本改 `discordnet.version` 后重跑
-- 标准项目通过 `ProjectReference` 引用 `Discord.Net/src/*`，不走 NuGet；`SearchBot` / `Examples` 仍是 NuGet 3.18.0（见 §4.4）
+- 标准项目通过 `ProjectReference` 引用 `Discord.Net/src/*`，不走 NuGet；`SearchBot` / `Examples` 仍是 NuGet 3.18.0（见 §4.5）
 
 ## 8. 当前状态与已知不一致
 
 > 快照：2026-12-17。架构信息以本文为准，功能进度以 `git log` 为准。
 
-- Ticket 已建成并作为标准；Framework 完成从 Extensions 的更名与重构
-- Archive 已切到 Framework 并完成大部分 Ticket 范式改造，剩余少量旧实现待整理
+- Ticket 已建成并作为参考实现；Framework 完成公共配置基类（`BotConfig<T>` / `DeployerConfig` / `HealthConfig` / `RpcConfig` / `SecretFileReader`）与本机 HTTP RPC 抽离；AI 完成 `IAiAgentRunner` 与 `AiConfig` 热更新扩展
+- Moderation 已按统一单文件配置基类与标准架构建成；`_template` 已同步更新
+- Archive 已切到 Framework 并完成大部分 Ticket 范式改造，剩余少量旧实现待整理（待后续按需迁至 `BotConfig<T>`）
 - DataCenter 已迁移 Program / 日志 / 调度 / Framework 接入，剩余配置、鉴权、消息模板待迁移
 - SearchBot 仍为旧架构（引用已删除的仓库内 Logger / Scheduler，当前无法编译）；Examples 已移除
 
 已知待收敛项：
 
-1. `tests/Lunarium.Bot.Framework.Tests` 已有 Framework 单测与 L1a 集成测试，`tests/Lunarium.Bot.Proto.Tests` 覆盖 Archive 协议，`tests/Lunarium.Bot.Archive.Tests` 覆盖 Archive RPC 与持久化；其余项目与真实 Discord E2E 待补
+1. `tests/Lunarium.Bot.Framework.Tests`、`tests/Lunarium.Bot.AI.Tests`、`tests/Lunarium.Bot.Proto.Tests`、`tests/Lunarium.Bot.Archive.Tests`、`tests/Lunarium.Bot.Moderation.Tests` 及 `tests/Lunarium.Bot.Archive.E2ETests` 已覆盖核心共享库与风控/归档模块；其余项目与真实 Discord E2E 待补
 
 ## 9. 参考资料
 

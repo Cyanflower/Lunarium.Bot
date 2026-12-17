@@ -63,7 +63,8 @@
 
 ### 3.2 `appsettings.json` 不入库
 
-- **规则**：只提交 `appsettings.template.json` / `appsettings.health.template.json`；`appsettings.health.json` 可入库。
+- **规则**：只提交 `appsettings.template.json`；新标准 Bot（继承 `BotConfig<T>`，如 `Moderation`、`_template`）已将健康上报配置合并进主配置的 `HealthConfig` 节，不再维护独立健康配置文件。仍使用独立健康配置文件的存量 Bot 可提交 `appsettings.health.template.json` / `appsettings.health.json`。
+- **密钥隔离**：Bot Token、AI API Key、RPC Token 仅从环境变量、独立密钥文件（`ApiKeyFile` / `AuthTokenFile`）或运行期内存读取，严禁写入任何配置文件。
 
 ### 3.3 字段改名 = 破坏性变更
 
