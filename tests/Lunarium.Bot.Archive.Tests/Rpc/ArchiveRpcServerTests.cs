@@ -308,7 +308,8 @@ public sealed class ArchiveRpcServerTests
         public static RpcHarness Start(
             FakeArchiveOperations operations,
             string? clientToken = Token,
-            string? serverToken = Token)
+            string? serverToken = Token,
+            string? serverTokenFileContent = null)
         {
             var temp = new TempDirectory();
             EnvironmentVariableScope? environment = null;
@@ -316,7 +317,10 @@ public sealed class ArchiveRpcServerTests
             try
             {
                 var port = TestPorts.GetFreeLoopbackPort();
-                var configPath = temp.WriteFile("appsettings.json", BuildConfig(port));
+                string? tokenFilePath = serverTokenFileContent is null
+                    ? null
+                    : temp.WriteFile("rpc.token", serverTokenFileContent);
+                var configPath = temp.WriteFile("appsettings.json", BuildConfig(port, tokenFilePath));
                 var logger = TestLoggers.Create();
 
                 environment = new EnvironmentVariableScope("ARCHIVE_RPC_TOKEN", serverToken);
@@ -351,19 +355,36 @@ public sealed class ArchiveRpcServerTests
             _temp.Dispose();
         }
 
-        private static string BuildConfig(int port)
+        private static string BuildConfig(int port, string? tokenFilePath)
         {
+            var authTokenFileJson = tokenFilePath is null
+                ? "null"
+                : System.Text.Json.JsonSerializer.Serialize(tokenFilePath);
+
             return $$"""
                 {
                   "DeployerConfig": {
                     "DeployerIds": [1],
-                    "MaintainerId": 1,
-                    "StatusChannelId": 1,
-                    "AllowModifyByInteraction": false,
-                    "EnableRpcServer": true,
-                    "RpcPort": {{port}}
+                    "PrimaryMaintainerId": 1,
+                    "LogChannelId": 1,
+                    "AllowModifyByInteraction": false
                   },
-                  "DeployGuildConfig": {
+                  "HealthConfig": {
+                    "Enabled": false,
+                    "Host": "127.0.0.1",
+                    "Port": 52000
+                  },
+                  "RpcConfig": {
+                    "Local": {
+                      "Enabled": true,
+                      "Host": "127.0.0.1",
+                      "Port": {{port}},
+                      "AuthTokenFile": {{authTokenFileJson}},
+                      "AuthTokenEnvVar": "ARCHIVE_RPC_TOKEN"
+                    },
+                    "Remote": {}
+                  },
+                  "GuildConfigs": {
                     "100": {
                       "ArchiveLimit": 970,
                       "PinnedMonitoringChannelIds": [],
@@ -375,5 +396,31 @@ public sealed class ArchiveRpcServerTests
                 }
                 """;
         }
+    }
+
+    [Fact]
+    public async Task AuthTokenFile_TakesPrecedenceOverEnvVar()
+    {
+        var operations = new FakeArchiveOperations();
+        await using var harness = RpcHarness.Start(
+            operations,
+            clientToken: "file-token-priority",
+            serverToken: "env-token-should-be-ignored",
+            serverTokenFileContent: "  file-token-priority\n");
+
+        var response = await harness.Client.PostAsync(
+            ArchiveProtoRoutes.PriorityRemove,
+            new PriorityArchiveRemoveRequest
+            {
+                SequenceId = "seq-file-token-1",
+                GuildId = 100,
+                ThreadId = 999,
+                OperatorId = 1,
+            },
+            ArchiveProtoJson.Context.PriorityArchiveRemoveRequest,
+            ArchiveProtoJson.Context.SimpleArchiveResponse);
+
+        Assert.True(response.TransportSucceeded);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 }

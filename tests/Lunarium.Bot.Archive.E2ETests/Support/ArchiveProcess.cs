@@ -171,13 +171,28 @@ internal sealed class ArchiveProcess : IAsyncDisposable
             DeployerConfig = new
             {
                 DeployerIds = new[] { _ownerId },
-                MaintainerId = _ownerId,
-                StatusChannelId = _staffChannelId,
+                PrimaryMaintainerId = _ownerId,
+                LogChannelId = _staffChannelId,
                 AllowModifyByInteraction = false,
-                EnableRpcServer = true,
-                RpcPort,
             },
-            DeployGuildConfig = new Dictionary<ulong, object>
+            HealthConfig = new
+            {
+                Enabled = false,
+                Host = "127.0.0.1",
+                Port = 52000,
+            },
+            RpcConfig = new
+            {
+                Local = new
+                {
+                    Enabled = true,
+                    Host = "127.0.0.1",
+                    Port = RpcPort,
+                    AuthTokenEnvVar = "ARCHIVE_RPC_TOKEN",
+                },
+                Remote = new Dictionary<string, object>(),
+            },
+            GuildConfigs = new Dictionary<ulong, object>
             {
                 [_guildId] = new
                 {
