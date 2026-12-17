@@ -63,6 +63,12 @@ public sealed class Notifier
                 .WithDescription(sb.ToString())
                 .Build();
 
+            if (maintainerId == 0)
+            {
+                _logger.Info("未配置主维护者用户ID（0），跳过发送重连通知私信");
+                return;
+            }
+
             // 向维护者发送私信通知
             try
             {
@@ -90,6 +96,12 @@ public sealed class Notifier
 
     public async Task SendLoginNotificationAsync(ulong statusChannelId, List<ulong>? DeployGuildList = null, string? appendDescription = null)
     {
+        if (statusChannelId == 0)
+        {
+            _logger.Info("未配置运维状态频道（0），跳过发送登录消息通知");
+            return;
+        }
+
         var statusChannel = await _client.GetChannelAsync(statusChannelId);
         if (statusChannel is IMessageChannel statusMessageChannel)
         {
@@ -157,6 +169,12 @@ public sealed class Notifier
 
     public async Task SendKeyEntryMessageAsync(ulong statusChannelId, CustomId customId, string? content = null)
     {
+        if (statusChannelId == 0)
+        {
+            _logger.Info("未配置运维状态频道（0），跳过发送密钥输入提示");
+            return;
+        }
+
         var statusChannel = await _client.GetChannelAsync(statusChannelId);
         if (statusChannel is IMessageChannel statusMessageChannel)
         {

@@ -7,6 +7,7 @@ using Lunarium.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Net;
+using System.ComponentModel.DataAnnotations;
 using Discord;
 using Discord.Interactions;
 using Discord.Net.Rest;
@@ -113,4 +114,36 @@ public static class ServiceCollectionExtensions
 
         return services;
     }
+
+    /// <summary>
+    /// 注册健康监控（从已注册的主配置 <see cref="ConfigLoader{T}"/> 提取 <see cref="HealthConfig"/>，无需单独的 <c>appsettings.health.json</c>）。
+    /// </summary>
+    public static IServiceCollection AddHealthMonitor<TConfig>(
+        this IServiceCollection services,
+        Func<TConfig, HealthConfig> selector)
+        where TConfig : class, IValidatableObject, new()
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+
+        services.TryAddSingleton(provider =>
+        {
+            var logger = provider.GetRequiredService<ILogger>();
+            var rootConfig = provider.GetRequiredService<ConfigLoader<TConfig>>().Value;
+            var healthConfig = selector(rootConfig);
+
+            return new HealthMonitor(
+                provider.GetRequiredService<DiscordSocketClient>(),
+                logger,
+                healthConfig);
+        });
+
+        return services;
+    }
+
+    /// <summary>
+    /// 注册健康监控（适用于实现 <see cref="IBotConfig"/> 的标准主配置，自动读取 <see cref="IBotConfig.HealthConfig"/>）。
+    /// </summary>
+    public static IServiceCollection AddHealthMonitor<TConfig>(this IServiceCollection services)
+        where TConfig : class, IBotConfig, IValidatableObject, new()
+        => services.AddHealthMonitor<TConfig>(config => config.HealthConfig);
 }

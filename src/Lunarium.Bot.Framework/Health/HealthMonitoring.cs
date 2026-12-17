@@ -35,7 +35,8 @@ public class HealthMonitor : IDisposable
 
     private readonly DiscordSocketClient _discordClient;
     private readonly ILogger _logger;
-    private readonly HealthMonitorConfig _config;
+    private readonly HealthMonitorConfig? _config;
+    private readonly HealthConfig? _healthConfig;
     private readonly CancellationTokenSource _cts;
     private readonly Task _heartbeatLoopTask;
     private readonly Func<Task> _onConnected;
@@ -59,13 +60,37 @@ public class HealthMonitor : IDisposable
     };
 
     public HealthMonitor(DiscordSocketClient discordClient, ILogger logger, HealthMonitorConfig config)
+        : this(discordClient, logger, legacyConfig: config, healthConfig: null)
     {
-        _config = config;
+    }
+
+    public HealthMonitor(DiscordSocketClient discordClient, ILogger logger, HealthConfig config)
+        : this(discordClient, logger, legacyConfig: null, healthConfig: config)
+    {
+    }
+
+    private HealthMonitor(
+        DiscordSocketClient discordClient,
+        ILogger logger,
+        HealthMonitorConfig? legacyConfig,
+        HealthConfig? healthConfig)
+    {
+        _config = legacyConfig;
+        _healthConfig = healthConfig;
         _discordClient = discordClient;
         _logger = logger.ForContext("HealthMonitoring");
-        _logger.Info(
-            "健康监控配置: HTTP 服务 {HttpEnabled} (端口 {HttpPort}), 心跳上报 {HeartbeatEnabled} -> {HeartbeatTarget}",
-            config.EnableHttpServer, config.HttpPort, config.EnableHeartbeat, config.HeartbeatTarget);
+        if (healthConfig is not null)
+        {
+            _logger.Info(
+                "健康监控配置: Monitor 上报 {Enabled} -> {Host}:{Port}",
+                healthConfig.Enabled, healthConfig.Host, healthConfig.Port);
+        }
+        else if (legacyConfig is not null)
+        {
+            _logger.Info(
+                "健康监控配置: HTTP 服务 {HttpEnabled} (端口 {HttpPort}), 心跳上报 {HeartbeatEnabled} -> {HeartbeatTarget}",
+                legacyConfig.EnableHttpServer, legacyConfig.HttpPort, legacyConfig.EnableHeartbeat, legacyConfig.HeartbeatTarget);
+        }
         _cts = new CancellationTokenSource();
         _heartbeatLoopTask = Task.Run(() => HeartbeatLoop(_cts.Token), _cts.Token);
         _onConnected = () =>

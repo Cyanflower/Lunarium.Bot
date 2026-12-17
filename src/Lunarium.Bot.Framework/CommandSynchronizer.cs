@@ -62,9 +62,26 @@ public sealed partial class CommandSynchronizer
     /// <param name="message">收到的消息。</param>
     /// <param name="maintainerId">维护者用户 ID。</param>
     /// <param name="deployGuildIds">部署服务器 ID 列表（仅全量重新注册使用）。</param>
-    public async Task HandleMessageAsync(
+    public Task HandleMessageAsync(
         SocketMessage message,
         ulong maintainerId,
+        IReadOnlyCollection<ulong> deployGuildIds)
+    {
+        var maintainerIds = maintainerId == 0
+            ? new HashSet<ulong>()
+            : new HashSet<ulong> { maintainerId };
+        return HandleMessageAsync(message, maintainerIds, deployGuildIds);
+    }
+
+    /// <summary>
+    /// 处理一条文本消息；若不是发给 Bot 的维护命令则直接忽略。
+    /// </summary>
+    /// <param name="message">收到的消息。</param>
+    /// <param name="maintainerIds">维护者/部署者用户 ID 集合。</param>
+    /// <param name="deployGuildIds">部署服务器 ID 列表（仅全量重新注册使用）。</param>
+    public async Task HandleMessageAsync(
+        SocketMessage message,
+        IReadOnlySet<ulong> maintainerIds,
         IReadOnlyCollection<ulong> deployGuildIds)
     {
         if (!TryParseCommand(message, out var command))
@@ -78,11 +95,11 @@ public sealed partial class CommandSynchronizer
         switch (command)
         {
             case TextCommand.ReRegisterAll:
-                await ReRegisterAllAsync(userMessage, maintainerId, deployGuildIds);
+                await ReRegisterAllAsync(userMessage, maintainerIds, deployGuildIds);
                 break;
 
             case TextCommand.ReRegisterHere:
-                await ReRegisterHereAsync(userMessage, maintainerId);
+                await ReRegisterHereAsync(userMessage, maintainerIds);
                 break;
         }
     }
@@ -178,10 +195,10 @@ public sealed partial class CommandSynchronizer
 
     private async Task ReRegisterAllAsync(
         SocketUserMessage userMessage,
-        ulong maintainerId,
+        IReadOnlySet<ulong> maintainerIds,
         IReadOnlyCollection<ulong> deployGuildIds)
     {
-        if (!await AuthorizeAsync(userMessage, new BaseRuleSet.RequireMaintainer(new HashSet<ulong> { maintainerId })))
+        if (!await AuthorizeAsync(userMessage, new BaseRuleSet.RequireMaintainer(maintainerIds)))
         {
             return;
         }
@@ -243,12 +260,12 @@ public sealed partial class CommandSynchronizer
         }
     }
 
-    private async Task ReRegisterHereAsync(SocketUserMessage userMessage, ulong maintainerId)
+    private async Task ReRegisterHereAsync(SocketUserMessage userMessage, IReadOnlySet<ulong> maintainerIds)
     {
         if (!await AuthorizeAsync(
                 userMessage,
                 new BaseRuleSet.RequireInAnyGuild(),
-                new BaseRuleSet.RequireMaintainer(new HashSet<ulong> { maintainerId })))
+                new BaseRuleSet.RequireMaintainer(maintainerIds)))
         {
             return;
         }
