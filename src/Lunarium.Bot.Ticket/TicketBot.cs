@@ -8,6 +8,7 @@ using Lunarium.Bot.Ticket.Model;
 using Lunarium.Bot.Ticket.TicketService;
 using Lunarium.Bot.Ticket.AppInteraction;
 using Lunarium.Bot.AI;
+using Lunarium.Bot.AI.Interaction;
 
 using System.Reflection;
 using Microsoft.Extensions.Hosting;
@@ -35,6 +36,7 @@ public class TicketBotService : IHostedService
     private readonly TicketManager _ticketManager;
     private readonly TicketMaintenanceService _maintenance;
     private readonly IAiClient _aiClient;
+    private readonly AiKeyEntryNotifier _aiKeyEntryNotifier;
     private bool _isFirstTime = true;
 
     public TicketBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
@@ -55,6 +57,7 @@ public class TicketBotService : IHostedService
         _ticketManager = _privateServices.GetRequiredService<TicketManager>();
         _maintenance = _privateServices.GetRequiredService<TicketMaintenanceService>();
         _aiClient = _privateServices.GetRequiredService<IAiClient>();
+        _aiKeyEntryNotifier = _privateServices.GetRequiredService<AiKeyEntryNotifier>();
     }
 
     private IServiceProvider ConfigurePrivateServices(ProxyUrl? proxyUrl, ILogger logger)
@@ -79,7 +82,7 @@ public class TicketBotService : IHostedService
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
             .AddCommandSynchronizer()
-            .AddHealthMonitor()
+            .AddHealthMonitor<TicketConfig>()
             .AddSessionManager()
             // ==== 业务部分 ====
             // 工单本地存储（纯 IO）与业务编排（发号 / 索引 / 落盘）
@@ -101,12 +104,8 @@ public class TicketBotService : IHostedService
             .AddSingleton<TicketSootheService>()
             // 启动对账 + 自动通过 + 自动安抚后台任务
             .AddSingleton<TicketMaintenanceService>()
-            .AddLunariumAi(proxyUrl, option =>
-            {
-                option.DefaultModel = "deepseek-flash";
-                option.BaseUrl = new Uri("https://api.deepseek.com");
-                option.ApiKeyEnvironmentVariable = "DEEPSEEK_API_KEY";
-            })
+            .AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<TicketConfig>>().Value.AiConfig)
+            .AddLunariumAiInteraction<TicketConfig>()
             // 构建 DI
             .BuildServiceProvider();
 
@@ -121,14 +120,21 @@ public class TicketBotService : IHostedService
         await _ticketManager.InitializeAsync();
 
         // 明确打印 LLM 状态，避免"审核卡片没有 AI 建议"无从排查
-        if (_aiClient.IsAvailable)
+        var aiConfig = _configLoader.Value.AiConfig;
+        if (!aiConfig.Enabled)
         {
-            _logger.Info("LLM 审核建议: 已启用");
+            _logger.Info("LLM 审核建议: 已在配置中关闭（AiConfig.Enabled = false）");
+        }
+        else if (_aiClient.IsAvailable)
+        {
+            _logger.Info("LLM 审核建议: 已启用（Model={Model}, ReasoningEffort={Effort}）",
+                aiConfig.DefaultModel, aiConfig.ReasoningEffort);
         }
         else
         {
             _logger.Warning(
-                "LLM 审核建议: 未启用（未找到 API Key）。请设置环境变量 DEEPSEEK_API_KEY，或使用 /维护 设置ai密钥 在运行期设置");
+                "LLM 审核建议: 未启用（未找到 API Key）。请配置 AiConfig.ApiKeyFile、设置环境变量 {EnvVar}，或使用 /llm配置 设置密钥 在运行期设置",
+                aiConfig.ApiKeyEnvironmentVariable);
         }
 
         // 注册事件处理器
@@ -140,6 +146,7 @@ public class TicketBotService : IHostedService
 
         // 加载命令模块，使用私有DI容器
         await _interactions.AddModulesAsync(Assembly.GetEntryAssembly(), _privateServices);
+        await _interactions.AddLunariumAiInteractionModulesAsync(_privateServices);
 
         _logger.Info("斜杠命令模块已加载。");
 
@@ -188,24 +195,28 @@ public class TicketBotService : IHostedService
                 _isFirstTime = false;
 
                 // 首次登录：把已加载的斜杠命令同步到各部署服务器
-                await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(
-                    _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                var guildIds = _configLoader.Value.GuildConfigs.Keys.ToList();
+                await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(guildIds);
 
                 // 启动对账 + 自动通过后台任务（首次就绪后才启动，确保 guild 缓存已填充）
                 await _maintenance.StartAsync(CancellationToken.None);
 
                 // 登录消息
                 await _notifier.SendLoginNotificationAsync(
-                    _configLoader.Value.DeployerConfig.StatusChannelId,
-                    _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                    _configLoader.Value.DeployerConfig.LogChannelId,
+                    guildIds);
 
-                // 未配置 AI Key 时，在状态频道留一个仅部署者/维护者可用的输入入口
-                await NotifyAiKeyEntryIfNeededAsync();
+                // 未配置 AI Key 时，在运维日志频道留一个仅部署者/维护者可用的输入入口
+                await _aiKeyEntryNotifier.NotifyIfKeyMissingAsync(
+                    """
+                    LLM 审核建议需要 DeepSeek API Key。
+                    仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到密钥文件或环境变量。
+                    """);
             }
             else
             {
                 await _notifier.ReConnect(
-                    _configLoader.Value.DeployerConfig.MaintainerId,
+                    _configLoader.Value.DeployerConfig.PrimaryMaintainerId,
                     _healthMonitoring);
             }
 
@@ -217,31 +228,14 @@ public class TicketBotService : IHostedService
 
     }
 
-    /// <summary>未配置 AI Key 时，在状态频道发一条带"输入"按钮的提示（仅首次就绪）。</summary>
-    private async Task NotifyAiKeyEntryIfNeededAsync()
-    {
-        if (_aiClient.IsAvailable)
-        {
-            return;
-        }
-
-        await _notifier.SendKeyEntryMessageAsync(
-            _configLoader.Value.DeployerConfig.StatusChannelId,
-            AiKeyEntry.ButtonCustomId,
-            """
-            LLM 审核建议需要 DeepSeek API Key。
-            仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到环境变量。
-            """);
-    }
-
     private async Task HandleMessageCommandAsync(SocketMessage message)
     {
         try
         {
             await _commandSynchronizer.HandleMessageAsync(
                 message,
-                _configLoader.Value.DeployerConfig.MaintainerId,
-                _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                _configLoader.Value.DeployerConfig.GetMaintainerIds(),
+                _configLoader.Value.GuildConfigs.Keys.ToList());
         }
         catch (Exception ex)
         {

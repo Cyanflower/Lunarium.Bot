@@ -66,7 +66,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
                 return;
             }
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
             {
                 track.Warning("AppCommand: {Command} 当前配置中并无本服务器配置: GuildId={GuildId}", PublishEntryPane, guild.Id);
                 await FollowupAsync(components: MessagePrefab.ConfigFail("当前配置中并无本服务器配置"));
@@ -78,8 +78,8 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
 
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
-                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
-                new BaseRuleSet.RequireAdminRole(_configLoader.Value.DeployGuildConfig[guild.Id].AllowManageTicketAdminRoleIds.ToHashSet()));
+                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
+                new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
             if (validationResult is not null)
             {
@@ -130,7 +130,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             // 回写消息坐标，供后续发布判断是否需要新建
             var errors = _configLoader.TryUpdate(root =>
             {
-                if (root.DeployGuildConfig.TryGetValue(guild.Id, out var guildConfig))
+                if (root.GuildConfigs.TryGetValue(guild.Id, out var guildConfig))
                 {
                     guildConfig.EntryPaneMessageId = message.Id;
                 }
@@ -174,7 +174,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
                 return;
             }
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
             {
                 await FollowupAsync(components: MessagePrefab.ConfigFail("当前配置中并无本服务器配置"));
                 return;
@@ -194,7 +194,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
                 new BaseRuleSet.RequireInChannel(allowedChannels),
-                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
+                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
                 new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
             if (validationResult is not null)
@@ -279,7 +279,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
                 return;
             }
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
             {
                 await FollowupAsync(components: MessagePrefab.ConfigFail("当前配置中并无本服务器配置"), ephemeral: true);
                 return;
@@ -287,7 +287,7 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
 
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
-                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
+                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
                 new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
             if (validationResult is not null)

@@ -1,96 +1,29 @@
 using System.ComponentModel.DataAnnotations;
 
+using Lunarium.Bot.AI;
+using Lunarium.Bot.AI.Interaction;
 using Lunarium.Bot.Framework.Configuration;
 
 namespace Lunarium.Bot.Ticket.Model;
 
 /// <summary>
-/// Ticket 机器人的完整配置(对应 appsettings.json)。
+/// Ticket 机器人的完整配置（对应 <c>appsettings.json</c>）。
 /// <para>
-/// 字段规则直接写在模型上：简单规则用特性（如 <see cref="SnowflakeIdAttribute"/>），
-/// 条件/跨字段规则写在各类的 <see cref="IValidatableObject.Validate"/> 里。
-/// 嵌套配置由容器类显式调用 <see cref="ConfigValidation.Check"/> 递归校验。
+/// 公共节（<c>DeployerConfig</c> / <c>HealthConfig</c> / <c>RpcConfig</c> / <c>GuildConfigs</c>）继承自
+/// <see cref="BotConfig{TGuildConfig}"/>，LLM 审核建议配置位于 <see cref="AiConfig"/>。
 /// </para>
 /// </summary>
-public sealed class TicketConfig : IValidatableObject
+public sealed class TicketConfig : BotConfig<GuildConfig>, IAiConfigHost
 {
-    /// <summary>维护者配置。</summary>
-    public DeployerConfig DeployerConfig { get; set; } = new();
-
-    /// <summary>部署服务器配置。键为服务器ID，值为该服务器的专属配置。</summary>
-    public Dictionary<ulong, GuildConfig> DeployGuildConfig { get; set; } = new();
-
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    /// <summary>LLM 审核建议配置（支持免重启热更新；默认关闭思考、超时 30 秒）。</summary>
+    public AiConfig AiConfig { get; set; } = new()
     {
-        foreach (var result in ConfigValidation.Check(DeployerConfig, nameof(DeployerConfig)))
-        {
-            yield return result;
-        }
+        ReasoningEffort = nameof(AiReasoningEffort.None),
+        RequestTimeoutSeconds = 30,
+    };
 
-        // if (DeployGuildConfig is null || DeployGuildConfig.Count == 0)
-        // {
-        //     yield return new ValidationResult("不能为空，至少需要 1 项", [nameof(DeployGuildConfig)]);
-        //     yield break;
-        // }
-
-        if (DeployGuildConfig is null)
-        {
-            yield return new ValidationResult("不能为空", [nameof(DeployGuildConfig)]);
-            yield break;
-        }
-
-        foreach (var (guildId, guildConfig) in DeployGuildConfig)
-        {
-            if (guildId == 0)
-            {
-                yield return new ValidationResult("中存在为 0 的服务器ID", [nameof(DeployGuildConfig)]);
-            }
-
-            foreach (var result in ConfigValidation.Check(guildConfig, $"{nameof(DeployGuildConfig)}[{guildId}]"))
-            {
-                yield return result;
-            }
-        }
-    }
-}
-
-/// <summary>
-/// 部署者鉴权配置(全局唯一，不区分服务器——部署者身份是运维层面的，与具体服务器无关)。
-/// </summary>
-public sealed class DeployerConfig : IValidatableObject
-{
-    /// <summary>
-    /// 部署者用户ID（鉴权用；具体管控范围在实现该功能时确定）。
-    /// </summary>
-    public List<ulong> DeployerIds { get; set; } = new();
-
-    /// <summary>维护者用户ID（与部署者一同拥有维护侧鉴权，并用于 @ 提及/私信）。</summary>
-    [SnowflakeId]
-    public ulong MaintainerId { get; set; }
-
-    /// <summary>
-    /// 状态频道ID(上线/重连等运行状态通知的发送目标，全局唯一，不区分服务器)。
-    /// </summary>
-    [SnowflakeId]
-    public ulong StatusChannelId { get; set; }
-
-    /// <summary>
-    /// 是否允许通过 Discord 交互(斜杠命令/按钮)修改本配置文件。
-    /// <para>
-    /// 默认 <c>false</c>：配置以手工编辑为准，运行期交互不写回文件。
-    /// 开启后交互修改走 <see cref="ConfigLoader{T}.TryUpdate"/>（校验通过才原子写回），
-    /// 但这也意味着任何能触发这些交互的用户都能改变 Bot 行为，请确保调用侧已做部署者鉴权。
-    /// </para>
-    /// </summary>
-    public bool AllowModifyByInteraction { get; set; }
-
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
-    {
-        foreach (var result in ConfigValidation.CheckIdList(DeployerIds, nameof(DeployerIds)))
-        {
-            yield return result;
-        }
-    }
+    protected override IEnumerable<ValidationResult> ValidateAdditional(ValidationContext validationContext) =>
+        ConfigValidation.Check(AiConfig, nameof(AiConfig));
 }
 
 /// <summary>

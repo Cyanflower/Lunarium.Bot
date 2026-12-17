@@ -220,7 +220,7 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
                 return;
             }
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
             {
                 await RespondAsync(components: MessagePrefab.ConfigFail("当前配置中并无本服务器配置"), ephemeral: true);
                 return;
@@ -332,7 +332,7 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
             return ResolvedTicket.Fail(MessagePrefab.FunctionFail("解析服务器信息失败"));
         }
 
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
         {
             return ResolvedTicket.Fail(MessagePrefab.ConfigFail("当前配置中并无本服务器配置"));
         }
@@ -368,7 +368,7 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
     {
         return await RuleEngine.ValidateAsync(
             Context,
-            new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
+            new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
             new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
     }
 

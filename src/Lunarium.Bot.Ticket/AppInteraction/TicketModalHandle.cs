@@ -85,7 +85,7 @@ public sealed class TicketModalHandle : InteractionModuleBase<SocketInteractionC
                 await RespondAsync(components: MessagePrefab.FunctionFail("解析服务器信息失败"), ephemeral: true);
                 return;
             }
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
             {
                 track.Warning("AppInteraction: {Interaction} 当前配置中并无本服务器配置: GuildId={GuildId}, UserId={UserId}",
                     actionCustomId, guild.Id, Context.User.Id);

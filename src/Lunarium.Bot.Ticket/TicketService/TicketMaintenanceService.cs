@@ -109,7 +109,7 @@ public sealed class TicketMaintenanceService : BackgroundService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(ticket.GuildId, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(ticket.GuildId, out var config))
             {
                 _logger.Warning("对账跳过：工单所属服务器没有配置: {Ticket} GuildId={GuildId}", ticket, ticket.GuildId);
                 continue;
@@ -218,7 +218,7 @@ public sealed class TicketMaintenanceService : BackgroundService
             }
 
             // 分组校验依赖服务器配置；配置缺失时只保留工单 + 频道名校验
-            if (_configLoader.Value.DeployGuildConfig.TryGetValue(entry.GuildId, out var config)
+            if (_configLoader.Value.GuildConfigs.TryGetValue(entry.GuildId, out var config)
                 && channel.CategoryId != config.TicketCategory)
             {
                 Drop(entry, $"频道分组不符（期望 {config.TicketCategory}，实际 {channel.CategoryId?.ToString() ?? "无分组"}）");
@@ -302,7 +302,7 @@ public sealed class TicketMaintenanceService : BackgroundService
 
             try
             {
-                if (!_configLoader.Value.DeployGuildConfig.TryGetValue(ticket.GuildId, out var config))
+                if (!_configLoader.Value.GuildConfigs.TryGetValue(ticket.GuildId, out var config))
                 {
                     _logger.Warning("自动通过跳过：服务器没有配置: {Ticket} GuildId={GuildId}", ticket, ticket.GuildId);
                     continue;
@@ -343,7 +343,7 @@ public sealed class TicketMaintenanceService : BackgroundService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(ticket.GuildId, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(ticket.GuildId, out var config))
             {
                 continue;
             }

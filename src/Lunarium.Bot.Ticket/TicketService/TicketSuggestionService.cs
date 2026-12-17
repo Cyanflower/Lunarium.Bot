@@ -1,4 +1,5 @@
 using Lunarium.Bot.AI;
+using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Logging;
 
@@ -7,34 +8,43 @@ namespace Lunarium.Bot.Ticket.TicketService;
 /// <summary>
 /// 用 LLM 为待审核工单生成"通过 / 拒绝"建议。
 /// <para>
-/// 本服务<b>永不抛出业务异常</b>：未配置 Key、超时、限流、返回格式异常都降级为 <see langword="null"/>，
+/// 本服务<b>永不抛出业务异常</b>：配置关闭、未配置 Key、超时、限流、返回格式异常都降级为 <see langword="null"/>，
 /// 由审核卡片显示"未启用或生成失败"，绝不让 AI 故障阻断建单。
 /// </para>
 /// </summary>
 public sealed class TicketSuggestionService
 {
-    /// <summary>单次建议的超时上限。审核卡片最多等这么久，超过就按"无建议"发送。</summary>
-    private static readonly TimeSpan SuggestTimeout = TimeSpan.FromSeconds(30);
-
     private readonly ILogger _logger;
+    private readonly ConfigLoader<TicketConfig> _configLoader;
     private readonly IAiClient _ai;
 
-    public TicketSuggestionService(ILogger logger, IAiClient ai)
+    public TicketSuggestionService(
+        ILogger logger,
+        ConfigLoader<TicketConfig> configLoader,
+        IAiClient ai)
     {
         _logger = logger.ForContext("TicketService.TicketSuggestionService");
+        _configLoader = configLoader;
         _ai = ai;
     }
 
-    /// <summary>是否已配置可用的 API Key；未配置时调用方应直接跳过。</summary>
-    public bool IsAvailable => _ai.IsAvailable;
+    /// <summary>AI 建议开关已启用且已配置可用 API Key；未启用时调用方应直接跳过。</summary>
+    public bool IsAvailable => _configLoader.Value.AiConfig.Enabled && _ai.IsAvailable;
 
     /// <summary>为一张待审核工单生成建议；失败返回 <see langword="null"/>。</summary>
     public async Task<LLMSuggestion?> SuggestAsync(TicketData ticket, CancellationToken cancellationToken = default)
     {
+        var aiConfig = _configLoader.Value.AiConfig;
+        if (!aiConfig.Enabled)
+        {
+            return null;
+        }
+
         if (!_ai.IsAvailable)
         {
-            _logger.Warning("LLM 未配置 API Key，跳过建议生成: {Ticket}（环境变量 {Variable} 不存在，AiOptions.ApiKey 为空，且未在运行期设置）",
-                ticket, "DEEPSEEK_API_KEY");
+            _logger.Warning(
+                "LLM 未配置 API Key，跳过建议生成: {Ticket}（ApiKeyFile 不可读、环境变量 {Variable} 不存在且未在运行期设置）",
+                ticket, aiConfig.ApiKeyEnvironmentVariable);
             return null;
         }
 
@@ -43,12 +53,13 @@ public sealed class TicketSuggestionService
             // 指令恒定 → 命中 DeepSeek 前缀缓存
             Instructions = LLMSuggestion.FormatStructPrompt,
             Input = BuildInput(ticket),
-            Effort = AiReasoningEffort.None,
+            Effort = aiConfig.ParseReasoningEffort(),
             Temperature = 0.2,
         };
 
+        var suggestTimeout = TimeSpan.FromSeconds(aiConfig.RequestTimeoutSeconds);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(SuggestTimeout);
+        timeoutCts.CancelAfter(suggestTimeout);
 
         try
         {
@@ -68,7 +79,7 @@ public sealed class TicketSuggestionService
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.Warning("LLM 建议生成超时（{Timeout} 秒）: {Ticket}", SuggestTimeout.TotalSeconds, ticket);
+            _logger.Warning("LLM 建议生成超时（{Timeout} 秒）: {Ticket}", suggestTimeout.TotalSeconds, ticket);
             return null;
         }
         catch (AiException ex)

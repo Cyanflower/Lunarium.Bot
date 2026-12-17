@@ -317,8 +317,8 @@ public sealed class ConfigEditorHandle : InteractionModuleBase<SocketInteraction
 
         var errors = _configLoader.TryUpdate(root =>
         {
-            root.DeployGuildConfig ??= new();
-            root.DeployGuildConfig[guildId] = newConfig;
+            root.GuildConfigs ??= new();
+            root.GuildConfigs[guildId] = newConfig;
         });
 
         if (errors.Count > 0)

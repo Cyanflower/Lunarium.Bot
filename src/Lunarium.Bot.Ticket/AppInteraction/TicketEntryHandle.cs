@@ -80,7 +80,7 @@ public sealed class TicketEntryHandle : InteractionModuleBase<SocketInteractionC
                 return;
             }
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
             {
                 track.Warning("AppInteraction: {Interaction} 当前配置中并无本服务器配置: GuildId={GuildId}, UserId={UserId}",
                     actionCustomId, guild.Id, Context.User.Id);
@@ -90,8 +90,8 @@ public sealed class TicketEntryHandle : InteractionModuleBase<SocketInteractionC
 
             var validationResult = await RuleEngine.ValidateAsync(
                 Context,
-                new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
-                new BaseRuleSet.RequireRole(_configLoader.Value.DeployGuildConfig[guild.Id].AllowTicketRoleIds.ToHashSet()));
+                new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
+                new BaseRuleSet.RequireRole(config.AllowTicketRoleIds.ToHashSet()));
 
             if (validationResult is not null)
             {

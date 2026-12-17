@@ -218,7 +218,7 @@ public sealed class TicketAuditHandle : InteractionModuleBase<SocketInteractionC
             return ResolvedTicket.Fail(MessagePrefab.FunctionFail("解析服务器信息失败"));
         }
 
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var config))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
         {
             return ResolvedTicket.Fail(MessagePrefab.ConfigFail("当前配置中并无本服务器配置"));
         }
@@ -235,7 +235,7 @@ public sealed class TicketAuditHandle : InteractionModuleBase<SocketInteractionC
 
         var validation = await RuleEngine.ValidateAsync(
             Context,
-            new BaseRuleSet.MaintainerBypass(MaintainerIds.Build(_configLoader.Value.DeployerConfig.DeployerIds, _configLoader.Value.DeployerConfig.MaintainerId)),
+            new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
             new BaseRuleSet.RequireAdminRole(config.AllowManageTicketAdminRoleIds.ToHashSet()));
 
         return validation is not null
