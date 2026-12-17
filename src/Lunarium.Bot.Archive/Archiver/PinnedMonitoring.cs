@@ -561,7 +561,7 @@ public sealed class PinnedMonitoring : IAsyncDisposable
     }
 
     private ulong GetStaffChannelId(ulong guildId)
-        => _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var config)
+        => _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var config)
             ? config.StaffChannelId
             : 0;
 

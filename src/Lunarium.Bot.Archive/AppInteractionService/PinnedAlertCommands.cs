@@ -61,7 +61,7 @@ public sealed class PinnedAlertCommands : InteractionModuleBase<SocketInteractio
                 return;
             }
 
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
             {
                 await RespondAsync(components: MessagePrefab.ConfigFail("当前配置中已没有该服务器"), ephemeral: true);
                 return;
@@ -81,9 +81,7 @@ public sealed class PinnedAlertCommands : InteractionModuleBase<SocketInteractio
                     return;
             }
 
-            var bypassIds = MaintainerIds.Build(
-                _configLoader.Value.DeployerConfig.DeployerIds,
-                _configLoader.Value.DeployerConfig.MaintainerId);
+            var bypassIds = _configLoader.Value.DeployerConfig.GetMaintainerIds();
 
             var failure = await RuleEngine.ValidateAsync(
                 Context,

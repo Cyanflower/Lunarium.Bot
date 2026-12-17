@@ -817,7 +817,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
     }
 
     private bool IsGuildConfigured(ulong guildId)
-        => _configLoader.Value.DeployGuildConfig.ContainsKey(guildId);
+        => _configLoader.Value.GuildConfigs.ContainsKey(guildId);
 
     private PinnedConflict? CheckPinnedProtection(ulong guildId, RestThreadChannel thread)
     {

@@ -20,7 +20,7 @@ namespace Lunarium.Bot.Archive.Notifier;
 /// <summary>
 /// 归档状态报告：每轮归档为每个部署服务器维护一条状态消息。
 /// <para>
-/// 消息发往全局 <c>StatusChannelId</c>；消息 id 持久化在 <see cref="KeyValueStore"/>，
+/// 消息发往全局 <c>LogChannelId</c>；消息 id 持久化在 <see cref="KeyValueStore"/>，
 /// 重启后按账本<b>认领</b>既有消息并原地编辑，避免每轮/每次重启都新发一条。
 /// </para>
 /// </summary>
@@ -94,7 +94,7 @@ public sealed class NotifierManager : IAsyncDisposable
         CancellationToken cancellationToken = default,
         AllowedMentions? allowedMentions = null)
     {
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
         {
             _logger.Warning("服务器 {GuildId} 不在部署配置中，无法发送通知", guildId);
             return null;
@@ -121,7 +121,13 @@ public sealed class NotifierManager : IAsyncDisposable
 
     public async Task ToStatusChannel(MessageComponent message, CancellationToken cancellationToken = default)
     {
-        await ToChannel(message, _configLoader.Value.DeployerConfig.StatusChannelId, cancellationToken);
+        var channelId = _configLoader.Value.DeployerConfig.LogChannelId;
+        if (channelId == 0)
+        {
+            return;
+        }
+
+        await ToChannel(message, channelId, cancellationToken);
     }
     
     public async Task ToChannel(MessageComponent message, ulong channelId, CancellationToken cancellationToken = default)
@@ -222,7 +228,14 @@ public sealed class NotifierManager : IAsyncDisposable
 
     public async Task InitializeStatusChannelIfNeededAsync(CancellationToken cancellationToken)
     {
-        var channelId = _configLoader.Value.DeployerConfig.StatusChannelId;
+        var channelId = _configLoader.Value.DeployerConfig.LogChannelId;
+        if (channelId == 0)
+        {
+            _statusChannel = null;
+            _statusMessages.Clear();
+            return;
+        }
+
         if (_statusChannel is not null && _statusChannel.Id == channelId)
         {
             return;

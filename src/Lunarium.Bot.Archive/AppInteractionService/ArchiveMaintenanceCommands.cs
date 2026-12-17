@@ -60,7 +60,7 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
                 return;
             }
 
-            var isNew = !_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var existing);
+            var isNew = !_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var existing);
 
             // 管理频道优先：频道仅管理组可见，先用它挡一道；
             // 新建配置只能由部署者/维护者发起，已有配置看 StaffRoleIds
@@ -407,7 +407,7 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
 
         var errors = _configLoader.TryUpdate(root =>
         {
-            root.DeployGuildConfig[guildId] = newConfig;
+            root.GuildConfigs[guildId] = newConfig;
         });
 
         if (errors.Count > 0)
@@ -478,11 +478,8 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
         return true;
     }
 
-    private HashSet<ulong> BuildBypassSet()
-    {
-        var deployer = _configLoader.Value.DeployerConfig;
-        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
-    }
+    private HashSet<ulong> BuildBypassSet() =>
+        _configLoader.Value.DeployerConfig.GetMaintainerIds();
 
     /// <summary>
     /// 组件/模态回调的二次鉴权：管理频道 + 已有配置看角色，无配置时看部署者。
@@ -492,7 +489,7 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
     {
         var channelRules = StaffChannelGuard.RulesFor(_configLoader, guildId);
 
-        return _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig)
+        return _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig)
             ? await RuleEngine.ValidateAsync(
                 Context,
                 [.. channelRules, new BaseRuleSet.MaintainerBypass(BuildBypassSet()), new BaseRuleSet.RequireRole(guildConfig.StaffRoleIds.ToHashSet())])

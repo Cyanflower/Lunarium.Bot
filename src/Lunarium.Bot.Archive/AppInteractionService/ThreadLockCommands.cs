@@ -279,7 +279,7 @@ public sealed class ThreadLockCommands : InteractionModuleBase<SocketInteraction
     /// </summary>
     private async Task<GuildConfig?> ValidateAsync(SocketGuild guild)
     {
-        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var guildConfig))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var guildConfig))
         {
             await FollowupAsync(components: MessagePrefab.ConfigFail("当前服务器尚未配置归档"), ephemeral: true);
             return null;
@@ -323,11 +323,8 @@ public sealed class ThreadLockCommands : InteractionModuleBase<SocketInteraction
         await FollowupAsync(components: component, ephemeral: true);
     }
 
-    private HashSet<ulong> BuildBypassSet()
-    {
-        var deployer = _configLoader.Value.DeployerConfig;
-        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
-    }
+    private HashSet<ulong> BuildBypassSet() =>
+        _configLoader.Value.DeployerConfig.GetMaintainerIds();
 
     private async Task ReplyErrorAsync(string message)
     {

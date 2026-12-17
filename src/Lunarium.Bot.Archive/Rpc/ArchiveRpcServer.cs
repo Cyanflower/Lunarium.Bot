@@ -8,7 +8,6 @@ using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.LocalHttp;
 using Lunarium.Bot.Proto.Archive;
-using Lunarium.Common;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Rpc;
@@ -48,7 +47,8 @@ internal static class ArchiveHealthJson
 /// <c>Lunarium.Bot.Archive</c> 的内部 HTTP RPC 服务端（仅监听 <c>127.0.0.1</c>）。
 /// <para>
 /// 与斜杠命令共用 <see cref="ArchiveOperationService"/>，同一 <c>SequenceId</c> 在 10 分钟内幂等。
-/// 鉴权 Token 来自环境变量 <c>ARCHIVE_RPC_TOKEN</c>；未设置时按 <see cref="LocalHttpServer"/> 约定放行。
+/// 监听配置位于 <c>RpcConfig.Local</c>，鉴权 Token 按 <c>AuthTokenFile → AuthTokenEnvVar / ARCHIVE_RPC_TOKEN</c> 顺序解析；
+/// 未设置时按 <see cref="LocalHttpServer"/> 约定打 Warning 并放行。
 /// </para>
 /// </summary>
 public sealed class ArchiveRpcServer : IAsyncDisposable
@@ -78,17 +78,18 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         _logger = logger.ForContext("Rpc.Archive");
         _operationService = operationService;
 
-        var deployerConfig = configLoader.Value.DeployerConfig;
-        _enabled = deployerConfig.EnableRpcServer;
-        _port = deployerConfig.RpcPort;
+        var localRpc = configLoader.Value.RpcConfig?.Local;
+        _enabled = localRpc?.Enabled == true;
+        _port = localRpc?.Port ?? ArchiveConfig.DefaultRpcPort;
 
-        if (!_enabled)
+        if (!_enabled || localRpc is null)
         {
             return;
         }
 
-        // 未设置时传 null，LocalHttpServer.Start() 会按同一约定打 Warning 并跳过鉴权。
-        var token = EnvVar.Get("ARCHIVE_RPC_TOKEN")?.Value;
+        // 优先从 RpcConfig.Local.AuthTokenFile 读取，缺失时回落 AuthTokenEnvVar 或默认环境变量 ARCHIVE_RPC_TOKEN。
+        // 均未设置时传 null，LocalHttpServer.Start() 会按同一约定打 Warning 并跳过鉴权。
+        var token = localRpc.ResolveAuthToken(_logger, fallbackEnvVar: "ARCHIVE_RPC_TOKEN");
 
         _server = new LocalHttpServer(_logger, new LocalHttpServerOptions
         {
@@ -132,7 +133,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
     {
         if (_server is null)
         {
-            _logger.Info("内部 RPC 服务端未启用（DeployerConfig.EnableRpcServer = false）");
+            _logger.Info("内部 RPC 服务端未启用（RpcConfig.Local.Enabled = false）");
             return;
         }
 

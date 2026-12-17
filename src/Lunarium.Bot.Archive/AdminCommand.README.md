@@ -6,8 +6,8 @@
 
 权限：
 
-- 已有配置：`DeployerIds` / `MaintainerId` 绕过，其余用户需要拥有 `StaffRoleIds` 中的任一身份组。
-- 新建配置：仅 `DeployerIds` / `MaintainerId` 可操作。
+- 已有配置：`DeployerIds` / `PrimaryMaintainerId` 绕过，其余用户需要拥有 `StaffRoleIds` 中的任一身份组。
+- 新建配置：仅 `DeployerIds` / `PrimaryMaintainerId` 可操作。
 
 面板字段：
 
@@ -21,7 +21,7 @@
 
 重新设置全局归档间隔（5–1440 分钟），不填参数则恢复默认 10 分钟。
 
-权限：仅 `DeployerIds` / `MaintainerId`。
+权限：仅 `DeployerIds` / `PrimaryMaintainerId`。
 
 成功后立即调用 `ArchiverManager.UpdateInterval`，不需要重启。
 
@@ -58,7 +58,7 @@
 
 与 `/维护` 命令一致：
 
-- `DeployerIds` / `MaintainerId` 绕过后续规则。
+- `DeployerIds` / `PrimaryMaintainerId` 绕过后续规则。
 - 其余用户需要拥有当前服务器 `StaffRoleIds` 中的任一身份组。
 - 配置了 `StaffChannelId` 时，命令只能在管理频道内使用。
 
@@ -98,7 +98,7 @@
 
 与 `/优先归档` 完全一致：
 
-- `DeployerIds` / `MaintainerId` 绕过后续规则。
+- `DeployerIds` / `PrimaryMaintainerId` 绕过后续规则。
 - 其余用户需要拥有当前服务器 `StaffRoleIds` 中的任一身份组。
 - 配置了 `StaffChannelId` 时，命令只能在管理频道内使用。
 
@@ -108,18 +108,25 @@
 
 ### 配置
 
-在 `appsettings.json` 的 `DeployerConfig` 中配置：
+在 `appsettings.json` 的 `RpcConfig.Local` 中配置：
 
 ```json
 {
-  "EnableRpcServer": false,
-  "RpcPort": 52001
+  "RpcConfig": {
+    "Local": {
+      "Enabled": false,
+      "Host": "127.0.0.1",
+      "Port": 52002,
+      "AuthTokenFile": "/home/xxxx/.secret/Lunarium.Bot.Archive/ARCHIVE_RPC_AUTHTOKEN",
+      "AuthTokenEnvVar": "ARCHIVE_RPC_TOKEN"
+    }
+  }
 }
 ```
 
-- `EnableRpcServer`：默认 `false`。开启后服务端只监听 `127.0.0.1`，不对外网开放。
-- `RpcPort`：默认 `52001`，开启时必须位于 1024–65535。
-- 鉴权 Token 不写入配置文件，通过环境变量 `ARCHIVE_RPC_TOKEN` 提供；未设置时按 `LocalHttpServer` 约定跳过鉴权并记录 Warning（仅建议本机临时使用）。
+- `Enabled`：默认 `false`。开启后服务端仅监听环回地址（`127.0.0.1`），不对外网开放。
+- `Port`：默认 `52002`，开启时必须位于 1024–65535。
+- 鉴权 Token 不写入配置文件，按 `AuthTokenFile → AuthTokenEnvVar / ARCHIVE_RPC_TOKEN` 顺序解析；均未设置时按 `LocalHttpServer` 约定跳过鉴权并记录 Warning（仅建议本机临时使用）。
 
 ### 路由
 

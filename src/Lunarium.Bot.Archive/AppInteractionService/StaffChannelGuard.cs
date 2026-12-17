@@ -15,7 +15,7 @@ internal static class StaffChannelGuard
 {
     /// <summary>取本服务器的管理频道 Id；未配置返回 0。</summary>
     public static ulong GetChannelId(ConfigLoader<ArchiveConfig> configLoader, ulong guildId)
-        => configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var config) && config.StaffChannelId != 0
+        => configLoader.Value.GuildConfigs.TryGetValue(guildId, out var config) && config.StaffChannelId != 0
             ? config.StaffChannelId
             : 0;
 

@@ -92,7 +92,7 @@ public sealed class ArchiveBotService : IHostedService
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
             .AddCommandSynchronizer()
-            .AddHealthMonitor()
+            .AddHealthMonitor<ArchiveConfig>()
             .AddSessionManager()
             // ==== 存储与限流 ====
             .AddSingleton(provider => new KeyValueStore(
@@ -214,18 +214,18 @@ public sealed class ArchiveBotService : IHostedService
                 _isFirstTime = false;
 
                 // 首次登录：把已加载的斜杠命令同步到各部署服务器
-                await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(
-                    _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                var guildIds = _configLoader.Value.GuildConfigs.Keys.ToList();
+                await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(guildIds);
 
                 // 登录消息
                 await _notifier.SendLoginNotificationAsync(
-                    _configLoader.Value.DeployerConfig.StatusChannelId,
-                    _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                    _configLoader.Value.DeployerConfig.LogChannelId,
+                    guildIds);
             }
             else
             {
                 await _notifier.ReConnect(
-                    _configLoader.Value.DeployerConfig.MaintainerId,
+                    _configLoader.Value.DeployerConfig.PrimaryMaintainerId,
                     _healthMonitoring);
             }
 
@@ -243,8 +243,8 @@ public sealed class ArchiveBotService : IHostedService
         {
             await _commandSynchronizer.HandleMessageAsync(
                 message,
-                _configLoader.Value.DeployerConfig.MaintainerId,
-                _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                _configLoader.Value.DeployerConfig.GetMaintainerIds(),
+                _configLoader.Value.GuildConfigs.Keys.ToList());
         }
         catch (Exception ex)
         {

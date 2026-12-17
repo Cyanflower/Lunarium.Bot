@@ -74,7 +74,7 @@ public sealed class Archiver
     {
         await _notifier.InitializeStatusChannelIfNeededAsync(cancellationToken);
 
-        foreach ((ulong guildId, GuildConfig? guildConfig) in _configLoader.Value.DeployGuildConfig)
+        foreach ((ulong guildId, GuildConfig? guildConfig) in _configLoader.Value.GuildConfigs)
         {
             cancellationToken.ThrowIfCancellationRequested();
 

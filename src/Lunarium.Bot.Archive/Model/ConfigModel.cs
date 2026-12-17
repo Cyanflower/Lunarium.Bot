@@ -1,59 +1,40 @@
 using System.ComponentModel.DataAnnotations;
 
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.LocalHttp;
 
 namespace Lunarium.Bot.Archive.Model;
 
 /// <summary>
 /// Archive 机器人的完整配置（对应 <c>appsettings.json</c>）。
 /// <para>
-/// 字段规则直接写在模型上：简单规则用特性（如 <see cref="SnowflakeIdAttribute"/>），
-/// 条件/跨字段规则写在各类的 <see cref="IValidatableObject.Validate"/> 里。
-/// 嵌套配置由容器类显式调用 <see cref="ConfigValidation.Check"/> 递归校验。
+/// 公共节（<c>DeployerConfig</c> / <c>HealthConfig</c> / <c>RpcConfig</c> / <c>GuildConfigs</c>）继承自
+/// <see cref="BotConfig{TGuildConfig}"/>；本机 HTTP RPC 监听配置位于 <c>RpcConfig.Local</c>（默认端口 <c>52002</c>）。
 /// </para>
 /// </summary>
-public sealed class ArchiveConfig : IValidatableObject
+public sealed class ArchiveConfig : BotConfig<GuildConfig>
 {
-    /// <summary>部署者配置（运维层面，全局唯一）。</summary>
-    public DeployerConfig DeployerConfig { get; set; } = new();
-
-    /// <summary>
-    /// 部署服务器配置。键为服务器ID，值为该服务器的归档配置。
-    /// </summary>
-    public Dictionary<ulong, GuildConfig> DeployGuildConfig { get; set; } = new();
+    /// <summary>内部 HTTP RPC 服务端默认监听端口（52001 在生产服务器为数据库端口）。</summary>
+    public const int DefaultRpcPort = 52002;
 
     /// <summary>归档任务的执行间隔（分钟）。</summary>
     public int IntervalMin { get; set; } = ArchiveConfigLimits.DefaultIntervalMin;
 
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    public ArchiveConfig()
     {
-        foreach (var result in ConfigValidation.Check(DeployerConfig, nameof(DeployerConfig)))
+        RpcConfig = new RpcConfig
         {
-            yield return result;
-        }
-
-        if (DeployGuildConfig is null)
-        {
-            yield return new ValidationResult("不能为空", [nameof(DeployGuildConfig)]);
-        }
-        else
-        {
-            foreach (var (guildId, guildConfig) in DeployGuildConfig)
+            Local = new LocalRpcServerConfig
             {
-                if (guildId == 0)
-                {
-                    yield return new ValidationResult("中存在为 0 的服务器ID", [nameof(DeployGuildConfig)]);
-                }
+                Enabled = false,
+                Host = "127.0.0.1",
+                Port = DefaultRpcPort,
+            },
+        };
+    }
 
-                foreach (var result in ConfigValidation.Check(
-                             guildConfig,
-                             $"{nameof(DeployGuildConfig)}[{guildId}]"))
-                {
-                    yield return result;
-                }
-            }
-        }
-
+    protected override IEnumerable<ValidationResult> ValidateAdditional(ValidationContext validationContext)
+    {
         if (!ArchiveConfigLimits.IsValidInterval(IntervalMin))
         {
             yield return new ValidationResult(
@@ -140,62 +121,6 @@ public sealed class GuildConfig : IValidatableObject
                      nameof(StaffRoleIds)))
         {
             yield return result;
-        }
-    }
-}
-
-/// <summary>
-/// 部署者鉴权配置（全局唯一，不区分服务器——部署者身份是运维层面的，与具体服务器无关）。
-/// </summary>
-public sealed class DeployerConfig : IValidatableObject
-{
-    /// <summary>
-    /// 部署者用户ID。默认拥有跨服务器的管理权限（鉴权时作为 <c>MaintainerBypass</c> 使用）。
-    /// </summary>
-    public List<ulong> DeployerIds { get; set; } = new();
-
-    /// <summary>维护者用户ID（与部署者一同拥有维护侧鉴权，并用于 @ 提及/私信）。</summary>
-    [SnowflakeId]
-    public ulong MaintainerId { get; set; }
-
-    /// <summary>状态/通知频道ID（上线、重连、归档报告等运行状态消息的发送目标）。</summary>
-    [SnowflakeId]
-    public ulong StatusChannelId { get; set; }
-
-    /// <summary>
-    /// 是否允许通过 Discord 交互（斜杠命令/按钮）修改本配置文件。
-    /// <para>
-    /// 默认 <c>false</c>：配置以手工编辑为准，运行期交互不写回文件。
-    /// 开启后交互修改走 <see cref="ConfigLoader{T}.TryUpdate"/>（校验通过才原子写回），
-    /// 但这也意味着任何能触发这些交互的用户都能改变 Bot 行为，请确保调用侧已做部署者鉴权。
-    /// </para>
-    /// </summary>
-    public bool AllowModifyByInteraction { get; set; }
-
-    /// <summary>
-    /// 是否启动内部 HTTP RPC 服务端（仅监听 <c>127.0.0.1</c>）。
-    /// <para>
-    /// 默认 <c>false</c>，兼容已有配置文件。鉴权 Token 不写入配置，
-    /// 由 <c>ArchiveRpcServer</c> 从环境变量 <c>ARCHIVE_RPC_TOKEN</c> 读取。
-    /// </para>
-    /// </summary>
-    public bool EnableRpcServer { get; set; }
-
-    /// <summary>内部 HTTP RPC 服务端监听端口，默认 52001。</summary>
-    public int RpcPort { get; set; } = 52001;
-
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
-    {
-        foreach (var result in ConfigValidation.CheckIdList(DeployerIds, nameof(DeployerIds)))
-        {
-            yield return result;
-        }
-
-        if (EnableRpcServer && RpcPort is < 1024 or > 65535)
-        {
-            yield return new ValidationResult(
-                $"必须在 1024 到 65535 之间，当前值为 {RpcPort}",
-                [nameof(RpcPort)]);
         }
     }
 }
