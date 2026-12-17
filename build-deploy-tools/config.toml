@@ -36,3 +36,9 @@ service = "lunariumbot-archive"
 host = "BotCenterVPS"
 csproj = "src/Lunarium.Bot.DataCenter/Lunarium.Bot.DataCenter.csproj"
 service = "lunariumbot-datacenter"
+
+[projects.Moderation]
+host = "BotCenterVPS"
+csproj = "src/Lunarium.Bot.Moderation/Lunarium.Bot.Moderation.csproj"
+service = "lunariumbot-moderation"
+restart_timeout = 180
