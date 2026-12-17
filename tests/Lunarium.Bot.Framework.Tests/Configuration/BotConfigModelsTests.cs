@@ -158,4 +158,60 @@ public sealed class BotConfigModelsTests
             }
         }
     }
+
+    [Fact]
+    public void SecretFileReader_TryWriteFileAndTryReadFile_WritesAtomic0600AndValidatesInputs()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"lunarium-secret-write-{Guid.NewGuid():N}");
+        var nestedPath = Path.Combine(dir, "nested", "DEEPSEEK_API_KEY");
+
+        try
+        {
+            // 1. 校验非法输入
+            Assert.False(SecretFileReader.TryWriteFile(null, "sk-abc", out var noPathErr));
+            Assert.Contains("未配置", noPathErr);
+
+            Assert.False(SecretFileReader.TryWriteFile(nestedPath, "   ", out var emptyErr));
+            Assert.Contains("不能为空", emptyErr);
+
+            Assert.False(SecretFileReader.TryWriteFile(nestedPath, "sk-line1\nsk-line2", out var multiLineErr));
+            Assert.Contains("换行符", multiLineErr);
+
+            Assert.False(SecretFileReader.TryWriteFile(nestedPath, new string('x', SecretFileReader.MaxSecretBytes + 1), out var tooLongErr));
+            Assert.Contains("超过上限", tooLongErr);
+
+            // 2. 自动建父目录并原子写入，无 BOM 且 Trim 首尾空白
+            Assert.True(SecretFileReader.TryWriteFile(nestedPath, "  sk-initial-key  ", out var writeErr));
+            Assert.Equal(string.Empty, writeErr);
+
+            var rawBytes = File.ReadAllBytes(nestedPath);
+            Assert.False(rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF);
+            Assert.True(SecretFileReader.TryReadFile(nestedPath, out var readBack, out var readErr));
+            Assert.Equal("sk-initial-key", readBack);
+            Assert.Equal(string.Empty, readErr);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                var mode = File.GetUnixFileMode(nestedPath);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
+            }
+
+            // 3. 再次覆写新值并确保无残留临时文件
+            Assert.True(SecretFileReader.TryWriteFile(nestedPath, "sk-rotated-key-2026", out _));
+            Assert.True(SecretFileReader.TryReadFile(nestedPath, out var rotated, out _));
+            Assert.Equal("sk-rotated-key-2026", rotated);
+            Assert.Single(Directory.GetFiles(Path.GetDirectoryName(nestedPath)!));
+
+            // 4. TryReadFile 缺失诊断
+            Assert.False(SecretFileReader.TryReadFile(Path.Combine(dir, "missing"), out _, out var missingErr));
+            Assert.Contains("不存在", missingErr);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
 }
