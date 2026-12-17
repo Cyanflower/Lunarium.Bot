@@ -12,6 +12,7 @@ public sealed class ArchiveE2EFixture : IAsyncLifetime
 
     internal ulong ForumChannelId { get; private set; }
     internal ulong StaffChannelId { get; private set; }
+    internal ulong AuditLogChannelId { get; private set; }
     internal ulong BotUserId { get; private set; }
     internal ulong AgentUserId => Agent.UserId;
     internal string RunId { get; private set; } = string.Empty;
@@ -28,10 +29,11 @@ public sealed class ArchiveE2EFixture : IAsyncLifetime
             var channels = await Agent.CreateRunChannelsAsync(Environment.SandboxCategoryId, RunId);
             ForumChannelId = channels.Forum.Id;
             StaffChannelId = channels.Staff.Id;
+            AuditLogChannelId = channels.AuditLog.Id;
 
             RunDirectory = new RunDirectory(Environment.RepoRoot);
             var ownerId = Agent.OwnerId != 0 ? Agent.OwnerId : Agent.UserId;
-            Bot = new ArchiveProcess(Environment, RunDirectory, StaffChannelId, ownerId);
+            Bot = new ArchiveProcess(Environment, RunDirectory, StaffChannelId, AuditLogChannelId, ownerId);
             await Bot.StartAsync();
 
             Rpc = new ArchiveRpcClient(Bot.RpcPort, Bot.RpcToken);
@@ -107,6 +109,11 @@ public sealed class ArchiveE2EFixture : IAsyncLifetime
                 if (ForumChannelId != 0)
                 {
                     await Agent.TryDeleteChannelAsync(ForumChannelId);
+                }
+
+                if (AuditLogChannelId != 0)
+                {
+                    await Agent.TryDeleteChannelAsync(AuditLogChannelId);
                 }
 
                 if (StaffChannelId != 0)

@@ -78,7 +78,7 @@ public sealed class ArchiveRpcE2ETests
         try
         {
             var request = NewAddRequest(thread.Id, NewSequenceId("priority"));
-            var baseline = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.StaffChannelId);
+            var baseline = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.AuditLogChannelId);
 
             var response = await _fixture.Rpc.PostAsync(
                 ArchiveProtoRoutes.PriorityAdd,
@@ -97,13 +97,13 @@ public sealed class ArchiveRpcE2ETests
             Assert.True(state.IsArchived);
 
             await _fixture.Agent.WaitForNewMessageAsync(
-                _fixture.StaffChannelId,
+                _fixture.AuditLogChannelId,
                 baseline,
                 _fixture.BotUserId,
                 message => DiscordAgent.MessageReferencesThread(message, thread),
                 TimeSpan.FromSeconds(15));
 
-            var latestAfterFirst = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.StaffChannelId);
+            var latestAfterFirst = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.AuditLogChannelId);
             var duplicate = await _fixture.Rpc.PostAsync(
                 ArchiveProtoRoutes.PriorityAdd,
                 request,
@@ -112,7 +112,7 @@ public sealed class ArchiveRpcE2ETests
 
             Assert.True(duplicate.IsSuccess, duplicate.ErrorMessage);
             await Task.Delay(500);
-            var messagesAfterDuplicate = await _fixture.Agent.GetMessagesAsync(_fixture.StaffChannelId, 50);
+            var messagesAfterDuplicate = await _fixture.Agent.GetMessagesAsync(_fixture.AuditLogChannelId, 50);
             Assert.DoesNotContain(
                 messagesAfterDuplicate.Where(message => message.Id > latestAfterFirst),
                 message => DiscordAgent.MessageReferencesThread(message, thread));
@@ -147,7 +147,7 @@ public sealed class ArchiveRpcE2ETests
         var thread = await _fixture.CreateThreadAsync("lock");
         try
         {
-            var lockBaseline = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.StaffChannelId);
+            var lockBaseline = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.AuditLogChannelId);
             var lockResponse = await _fixture.Rpc.PostAsync(
                 ArchiveProtoRoutes.ThreadLock,
                 NewLockRequest(thread.Id, NewSequenceId("lock")),
@@ -166,13 +166,13 @@ public sealed class ArchiveRpcE2ETests
             Assert.True(lockedState.IsArchived);
 
             await _fixture.Agent.WaitForNewMessageAsync(
-                _fixture.StaffChannelId,
+                _fixture.AuditLogChannelId,
                 lockBaseline,
                 _fixture.BotUserId,
                 message => DiscordAgent.MessageReferencesThread(message, thread),
                 TimeSpan.FromSeconds(15));
 
-            var unlockBaseline = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.StaffChannelId);
+            var unlockBaseline = await _fixture.Agent.GetLatestMessageIdAsync(_fixture.AuditLogChannelId);
             var unlockResponse = await _fixture.Rpc.PostAsync(
                 ArchiveProtoRoutes.ThreadUnlock,
                 NewUnlockRequest(thread.Id, NewSequenceId("unlock")),
@@ -190,7 +190,7 @@ public sealed class ArchiveRpcE2ETests
             Assert.True(unlockedState.IsArchived);
 
             await _fixture.Agent.WaitForNewMessageAsync(
-                _fixture.StaffChannelId,
+                _fixture.AuditLogChannelId,
                 unlockBaseline,
                 _fixture.BotUserId,
                 message => DiscordAgent.MessageReferencesThread(message, thread),

@@ -31,19 +31,22 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
     private readonly SessionManager _sessionManager;
     private readonly ArchiverManager _archiverManager;
     private readonly PinnedMonitoring _pinnedMonitoring;
+    private readonly NotifierManager _notifierManager;
 
     public ArchiveMaintenanceCommands(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         SessionManager sessionManager,
         ArchiverManager archiverManager,
-        PinnedMonitoring pinnedMonitoring)
+        PinnedMonitoring pinnedMonitoring,
+        NotifierManager notifierManager)
     {
         _logger = logger.ForContext("AppInteraction.ArchiveMaintenance");
         _configLoader = configLoader;
         _sessionManager = sessionManager;
         _archiverManager = archiverManager;
         _pinnedMonitoring = pinnedMonitoring;
+        _notifierManager = notifierManager;
     }
 
     [SlashCommand(EditConfigCommand, "添加或修改 Bot 在本服务器的归档配置")]
@@ -353,6 +356,7 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
 
             var pinnedChannels = ParseIds(data, "pinnedChannels");
             var staffChannel = ParseIds(data, "staffChannel").FirstOrDefault();
+            var auditLogChannel = ParseIds(data, "auditLogChannel").FirstOrDefault();
             var staffRoles = ParseIds(data, "staffRoles");
 
             if (pinnedChannels.Count > 0 && staffChannel == 0)
@@ -366,11 +370,12 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
             session.SetArchiveLimit(archiveLimit);
             session.SetPinnedMonitoringChannels(pinnedChannels);
             session.SetStaffChannel(staffChannel);
+            session.SetAuditLogChannel(auditLogChannel);
             session.SetStaffRoles(staffRoles);
 
-            track.Info("归档配置模态窗已更新: GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}, Limit={Limit}, PinnedCount={PinnedCount}, StaffChannel={StaffChannel}, StaffCount={StaffCount}",
+            track.Info("归档配置模态窗已更新: GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}, Limit={Limit}, PinnedCount={PinnedCount}, StaffChannel={StaffChannel}, AuditLogChannel={AuditLogChannel}, StaffCount={StaffCount}",
                 session.Context.Guild.Id, Context.User.Id, session.SessionId,
-                archiveLimit, pinnedChannels.Count, staffChannel, staffRoles.Count);
+                archiveLimit, pinnedChannels.Count, staffChannel, auditLogChannel, staffRoles.Count);
 
             await modal.UpdateAsync(message => message.Components = session.Render());
         }
@@ -403,6 +408,9 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
             return;
         }
 
+        var oldConfig = _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var existingConfig)
+            ? existingConfig.GetDeepCopy()
+            : null;
         var newConfig = session.BuildConfig();
 
         var errors = _configLoader.TryUpdate(root =>
@@ -427,8 +435,93 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
         track.Info("归档配置应用成功: GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
             guildId, Context.User.Id, session.SessionId);
 
+        await SendConfigAuditCardAsync(track, guildId, Context.User.Id, oldConfig, newConfig);
+
         await component.UpdateAsync(message => message.Components = session.Render());
     }
+
+    private async Task SendConfigAuditCardAsync(
+        TrackScope track,
+        ulong guildId,
+        ulong actorId,
+        GuildConfig? oldConfig,
+        GuildConfig newConfig)
+    {
+        var changes = BuildConfigChanges(oldConfig, newConfig);
+        if (changes.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var message = await _notifierManager.ToAuditLogChannel(
+                NotifierComponent.ArchiveConfigUpdated(guildId, actorId, created: oldConfig is null, changes),
+                guildId,
+                CancellationToken.None,
+                AllowedMentions.None);
+
+            if (message is null)
+            {
+                track.Warning("归档配置审计卡片未发送: GuildId={GuildId}, UserId={UserId}", guildId, actorId);
+            }
+        }
+        catch (Exception ex)
+        {
+            track.Error(ex, "发送归档配置审计卡片失败: GuildId={GuildId}, UserId={UserId}", guildId, actorId);
+        }
+    }
+
+    private static List<string> BuildConfigChanges(GuildConfig? oldConfig, GuildConfig newConfig)
+    {
+        var changes = new List<string>();
+
+        if (oldConfig is null)
+        {
+            changes.Add($"活跃线程上限: {newConfig.ArchiveLimit}");
+            changes.Add($"置顶监控频道: {FormatPinnedChannels(newConfig.PinnedMonitoringChannelIds)}");
+            changes.Add($"管理频道: {FormatChannel(newConfig.StaffChannelId)}");
+            changes.Add($"审计日志频道: {FormatChannel(newConfig.AuditLogChannelId)}");
+            changes.Add($"归档管理身份组: {FormatRoles(newConfig.StaffRoleIds)}");
+            return changes;
+        }
+
+        if (oldConfig.ArchiveLimit != newConfig.ArchiveLimit)
+        {
+            changes.Add($"活跃线程上限: {oldConfig.ArchiveLimit} → {newConfig.ArchiveLimit}");
+        }
+
+        if (!oldConfig.PinnedMonitoringChannelIds.ToHashSet().SetEquals(newConfig.PinnedMonitoringChannelIds))
+        {
+            changes.Add($"置顶监控频道: {FormatPinnedChannels(oldConfig.PinnedMonitoringChannelIds)} → {FormatPinnedChannels(newConfig.PinnedMonitoringChannelIds)}");
+        }
+
+        if (oldConfig.StaffChannelId != newConfig.StaffChannelId)
+        {
+            changes.Add($"管理频道: {FormatChannel(oldConfig.StaffChannelId)} → {FormatChannel(newConfig.StaffChannelId)}");
+        }
+
+        if (oldConfig.AuditLogChannelId != newConfig.AuditLogChannelId)
+        {
+            changes.Add($"审计日志频道: {FormatChannel(oldConfig.AuditLogChannelId)} → {FormatChannel(newConfig.AuditLogChannelId)}");
+        }
+
+        if (!oldConfig.StaffRoleIds.ToHashSet().SetEquals(newConfig.StaffRoleIds))
+        {
+            changes.Add($"归档管理身份组: {FormatRoles(oldConfig.StaffRoleIds)} → {FormatRoles(newConfig.StaffRoleIds)}");
+        }
+
+        return changes;
+    }
+
+    private static string FormatPinnedChannels(IReadOnlyCollection<ulong> ids)
+        => ids.Count == 0 ? "全部父频道" : ids.JoinChannelMentions(", ");
+
+    private static string FormatRoles(IReadOnlyCollection<ulong> ids)
+        => ids.Count == 0 ? "未设置（仅部署者/维护者）" : ids.JoinRoleMentions(", ");
+
+    private static string FormatChannel(ulong id)
+        => id == 0 ? "未设置" : id.ToChannelMention();
 
     private bool TryGetSession(
         TrackScope track,
@@ -532,6 +625,16 @@ public sealed class ArchiveMaintenanceCommands : InteractionModuleBase<SocketInt
                 channelTypes: [ChannelType.Text, ChannelType.News],
                 defaultValues: ToChannelDefaults(config.StaffChannelId),
                 description: "置顶告警发到这里；维护命令与按钮也限定在本频道；不选 = 告警静默")
+            .AddSelectMenu(
+                label: "审计日志频道",
+                customId: "auditLogChannel",
+                minValues: 0,
+                maxValues: 1,
+                required: false,
+                type: ComponentType.ChannelSelect,
+                channelTypes: [ChannelType.Text, ChannelType.News],
+                defaultValues: ToChannelDefaults(config.AuditLogChannelId),
+                description: "优先归档/锁帖等审计卡片发到这里；不选 = 回退到管理频道")
             .AddSelectMenu(
                 label: "归档管理身份组",
                 customId: "staffRoles",

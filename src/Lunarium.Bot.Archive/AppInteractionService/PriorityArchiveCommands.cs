@@ -150,9 +150,9 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
                 summary.AppendLine("- 该帖当前已归档，到期前若重新活跃将被优先归档");
             }
 
-            if (guildConfig.StaffChannelId == 0 || !result.AuditCardSent)
+            if (guildConfig.ResolveAuditChannelId() == 0 || !result.AuditCardSent)
             {
-                summary.AppendLine("⚠️ 未配置管理频道（或发送失败），未发送审计卡片");
+                summary.AppendLine("⚠️ 未配置审计日志频道（或发送失败），未发送审计卡片");
             }
 
             track.Info("{Command} 优先归档已保存: GuildId={GuildId}, ThreadId={ThreadId}, UserId={UserId}, Updated={Updated}, ExpireAt={ExpireAt}",
@@ -229,9 +229,9 @@ public sealed class PriorityArchiveCommands : InteractionModuleBase<SocketIntera
             summary.AppendLine($"- 帖子: <#{entry.ThreadId}>");
             summary.AppendLine("- 该操作仅移除优先归档记录，不会解除帖子当前的归档状态");
 
-            if (guildConfig.StaffChannelId == 0 || !result.AuditCardSent)
+            if (guildConfig.ResolveAuditChannelId() == 0 || !result.AuditCardSent)
             {
-                summary.AppendLine("⚠️ 未配置管理频道（或发送失败），未发送审计卡片");
+                summary.AppendLine("⚠️ 未配置审计日志频道（或发送失败），未发送审计卡片");
             }
 
             track.Info("{Command} 优先归档已移除: GuildId={GuildId}, ThreadId={ThreadId}, UserId={UserId}",

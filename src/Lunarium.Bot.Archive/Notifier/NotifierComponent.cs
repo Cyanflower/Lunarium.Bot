@@ -295,6 +295,78 @@ public static class NotifierComponent
         }).Build();
     }
 
+    /// <summary>置顶告警按钮操作审计卡片（仅人工操作）。</summary>
+    public static MessageComponent PinnedAlertDecisionAudit(
+        ulong guildId,
+        ulong channelId,
+        PinnedAlertKind kind,
+        ulong threadId,
+        ulong previousThreadId,
+        ulong actorId,
+        PinnedDecision decision,
+        string detail)
+    {
+        var actor = FormatUser(actorId, "系统/未知");
+        var action = decision switch
+        {
+            PinnedDecision.Restored => kind == PinnedAlertKind.Updated ? "恢复旧置顶" : "恢复置顶",
+            PinnedDecision.Discarded => kind == PinnedAlertKind.Updated ? "保持新置顶" : "忽略告警",
+            PinnedDecision.TimedOut => "到期自动处理",
+            _ => "处理告警"
+        };
+        var target = kind == PinnedAlertKind.Updated
+            ? $"- 新置顶帖: <#{threadId}>\n- 旧置顶帖: <#{previousThreadId}>"
+            : $"- 帖子: <#{threadId}>";
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("置顶监控");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### 置顶告警操作
+            - 操作人: {actor}
+            - 父频道: <#{channelId}>
+            - 告警类型: {KindText(kind)}
+            {target}
+            - 操作: {action}
+            - 结果: {Flatten(detail, 200)}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {guildId}");
+        }).Build();
+    }
+
+    /// <summary>归档配置创建/更新审计卡片（仅人工应用配置）。</summary>
+    public static MessageComponent ArchiveConfigUpdated(
+        ulong guildId,
+        ulong actorId,
+        bool created,
+        IReadOnlyList<string> changes)
+    {
+        var actor = FormatUser(actorId, "系统/未知");
+        var lines = new StringBuilder();
+        foreach (var change in changes)
+        {
+            lines.AppendLine($"- {change}");
+        }
+
+        var body = lines.Length == 0 ? "- （无字段变更）" : lines.ToString().TrimEnd();
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithTextDisplay("归档配置");
+            container.WithSeparator();
+            container.WithTextDisplay($"""
+            ### {(created ? "已创建归档配置" : "已更新归档配置")}
+            - 操作人: {actor}
+            - 修改项:
+            {body}
+            """);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 服务器: {guildId}");
+        }).Build();
+    }
+
     /// <summary>锁帖新增/更新审计卡片。</summary>
     public static MessageComponent ThreadLocked(ulong guildId, ThreadLockEntry entry, bool updated)
     {

@@ -288,7 +288,44 @@ public sealed class PinnedMonitoring : IAsyncDisposable
             alert.ActorId = actorId;
         }
 
-        return await ExecuteDecisionAsync(alert, cancellationToken);
+        var result = await ExecuteDecisionAsync(alert, cancellationToken);
+
+        if (result.Success)
+        {
+            await SendDecisionAuditAsync(alert, decision, actorId, result.Message, cancellationToken);
+        }
+
+        return result;
+    }
+
+    private async Task SendDecisionAuditAsync(
+        PinnedAlert alert,
+        PinnedDecision decision,
+        ulong actorId,
+        string detail,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _notifierManager.ToAuditLogChannel(
+                NotifierComponent.PinnedAlertDecisionAudit(
+                    alert.GuildId,
+                    alert.ChannelId,
+                    alert.Kind,
+                    alert.ThreadId,
+                    alert.PreviousThreadId,
+                    actorId,
+                    decision,
+                    detail),
+                alert.GuildId,
+                cancellationToken,
+                AllowedMentions.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "发送置顶告警操作审计卡片失败: GuildId={GuildId}, ChannelId={ChannelId}",
+                alert.GuildId, alert.ChannelId);
+        }
     }
 
     private async Task<PinnedDecisionResult> ExecuteDecisionAsync(PinnedAlert alert, CancellationToken cancellationToken)

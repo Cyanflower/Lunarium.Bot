@@ -16,6 +16,7 @@ internal sealed class ArchiveProcess : IAsyncDisposable
     private readonly ulong _guildId;
     private readonly ulong _ownerId;
     private readonly ulong _staffChannelId;
+    private readonly ulong _auditLogChannelId;
     private readonly object _logLock = new();
     private readonly StringBuilder _stdout = new();
     private readonly StringBuilder _stderr = new();
@@ -26,11 +27,13 @@ internal sealed class ArchiveProcess : IAsyncDisposable
         E2EEnvironment environment,
         RunDirectory runDirectory,
         ulong staffChannelId,
+        ulong auditLogChannelId,
         ulong ownerId)
     {
         _environment = environment;
         _runDirectory = runDirectory;
         _staffChannelId = staffChannelId;
+        _auditLogChannelId = auditLogChannelId;
         _ownerId = ownerId;
         _guildId = environment.GuildId;
 
@@ -199,6 +202,7 @@ internal sealed class ArchiveProcess : IAsyncDisposable
                     ArchiveLimit = 970,
                     PinnedMonitoringChannelIds = Array.Empty<ulong>(),
                     StaffChannelId = _staffChannelId,
+                    AuditLogChannelId = _auditLogChannelId,
                     StaffRoleIds = Array.Empty<ulong>(),
                 },
             },

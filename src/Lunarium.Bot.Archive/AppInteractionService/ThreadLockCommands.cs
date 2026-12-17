@@ -127,9 +127,9 @@ public sealed class ThreadLockCommands : InteractionModuleBase<SocketInteraction
             summary.AppendLine($"- 原因: {trimmedReason}");
             summary.AppendLine($"- 自动解锁: {(entry.ExpireAt is { } expireAtValue ? $"<t:{expireAtValue.ToUnixTimeSeconds()}:F>" : "永久")}");
 
-            if (guildConfig.StaffChannelId == 0 || !result.AuditCardSent)
+            if (guildConfig.ResolveAuditChannelId() == 0 || !result.AuditCardSent)
             {
-                summary.AppendLine("⚠️ 未配置管理频道（或发送失败），未发送审计卡片");
+                summary.AppendLine("⚠️ 未配置审计日志频道（或发送失败），未发送审计卡片");
             }
 
             track.Info("{Command} 帖子已锁定: GuildId={GuildId}, ThreadId={ThreadId}, UserId={UserId}, Updated={Updated}, ExpireAt={ExpireAt}",
@@ -215,9 +215,9 @@ public sealed class ThreadLockCommands : InteractionModuleBase<SocketInteraction
                 : "- 本地锁帖记录: 无");
 
             var auditExpected = result.WasLocked || result.RemovedLocalEntry is not null;
-            if (auditExpected && (guildConfig.StaffChannelId == 0 || !result.AuditCardSent))
+            if (auditExpected && (guildConfig.ResolveAuditChannelId() == 0 || !result.AuditCardSent))
             {
-                summary.AppendLine("⚠️ 未配置管理频道（或发送失败），未发送审计卡片");
+                summary.AppendLine("⚠️ 未配置审计日志频道（或发送失败），未发送审计卡片");
             }
 
             track.Info("{Command} 帖子已解锁: GuildId={GuildId}, ThreadId={ThreadId}, UserId={UserId}, WasLocked={WasLocked}, KeepArchived={KeepArchived}",

@@ -87,12 +87,47 @@ public sealed class NotifierManager : IAsyncDisposable
 
     # region 通知消息
 
-    /// <summary>发送到该服务器的置顶告警频道；未配置频道或发送失败时返回 <c>null</c>。</summary>
-    public async Task<IUserMessage?> ToStaffChannel(
+    /// <summary>发送到该服务器的管理频道；未配置频道或发送失败时返回 <c>null</c>。</summary>
+    public Task<IUserMessage?> ToStaffChannel(
         MessageComponent message,
         ulong guildId,
         CancellationToken cancellationToken = default,
         AllowedMentions? allowedMentions = null)
+        => SendToGuildChannelAsync(
+            message,
+            guildId,
+            resolveChannelId: guildConfig => guildConfig.StaffChannelId,
+            channelLabel: "管理频道",
+            missingHint: "StaffChannelId = 0",
+            cancellationToken: cancellationToken,
+            allowedMentions: allowedMentions);
+
+    /// <summary>
+    /// 发送到该服务器的审计日志频道（<see cref="GuildConfig.AuditLogChannelId"/>，未配置时回退到
+    /// <see cref="GuildConfig.StaffChannelId"/>）；未配置频道或发送失败时返回 <c>null</c>。
+    /// </summary>
+    public Task<IUserMessage?> ToAuditLogChannel(
+        MessageComponent message,
+        ulong guildId,
+        CancellationToken cancellationToken = default,
+        AllowedMentions? allowedMentions = null)
+        => SendToGuildChannelAsync(
+            message,
+            guildId,
+            resolveChannelId: guildConfig => guildConfig.ResolveAuditChannelId(),
+            channelLabel: "审计日志频道",
+            missingHint: "AuditLogChannelId 与 StaffChannelId 均为 0",
+            cancellationToken: cancellationToken,
+            allowedMentions: allowedMentions);
+
+    private async Task<IUserMessage?> SendToGuildChannelAsync(
+        MessageComponent message,
+        ulong guildId,
+        Func<GuildConfig, ulong> resolveChannelId,
+        string channelLabel,
+        string missingHint,
+        CancellationToken cancellationToken,
+        AllowedMentions? allowedMentions)
     {
         if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
         {
@@ -100,21 +135,23 @@ public sealed class NotifierManager : IAsyncDisposable
             return null;
         }
 
-        if (guildConfig.StaffChannelId == 0)
+        var channelId = resolveChannelId(guildConfig);
+        if (channelId == 0)
         {
-            _logger.Warning("服务器 {GuildId} 未配置管理频道（StaffChannelId = 0），跳过发送", guildId);
+            _logger.Warning("服务器 {GuildId} 未配置{ChannelLabel}（{MissingHint}），跳过发送",
+                guildId, channelLabel, missingHint);
             return null;
         }
 
         try
         {
-            var channel = await GetMessageChannel(guildConfig.StaffChannelId, cancellationToken);
+            var channel = await GetMessageChannel(channelId, cancellationToken);
             return await SendToChannel(message, channel, cancellationToken, allowedMentions);
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "发送到管理频道失败: GuildId={GuildId}, ChannelId={ChannelId}",
-                guildId, guildConfig.StaffChannelId);
+            _logger.Error(ex, "发送到{ChannelLabel}失败: GuildId={GuildId}, ChannelId={ChannelId}",
+                channelLabel, guildId, channelId);
             return null;
         }
     }

@@ -67,6 +67,7 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
                 ### 置顶监控
                 - 监控频道: {FormatChannels(_guildConfig.PinnedMonitoringChannelIds)}
                 - 管理频道: {FormatChannel(_guildConfig.StaffChannelId)}
+                - 审计日志频道: {FormatAuditLogChannel(_guildConfig.AuditLogChannelId)}
                 - 管理身份组: {FormatRoles(_guildConfig.StaffRoleIds)}
                 """);
 
@@ -120,6 +121,8 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
 
     public void SetStaffChannel(ulong channelId) => _guildConfig.StaffChannelId = channelId;
 
+    public void SetAuditLogChannel(ulong channelId) => _guildConfig.AuditLogChannelId = channelId;
+
     public void SetStaffRoles(IReadOnlyList<ulong> roleIds)
         => _guildConfig.StaffRoleIds = roleIds.ToList();
 
@@ -131,4 +134,7 @@ public sealed class ArchiveConfigEditorSession : BaseInteractionsSession<Archive
 
     private static string FormatChannel(ulong id)
         => id == 0 ? "未设置（告警静默、不限命令频道）" : id.ToChannelMention();
+
+    private static string FormatAuditLogChannel(ulong id)
+        => id == 0 ? "未设置（回退到管理频道）" : id.ToChannelMention();
 }

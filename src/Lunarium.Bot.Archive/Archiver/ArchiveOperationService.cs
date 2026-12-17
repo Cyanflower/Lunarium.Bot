@@ -201,7 +201,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
             cancellationToken,
             onlyExtendExpiration);
 
-        var auditCardSent = await SendStaffCardAsync(
+        var auditCardSent = await SendAuditCardAsync(
             NotifierComponent.PriorityArchiveAdded(guildId, upsert.EffectiveEntry, upsert.IsUpdated),
             guildId,
             cancellationToken);
@@ -267,7 +267,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
                 ArchiveOperationErrorKind.NotFound);
         }
 
-        var auditCardSent = await SendStaffCardAsync(
+        var auditCardSent = await SendAuditCardAsync(
             NotifierComponent.PriorityArchiveRemoved(guildId, remove.Entry, operatorId),
             guildId,
             cancellationToken);
@@ -403,7 +403,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
             onlyExtendExpiration,
             cancellationToken);
 
-        var auditCardSent = await SendStaffCardAsync(
+        var auditCardSent = await SendAuditCardAsync(
             NotifierComponent.ThreadLocked(guildId, upsert.EffectiveEntry, upsert.IsUpdated),
             guildId,
             cancellationToken);
@@ -463,7 +463,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
 
                 if (removed.Removed && removed.Entry is not null)
                 {
-                    auditCardSent = await SendStaffCardAsync(
+                    auditCardSent = await SendAuditCardAsync(
                         NotifierComponent.ThreadUnlocked(
                             guildId,
                             threadId,
@@ -558,7 +558,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
 
         if (wasLocked || removedLocal.Removed)
         {
-            auditSent = await SendStaffCardAsync(
+            auditSent = await SendAuditCardAsync(
                 NotifierComponent.ThreadUnlocked(
                     guildId,
                     thread.Id,
@@ -716,7 +716,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
             return;
         }
 
-        await SendStaffCardAsync(
+        await SendAuditCardAsync(
             NotifierComponent.ThreadAutoUnlocked(guildId, entry, wasLocked),
             guildId,
             cancellationToken);
@@ -758,7 +758,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
                 "自动解锁连续失败 {Attempts} 次，已停止重试: GuildId={GuildId}, ThreadId={ThreadId}",
                 failure.Attempts, guildId, entry.ThreadId);
 
-            await SendStaffCardAsync(
+            await SendAuditCardAsync(
                 NotifierComponent.ThreadAutoUnlockFailed(guildId, entry, failure.Attempts, detail),
                 guildId,
                 cancellationToken);
@@ -989,14 +989,14 @@ public sealed class ArchiveOperationService : IArchiveOperations
         }
     }
 
-    private async Task<bool> SendStaffCardAsync(
+    private async Task<bool> SendAuditCardAsync(
         MessageComponent card,
         ulong guildId,
         CancellationToken cancellationToken)
     {
         try
         {
-            var message = await _notifier.ToStaffChannel(
+            var message = await _notifier.ToAuditLogChannel(
                 card,
                 guildId,
                 cancellationToken,

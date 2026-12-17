@@ -74,6 +74,12 @@ public sealed class GuildConfig : IValidatableObject
     public ulong StaffChannelId { get; set; }
 
     /// <summary>
+    /// 审计日志频道ID。优先归档、锁帖/解锁等操作产生的审计卡片发到这里。
+    /// 为 0 时回退到 <see cref="StaffChannelId"/>。
+    /// </summary>
+    public ulong AuditLogChannelId { get; set; }
+
+    /// <summary>
     /// 允许处理归档 / 置顶告警的服务器身份组ID。
     /// <para>
     /// 空列表表示只有部署者 / 维护者可以操作。
@@ -89,9 +95,14 @@ public sealed class GuildConfig : IValidatableObject
             ArchiveLimit = ArchiveLimit,
             PinnedMonitoringChannelIds = (PinnedMonitoringChannelIds ?? []).ToList(),
             StaffChannelId = StaffChannelId,
+            AuditLogChannelId = AuditLogChannelId,
             StaffRoleIds = (StaffRoleIds ?? []).ToList(),
         };
     }
+
+    /// <summary>审计卡片的实际发送频道：优先 <see cref="AuditLogChannelId"/>，未配置时回退到 <see cref="StaffChannelId"/>。</summary>
+    public ulong ResolveAuditChannelId()
+        => AuditLogChannelId != 0 ? AuditLogChannelId : StaffChannelId;
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {

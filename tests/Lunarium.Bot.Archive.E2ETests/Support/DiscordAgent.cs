@@ -39,7 +39,7 @@ internal sealed class DiscordAgent : IDisposable
         }
     }
 
-    public async Task<(RestForumChannel Forum, RestTextChannel Staff)> CreateRunChannelsAsync(
+    public async Task<(RestForumChannel Forum, RestTextChannel Staff, RestTextChannel AuditLog)> CreateRunChannelsAsync(
         ulong categoryId,
         string runId)
     {
@@ -51,9 +51,12 @@ internal sealed class DiscordAgent : IDisposable
                 properties.PermissionOverwrites = CreateChannelOverwrites();
             });
 
+        RestTextChannel? staff = null;
+        RestTextChannel? auditLog = null;
+
         try
         {
-            var staff = await _guild.CreateTextChannelAsync(
+            staff = await _guild.CreateTextChannelAsync(
                 $"e2e-staff-{runId}",
                 properties =>
                 {
@@ -61,10 +64,28 @@ internal sealed class DiscordAgent : IDisposable
                     properties.PermissionOverwrites = CreateChannelOverwrites();
                 });
 
-            return (forum, staff);
+            auditLog = await _guild.CreateTextChannelAsync(
+                $"e2e-audit-{runId}",
+                properties =>
+                {
+                    properties.CategoryId = (ulong?)categoryId;
+                    properties.PermissionOverwrites = CreateChannelOverwrites();
+                });
+
+            return (forum, staff, auditLog);
         }
         catch
         {
+            if (auditLog is not null)
+            {
+                await TryDeleteChannelAsync(auditLog.Id);
+            }
+
+            if (staff is not null)
+            {
+                await TryDeleteChannelAsync(staff.Id);
+            }
+
             await TryDeleteChannelAsync(forum.Id);
             throw;
         }
