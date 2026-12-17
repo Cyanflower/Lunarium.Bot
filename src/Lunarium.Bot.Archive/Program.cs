@@ -1,6 +1,5 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
@@ -26,9 +25,6 @@ public class Program
             // === 代理 ===
             var proxyUrl = ProxyUrl.FromEnvironment();
 
-            // === Bot Token ===
-            var token = EnvVar.GetRequired("ARCHIVE_BOT_TOKEN");
-
             // 配置主机服务
             var host = Host.CreateDefaultBuilder(args)
                 .ConfigureLogging((context, logging) =>
@@ -45,8 +41,8 @@ public class Program
                             opts.ShutdownTimeout = TimeSpan.FromSeconds(120);
                         })
                         .AddHostedService<ArchiveBotService>(provider =>
-                        {;
-                            return new ArchiveBotService(token, _rootLogger, proxyUrl);
+                        {
+                            return new ArchiveBotService(_rootLogger, proxyUrl);
                         });
                 })
                 .Build();

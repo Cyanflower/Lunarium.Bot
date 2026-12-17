@@ -1,4 +1,3 @@
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Bot.Framework.Health;
@@ -30,8 +29,9 @@ namespace Lunarium.Bot.Archive;
 
 public sealed class ArchiveBotService : IHostedService
 {
+    private const string DefaultBotTokenEnvVar = "ARCHIVE_BOT_TOKEN";
 
-    private readonly EnvVar _token;
+    private readonly string _token;
     private readonly ILogger _logger;
     private readonly IServiceProvider _privateServices;
     private readonly ConfigLoader<ArchiveConfig> _configLoader;
@@ -46,27 +46,37 @@ public sealed class ArchiveBotService : IHostedService
     private bool _isFirstTime = true;
     
     // 构造函数
-    public ArchiveBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
+    public ArchiveBotService(ILogger logger, ProxyUrl? proxyUrl)
     {
-        _token = token;
         // 私有容器里的 logger 统一带 RootContext 前缀，各服务再拼自己的上下文
         _logger = logger.ForContext(LogConfigurator.RootContext);
         _logger.Info("初始化 ArchiveBot 服务...");
         // 构建私有DI容器
         _privateServices = ConfigurePrivateServices(_logger, proxyUrl);
 
-        // 从私有容器中解析出核心服务以方便使用
-        // ==== 核心部分 ====
-        _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
-        _configLoader = _privateServices.GetRequiredService<ConfigLoader<ArchiveConfig>>();
-        _client = _privateServices.GetRequiredService<DiscordSocketClient>();
-        _interactions = _privateServices.GetRequiredService<InteractionService>();
-        _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
-        _notifier = _privateServices.GetRequiredService<FrameworkNotifier>();
-        _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
-        // ==== 业务部分 ====
-        _archiverManager = _privateServices.GetRequiredService<ArchiverManager>();
-        _rpcServer = _privateServices.GetRequiredService<ArchiveRpcServer>();
+        try
+        {
+            // 从私有容器中解析出核心服务以方便使用
+            // ==== 核心部分 ====
+            _configLoader = _privateServices.GetRequiredService<ConfigLoader<ArchiveConfig>>();
+            _token = _configLoader.Value.DeployerConfig.ResolveRequiredBotToken(DefaultBotTokenEnvVar, _logger);
+
+            _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
+            _client = _privateServices.GetRequiredService<DiscordSocketClient>();
+            _interactions = _privateServices.GetRequiredService<InteractionService>();
+            _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _notifier = _privateServices.GetRequiredService<FrameworkNotifier>();
+            _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
+            // ==== 业务部分 ====
+            _archiverManager = _privateServices.GetRequiredService<ArchiverManager>();
+            _rpcServer = _privateServices.GetRequiredService<ArchiveRpcServer>();
+        }
+        catch
+        {
+            (_privateServices as IDisposable)?.Dispose();
+            throw;
+        }
+
         _logger.Info("✅ ArchiveBot 服务初始化完成。");
     }
 
@@ -152,7 +162,7 @@ public sealed class ArchiveBotService : IHostedService
         _logger.Info("斜杠命令模块已加载。");
         
         // 登录和启动
-        await _client.LoginAsync(TokenType.Bot, _token.Value);
+        await _client.LoginAsync(TokenType.Bot, _token);
         await _client.StartAsync();
 
         _logger.Info("ArchiveBot 服务已启动，等待连接完成...");
