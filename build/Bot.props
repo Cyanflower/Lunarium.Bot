@@ -54,36 +54,48 @@
 
   <Target Name="SetGitCommitVersion" BeforeTargets="BeforeCompile;CoreCompile">
     <PropertyGroup>
-      <_GitInformationalVersion>unknown</_GitInformationalVersion>
+      <_GitBuildLabel>unknown</_GitBuildLabel>
+      <_GitCommitFile>$(IntermediateOutputPath)git-commit.txt</_GitCommitFile>
+      <_GitStatusFile>$(IntermediateOutputPath)git-status.txt</_GitStatusFile>
     </PropertyGroup>
 
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Delete Files="$(_GitCommitFile);$(_GitStatusFile)" />
+
     <Exec Condition="Exists('$(MSBuildThisFileDirectory)../.git')"
-          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; rev-parse --short=7 HEAD"
-          ConsoleToMSBuild="true"
+          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; rev-parse --short=7 HEAD &gt; &quot;$(_GitCommitFile)&quot; 2&gt;&amp;1"
           StandardOutputImportance="low"
           IgnoreExitCode="true">
-      <Output TaskParameter="ConsoleOutput" PropertyName="_GitCommit" />
       <Output TaskParameter="ExitCode" PropertyName="_GitCommitExitCode" />
     </Exec>
 
-    <PropertyGroup Condition="'$(_GitCommitExitCode)' == '0' and '$(_GitCommit)' != ''">
-      <_GitInformationalVersion>$(_GitCommit.Trim())</_GitInformationalVersion>
+    <ReadLinesFromFile Condition="'$(_GitCommitExitCode)' == '0' and Exists('$(_GitCommitFile)')"
+                       File="$(_GitCommitFile)">
+      <Output TaskParameter="Lines" ItemName="_GitCommitLines" />
+    </ReadLinesFromFile>
+
+    <PropertyGroup Condition="'$(_GitCommitExitCode)' == '0' and '@(_GitCommitLines)' != ''">
+      <_GitBuildLabel>@(_GitCommitLines)</_GitBuildLabel>
     </PropertyGroup>
 
     <Exec Condition="'$(_GitCommitExitCode)' == '0'"
-          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=normal -- &quot;$(MSBuildProjectDirectory)&quot;"
-          ConsoleToMSBuild="true"
+          Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=normal -- &quot;$(MSBuildProjectDirectory)&quot; &gt; &quot;$(_GitStatusFile)&quot; 2&gt;&amp;1"
           StandardOutputImportance="low"
           IgnoreExitCode="true">
-      <Output TaskParameter="ConsoleOutput" ItemName="_GitStatusOutput" />
+      <Output TaskParameter="ExitCode" PropertyName="_GitStatusExitCode" />
     </Exec>
 
+    <ReadLinesFromFile Condition="'$(_GitStatusExitCode)' == '0' and Exists('$(_GitStatusFile)')"
+                       File="$(_GitStatusFile)">
+      <Output TaskParameter="Lines" ItemName="_GitStatusOutput" />
+    </ReadLinesFromFile>
+
     <PropertyGroup Condition="'@(_GitStatusOutput)' != ''">
-      <_GitInformationalVersion>$(_GitInformationalVersion)-dirty</_GitInformationalVersion>
+      <_GitBuildLabel>$(_GitBuildLabel)-dirty</_GitBuildLabel>
     </PropertyGroup>
 
     <WriteLinesToFile File="$(IntermediateOutputPath)GitCommit.g.cs"
-                      Lines="[assembly: System.Reflection.AssemblyInformationalVersionAttribute(&quot;$(_GitInformationalVersion)&quot;)]"
+                      Lines="[assembly: System.Reflection.AssemblyInformationalVersionAttribute(&quot;$(_GitBuildLabel)&quot;)]"
                       Overwrite="true"
                       WriteOnlyWhenDifferent="true" />
 
@@ -92,7 +104,7 @@
     </ItemGroup>
 
     <PropertyGroup>
-      <InformationalVersion>$(_GitInformationalVersion)</InformationalVersion>
+      <InformationalVersion>$(_GitBuildLabel)</InformationalVersion>
     </PropertyGroup>
   </Target>
 
