@@ -69,6 +69,17 @@ public static class ModerationRuleKindExtensions
         _ => "违反论坛秩序",
     };
 
+    /// <summary>面向被提醒用户的中性私信说明（不包含内部审单视角措辞或 AI 调查细节）。</summary>
+    public static string DescribeForUserNotice(this ModerationRuleKind kind) => kind switch
+    {
+        ModerationRuleKind.NonOpSameThreadRepeat => "同一帖子内短时间连续发送多条重复内容",
+        ModerationRuleKind.NonOpCrossThreadSweep => "短时间内在多个不同帖子连续发送低信息量回复",
+        ModerationRuleKind.OpHighFreqSelfBump => "在自己名下帖子中无他人互动的情况下高频自顶",
+        ModerationRuleKind.OpGhostBump => "在自己名下帖子中短时间内反复发送并删除消息顶帖",
+        ModerationRuleKind.ManualAntiEvasion => "经社区审核触发论坛秩序或反规避规则",
+        _ => "触发论坛秩序规则",
+    };
+
     public static bool IsOpRule(this ModerationRuleKind kind) =>
         kind is ModerationRuleKind.OpHighFreqSelfBump or ModerationRuleKind.OpGhostBump;
 }

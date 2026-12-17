@@ -23,7 +23,7 @@ public sealed record TriageOutcome
 /// </summary>
 public sealed class ModerationTriageService
 {
-    private static readonly TimeSpan TriageTotalTimeout = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan TriageTotalTimeout = TimeSpan.FromSeconds(300);
 
     private readonly ILogger _logger;
     private readonly ConfigLoader<ModerationConfig> _configLoader;
@@ -81,7 +81,7 @@ public sealed class ModerationTriageService
             MaxTurns = 6,
             TotalTimeout = TriageTotalTimeout,
             MaxToolOutputChars = 12_000,
-            MaxOutputTokens = 2048,
+            MaxOutputTokens = 384000,
         };
 
         try

@@ -229,7 +229,7 @@ public static class ModerationCardBuilder
         var sb = new StringBuilder();
         sb.AppendLine($"你在论坛中的近期发言触发了社区秩序规则：**{payload.PrimaryRule.DescribeForPublicity()}**。");
         sb.AppendLine($"- 说明: {Flatten(payload.Reason, 240)}");
-        sb.AppendLine("- 本次处理: **提醒 + 记入违规记录**（第 1 次）");
+        sb.AppendLine("- 本次处理: **提醒 + 记入违规记录**（第 1 档）");
 
         if (!string.IsNullOrWhiteSpace(payload.ThreadPenaltySummary))
         {
@@ -324,7 +324,9 @@ public static class ModerationCardBuilder
             {
                 var revokedTag = r.IsRevoked ? " ~~[已撤销]~~" : string.Empty;
                 var caseTag = r.CaseId is { } cid ? $" ({ModerationCase.FormatId(cid)})" : string.Empty;
-                var timeoutTag = r.TimeoutMinutes is { } m ? $"禁言{PunishmentTierTable.FormatMinutes(m)}" : "仅提醒";
+                var timeoutTag = r.TimeoutMinutes is { } m
+                    ? $"禁言{PunishmentTierTable.FormatMinutes(m)}"
+                    : (r.EffectiveTier == 1 ? "仅提醒" : "未禁言");
                 var threadTag = string.IsNullOrWhiteSpace(r.ThreadActionsSummary) ? string.Empty : $" + {r.ThreadActionsSummary}";
                 sb.AppendLine(
                     $"- `{ViolationRecord.FormatId(r.RecordId)}`{caseTag} <t:{r.ExecutedAt.ToUnixTimeSeconds()}:d> | 第{r.EffectiveTier}档 ({timeoutTag}{threadTag}) | {Flatten(r.Reason, 60)}{revokedTag}");

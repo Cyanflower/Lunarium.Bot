@@ -40,6 +40,9 @@ public sealed class CachedForumMessage
     public ulong? ReferencedMessageId { get; init; }
     public ulong? ReferencedAuthorId { get; init; }
 
+    /// <summary>发言时作者是否属于管理或豁免身份组（入缓存保留上下文与对话插话判据，但永不触发规则与幽灵顶帖）。</summary>
+    public bool IsExemptAuthor { get; init; }
+
     public DateTimeOffset? DeletedAt { get; set; }
     public DeleteActorKind DeleteActorKind { get; set; } = DeleteActorKind.Unknown;
 
@@ -65,6 +68,7 @@ public sealed class CachedForumMessage
         IsReplyToOther = IsReplyToOther,
         ReferencedMessageId = ReferencedMessageId,
         ReferencedAuthorId = ReferencedAuthorId,
+        IsExemptAuthor = IsExemptAuthor,
         DeletedAt = DeletedAt,
         DeleteActorKind = DeleteActorKind,
     };

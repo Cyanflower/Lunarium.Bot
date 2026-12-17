@@ -170,6 +170,8 @@ public sealed class CaseExecutionState
     public int AppliedTier { get; set; }
     public bool ApplyOpThreadPenalty { get; set; }
     public string EffectiveReason { get; set; } = string.Empty;
+    /// <summary>面向用户私信提醒的中性说明（留空时按触发规则自动生成，不泄露内部 AI 审单摘要）。</summary>
+    public string? DmNoticeReason { get; set; }
     public string? CustomOverrideNote { get; set; }
     public UserExecutionStep UserStep { get; set; } = new();
     public List<ThreadExecutionStep> ThreadSteps { get; set; } = [];
@@ -182,6 +184,7 @@ public sealed class CaseExecutionState
         AppliedTier = AppliedTier,
         ApplyOpThreadPenalty = ApplyOpThreadPenalty,
         EffectiveReason = EffectiveReason,
+        DmNoticeReason = DmNoticeReason,
         CustomOverrideNote = CustomOverrideNote,
         UserStep = UserStep.Clone(),
         ThreadSteps = ThreadSteps.Select(s => s.Clone()).ToList(),

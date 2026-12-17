@@ -166,10 +166,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 return;
             }
 
-            if (IsExemptUser(userMessage.Author as SocketGuildUser, guildConfig))
-            {
-                return;
-            }
+            var isExemptAuthor = IsExemptUser(userMessage.Author as SocketGuildUser, guildConfig);
 
             var ownerId = ((IThreadChannel)thread).OwnerId;
             if (ownerId == 0)
@@ -203,10 +200,17 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 guild.Id,
                 forumId,
                 thread.Id,
-                displayName);
+                displayName,
+                isExemptAuthor: isExemptAuthor);
 
             var analyzed = MessageAnalyzer.Analyze(rawInput, guildConfig.Thresholds.MinSubstantiveChars);
             var recorded = _cache.RecordMessage(analyzed, threadMeta, guildConfig.Thresholds);
+
+            // 管理/豁免身份组发言仍写入缓存，以便正常打断他人连刷、提供 OP 对话豁免与 AI 上下文，但永不触发规则。
+            if (isExemptAuthor)
+            {
+                return;
+            }
 
             var trigger = _ruleEngine.EvaluateOnMessage(recorded, threadMeta, guildConfig.Thresholds);
             if (trigger is not null)
@@ -221,28 +225,15 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     }
 
     /// <summary>处理消息删除事件，异步交由幽灵顶帖追踪器校验 Audit Log 并登记 10 分钟观察期。</summary>
-    public async Task HandleMessageDeletedAsync(
+    public Task HandleMessageDeletedAsync(
         Cacheable<IMessage, ulong> cachedMessage,
         Cacheable<IMessageChannel, ulong> cachedChannel)
     {
         try
         {
-            var channel = cachedChannel.HasValue ? cachedChannel.Value : null;
-            if (channel is not SocketThreadChannel thread)
+            if (!TryResolveDeletedMessageTarget(cachedMessage.Id, cachedChannel.Id, out var guildId, out var thresholds))
             {
-                return;
-            }
-
-            var guildId = thread.Guild.Id;
-            if (!_configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var guildConfig))
-            {
-                return;
-            }
-
-            var forumId = thread.ParentChannel?.Id ?? 0;
-            if (forumId == 0 || !guildConfig.MonitorForumChannelIds.Contains(forumId))
-            {
-                return;
+                return Task.CompletedTask;
             }
 
             var token = _runCts?.Token ?? CancellationToken.None;
@@ -255,7 +246,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                         guildId,
                         cachedMessage.Id,
                         DateTimeOffset.UtcNow,
-                        guildConfig.Thresholds,
+                        thresholds,
                         token);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -272,6 +263,52 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         {
             _logger.Error(ex, "派发删帖事件失败: MessageId={MessageId}", cachedMessage.Id);
         }
+
+        return Task.CompletedTask;
+    }
+
+    internal bool TryResolveDeletedMessageTarget(
+        ulong messageId,
+        ulong channelId,
+        out ulong guildId,
+        out RuleThresholds thresholds)
+    {
+        guildId = 0;
+        thresholds = null!;
+
+        // 直接从本地 24h 滑窗缓存按全局唯一消息 ID 反查：
+        // 1) 即使老活跃帖或重连后尚未进入 Discord.Net Socket 线程缓存，依然可正常命中删帖与幽灵顶帖追踪；
+        // 2) 非监控频道或未缓存消息零开销直接跳过，避免无意义派发后台任务。
+        var cached = _cache.FindMessageById(messageId);
+        if (cached is null || (channelId != 0 && cached.ThreadId != channelId))
+        {
+            return false;
+        }
+
+        if (!_configLoader.Value.DeployGuildConfig.TryGetValue(cached.GuildId, out var guildConfig)
+            || !guildConfig.MonitorForumChannelIds.Contains(cached.ForumChannelId))
+        {
+            return false;
+        }
+
+        guildId = cached.GuildId;
+        thresholds = guildConfig.Thresholds;
+        return true;
+    }
+
+    internal async Task<bool> HandleMessageDeletedForTestAsync(
+        ulong messageId,
+        ulong channelId,
+        DateTimeOffset deletedAt,
+        CancellationToken cancellationToken)
+    {
+        if (!TryResolveDeletedMessageTarget(messageId, channelId, out var guildId, out var thresholds))
+        {
+            return false;
+        }
+
+        await _ghostTracker.HandleMessageDeletedAsync(guildId, messageId, deletedAt, thresholds, cancellationToken);
+        return true;
     }
 
     #endregion
@@ -305,6 +342,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 Tier = status.RecommendedTier,
                 ApplyOpThreadPenalty = modCase.IsOpViolation,
                 EffectiveReason = defaultReason,
+                DmNoticeReason = null,
                 PublicityChannelId = guildConfig.PublicityChannelId,
                 CleanResetDays = guildConfig.Thresholds.CleanResetDays,
             },
@@ -354,6 +392,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 Tier = tier,
                 ApplyOpThreadPenalty = modCase.IsOpViolation,
                 EffectiveReason = effectiveReason,
+                DmNoticeReason = string.IsNullOrWhiteSpace(customReason) ? null : customReason.Trim(),
                 CustomTimeoutMinutes = customTimeoutMinutes,
                 DisableTimeout = disableTimeout,
                 CustomThreadAction = customThreadAction,
@@ -563,6 +602,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 Tier = tier,
                 ApplyOpThreadPenalty = applyOpThreadPenalty,
                 EffectiveReason = reason.Trim(),
+                DmNoticeReason = reason.Trim(),
                 CustomTimeoutMinutes = customTimeoutMinutes,
                 DisableTimeout = disableTimeout,
                 CustomThreadAction = customThreadAction,
@@ -908,7 +948,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 }
             }
 
-            c.TriggerSummary = trigger.Summary;
+            c.TriggerSummary = MergeTriggerSummary(c.TriggerSummary, trigger.Summary);
             c.OperationLogs.Add(new CaseOperationLog
             {
                 Timestamp = DateTimeOffset.UtcNow,
@@ -1076,6 +1116,24 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
 
         return false;
+    }
+
+    private static string MergeTriggerSummary(string existing, string incoming)
+    {
+        var left = (existing ?? string.Empty).Trim();
+        var right = (incoming ?? string.Empty).Trim();
+        if (left.Length == 0)
+        {
+            return right;
+        }
+
+        if (right.Length == 0 || left.Contains(right, StringComparison.Ordinal))
+        {
+            return left;
+        }
+
+        var merged = $"{left}；{right}";
+        return merged.Length <= 360 ? merged : merged[..360] + "…";
     }
 
     private static string BuildDefaultEffectiveReason(ModerationCase modCase)

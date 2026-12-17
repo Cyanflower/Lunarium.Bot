@@ -96,6 +96,47 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         return record.Clone();
     }
 
+    /// <summary>在断点重试补齐原先失败的禁言或帖子步骤后，同步更新账本记录中的实际生效措施。</summary>
+    public async Task UpdateExecutionOutcomeAsync(
+        ulong guildId,
+        int recordId,
+        int? timeoutMinutes,
+        string? threadActionsSummary)
+    {
+        var changed = false;
+
+        lock (_gate)
+        {
+            if (_guilds.TryGetValue(guildId, out var users))
+            {
+                foreach (var bucket in users.Values)
+                {
+                    var match = bucket.Records.FirstOrDefault(r => r.RecordId == recordId);
+                    if (match is null)
+                    {
+                        continue;
+                    }
+
+                    if (match.TimeoutMinutes != timeoutMinutes
+                        || !string.Equals(match.ThreadActionsSummary, threadActionsSummary, StringComparison.Ordinal))
+                    {
+                        match.TimeoutMinutes = timeoutMinutes;
+                        match.ThreadActionsSummary = threadActionsSummary;
+                        SaveLocked();
+                        changed = true;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        if (changed)
+        {
+            await _store.FlushAsync();
+        }
+    }
+
     /// <summary>软撤销指定记录（保留审计轨迹，后续有效次数自动重算）。</summary>
     public async Task<(bool Success, string? Error, ViolationRecord? Record)> RevokeRecordAsync(
         ulong guildId,

@@ -13,8 +13,8 @@ public sealed class ViolationRecord
     public bool IsOpViolation { get; init; }
     public string Reason { get; init; } = string.Empty;
     public ulong ActorId { get; init; }
-    public int? TimeoutMinutes { get; init; }
-    public string? ThreadActionsSummary { get; init; }
+    public int? TimeoutMinutes { get; set; }
+    public string? ThreadActionsSummary { get; set; }
 
     public bool IsRevoked { get; set; }
     public ulong? RevokedBy { get; set; }

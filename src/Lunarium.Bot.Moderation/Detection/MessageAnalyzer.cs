@@ -26,6 +26,7 @@ public sealed record RawMessageInput
     public bool HasForwardedSnapshots { get; init; }
     public ulong? ReferencedMessageId { get; init; }
     public ulong? ReferencedAuthorId { get; init; }
+    public bool IsExemptAuthor { get; init; }
 }
 
 /// <summary>
@@ -54,7 +55,8 @@ public static class MessageAnalyzer
         ulong guildId,
         ulong forumChannelId,
         ulong threadId,
-        string authorDisplayName)
+        string authorDisplayName,
+        bool isExemptAuthor = false)
     {
         var attachments = message.Attachments.Count == 0
             ? (IReadOnlyList<RawAttachmentInfo>)[]
@@ -95,6 +97,7 @@ public static class MessageAnalyzer
             HasForwardedSnapshots = message.ForwardedMessages.Count > 0,
             ReferencedMessageId = refMsgId,
             ReferencedAuthorId = refAuthorId,
+            IsExemptAuthor = isExemptAuthor,
         };
     }
 
@@ -150,6 +153,7 @@ public static class MessageAnalyzer
             IsReplyToOther = isReplyToOther,
             ReferencedMessageId = input.ReferencedMessageId,
             ReferencedAuthorId = input.ReferencedAuthorId,
+            IsExemptAuthor = input.IsExemptAuthor,
         };
     }
 

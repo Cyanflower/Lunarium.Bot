@@ -153,8 +153,8 @@ public sealed class GhostBumpTracker
             return;
         }
 
-        // 首楼消息不参与幽灵顶帖。
-        if (cached.MessageId == cached.ThreadId)
+        // 首楼消息或管理/豁免身份组发言不参与幽灵顶帖，但仍标记已删除以保持 AI 调查上下文准确。
+        if (cached.MessageId == cached.ThreadId || cached.IsExemptAuthor)
         {
             _cache.MarkDeleted(guildId, messageId, deletedAt, DeleteActorKind.Unknown);
             return;

@@ -84,8 +84,9 @@ public static class PunishmentTierTable
         if (disableTimeout)
         {
             timeoutMinutes = null;
-            isReminderOnly = true;
-            overrideNotes.Add("禁言覆盖为仅提醒/不禁言");
+            // 仅第 1 档本身为「提醒 + 记账」；第 2~6 档覆盖禁言为 0 时直接跳过禁言，不再误发第 1 档提醒 DM。
+            isReminderOnly = spec.Tier == 1;
+            overrideNotes.Add(isReminderOnly ? "保持仅提醒/不禁言" : "禁言已覆盖跳过（不禁言）");
         }
         else if (customTimeoutMinutes is { } customTo)
         {

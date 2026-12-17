@@ -82,6 +82,8 @@ public sealed record CaseExecutionInput
     public required int Tier { get; init; }
     public required bool ApplyOpThreadPenalty { get; init; }
     public required string EffectiveReason { get; init; }
+    /// <summary>可选：面向用户私信提醒的中性说明（留空时由触发规则生成，避免直接发送内部 AI 审单摘要）。</summary>
+    public string? DmNoticeReason { get; init; }
     public int? CustomTimeoutMinutes { get; init; }
     public bool DisableTimeout { get; init; }
     public ThreadEnforcementAction? CustomThreadAction { get; init; }
@@ -171,7 +173,7 @@ public sealed class EnforcementExecutor
                 customThreadDurationMinutes: input.CustomThreadDurationMinutes,
                 customThreadPermanent: input.CustomThreadPermanent);
 
-            var execution = BuildInitialExecutionState(current, plan, input.EffectiveReason);
+            var execution = BuildInitialExecutionState(current, plan, input.EffectiveReason, input.DmNoticeReason);
 
             current = (await _caseStore.UpdateCaseAsync(caseId, c =>
             {
@@ -232,7 +234,7 @@ public sealed class EnforcementExecutor
                         GuildId: current.GuildId,
                         UserId: current.TargetUserId,
                         PrimaryRule: primaryRule,
-                        Reason: exec.EffectiveReason,
+                        Reason: ResolveDmNoticeReason(current, exec),
                         ThreadPenaltySummary: threadSummary,
                         NextEscalationHint: plan.NextEscalationHint,
                         CleanResetDays: cleanResetDays),
@@ -278,7 +280,7 @@ public sealed class EnforcementExecutor
             else
             {
                 exec.UserStep.Status = ExecutionStepStatus.Skipped;
-                exec.UserStep.Detail = "无需用户侧禁言或提醒";
+                exec.UserStep.Detail = "已跳过禁言或提醒";
             }
 
             await _caseStore.UpdateCaseAsync(caseId, c => c.Execution = exec.Clone());
@@ -296,7 +298,16 @@ public sealed class EnforcementExecutor
             await _caseStore.UpdateCaseAsync(caseId, c => c.Execution = exec.Clone());
         }
 
-        // ── Step 3: 写入违规账本（每个单据至多写入一次，绝不重复记账） ──
+        // ── Step 3: 写入违规账本（每个单据至多写入一次，仅记录实际生效措施，重试补齐后同步更新） ──
+        var actualTimeoutMinutes = !exec.UserStep.IsReminderOnly
+                                   && exec.UserStep.Status == ExecutionStepStatus.Succeeded
+            ? exec.UserStep.TimeoutMinutes
+            : null;
+        var succeededThreadSteps = exec.ThreadSteps
+            .Where(s => s.Action != ThreadEnforcementAction.None && s.Status == ExecutionStepStatus.Succeeded)
+            .ToList();
+        var succeededThreadSummary = BuildThreadPenaltySummary(succeededThreadSteps);
+
         var anyStepSucceeded = exec.UserStep.Status is ExecutionStepStatus.Succeeded or ExecutionStepStatus.SucceededWithWarning
                                || exec.ThreadSteps.Any(s => s.Status is ExecutionStepStatus.Succeeded or ExecutionStepStatus.SucceededWithWarning);
         var recordOnlyOverride = exec.UserStep.Status == ExecutionStepStatus.Skipped && exec.ThreadSteps.Count == 0;
@@ -312,20 +323,34 @@ public sealed class EnforcementExecutor
                 isOpViolation: current.IsOpViolation,
                 reason: exec.EffectiveReason,
                 actorId: actorId,
-                timeoutMinutes: exec.UserStep.IsReminderOnly ? null : exec.UserStep.TimeoutMinutes,
-                threadActionsSummary: BuildThreadPenaltySummary(exec.ThreadSteps),
+                timeoutMinutes: actualTimeoutMinutes,
+                threadActionsSummary: succeededThreadSummary,
                 executedAt: DateTimeOffset.UtcNow);
 
             exec.LedgerRecordId = record.RecordId;
             await _caseStore.UpdateCaseAsync(caseId, c => c.Execution = exec.Clone());
         }
+        else if (exec.LedgerRecordId is { } existingRecordId)
+        {
+            await _ledger.UpdateExecutionOutcomeAsync(
+                current.GuildId,
+                existingRecordId,
+                actualTimeoutMinutes,
+                succeededThreadSummary);
+        }
 
-        // ── Step 4: 第 2 档及以上发送严格脱敏处罚公示 ──
-        if (plan.ShouldPublicize && current.PublicityChannelId != 0 && !exec.PublicitySent && exec.LedgerRecordId is not null)
+        // ── Step 4: 第 2 档及以上发送严格脱敏处罚公示（仅在无待重试核心失败步骤后发送，且仅统计实际生效措施） ──
+        var coreStepsHaveFailure = exec.UserStep.Status == ExecutionStepStatus.Failed
+                                   || exec.ThreadSteps.Any(s => s.Status == ExecutionStepStatus.Failed);
+
+        if (!coreStepsHaveFailure
+            && plan.ShouldPublicize
+            && current.PublicityChannelId != 0
+            && !exec.PublicitySent
+            && exec.LedgerRecordId is not null)
         {
             var statusAfter = _ledger.GetUserStatus(current.GuildId, current.TargetUserId, cleanResetDays, DateTimeOffset.UtcNow);
-            var affectedThreads = exec.ThreadSteps.Count(s => s.Action != ThreadEnforcementAction.None);
-            var firstThreadStep = exec.ThreadSteps.FirstOrDefault(s => s.Action != ThreadEnforcementAction.None);
+            var firstSucceededThreadStep = succeededThreadSteps.FirstOrDefault();
 
             var pubPayload = new PublicityPayload(
                 GuildId: current.GuildId,
@@ -333,10 +358,10 @@ public sealed class EnforcementExecutor
                 PrimaryRule: primaryRule,
                 EffectiveTier: exec.AppliedTier,
                 ActiveStreakCount: Math.Max(1, statusAfter.ActiveStreakCount),
-                TimeoutMinutes: exec.UserStep.IsReminderOnly ? null : exec.UserStep.TimeoutMinutes,
-                ThreadAction: firstThreadStep?.Action ?? ThreadEnforcementAction.None,
-                AffectedThreadCount: affectedThreads,
-                ThreadDurationMinutes: firstThreadStep?.DurationMinutes,
+                TimeoutMinutes: actualTimeoutMinutes,
+                ThreadAction: firstSucceededThreadStep?.Action ?? ThreadEnforcementAction.None,
+                AffectedThreadCount: succeededThreadSteps.Count,
+                ThreadDurationMinutes: firstSucceededThreadStep?.DurationMinutes,
                 NextEscalationHint: plan.NextEscalationHint,
                 CleanResetDays: cleanResetDays);
 
@@ -363,9 +388,12 @@ public sealed class EnforcementExecutor
         }
 
         // ── Step 5: 汇总终态（Executed 或 PartialFailed） ──
-        var hasFailure = exec.UserStep.Status == ExecutionStepStatus.Failed
-                         || exec.ThreadSteps.Any(s => s.Status == ExecutionStepStatus.Failed)
-                         || (plan.ShouldPublicize && current.PublicityChannelId != 0 && !exec.PublicitySent);
+        var shouldAttemptPublicity = !coreStepsHaveFailure
+                                     && plan.ShouldPublicize
+                                     && current.PublicityChannelId != 0
+                                     && exec.LedgerRecordId is not null;
+        var hasFailure = coreStepsHaveFailure
+                         || (shouldAttemptPublicity && !exec.PublicitySent);
 
         var finalStatus = hasFailure ? ModerationCaseStatus.PartialFailed : ModerationCaseStatus.Executed;
         var finalSummary = hasFailure
@@ -516,7 +544,8 @@ public sealed class EnforcementExecutor
     private static CaseExecutionState BuildInitialExecutionState(
         ModerationCase modCase,
         ResolvedPunishmentPlan plan,
-        string effectiveReason)
+        string effectiveReason,
+        string? dmNoticeReason)
     {
         var threadSteps = new List<ThreadExecutionStep>();
         if (plan.ApplyOpThreadPenalty && plan.ThreadAction != ThreadEnforcementAction.None)
@@ -539,6 +568,7 @@ public sealed class EnforcementExecutor
             AppliedTier = plan.Tier,
             ApplyOpThreadPenalty = plan.ApplyOpThreadPenalty,
             EffectiveReason = effectiveReason.Trim(),
+            DmNoticeReason = string.IsNullOrWhiteSpace(dmNoticeReason) ? null : dmNoticeReason.Trim(),
             CustomOverrideNote = plan.CustomOverrideNote,
             UserStep = new UserExecutionStep
             {
@@ -548,6 +578,17 @@ public sealed class EnforcementExecutor
             },
             ThreadSteps = threadSteps,
         };
+    }
+
+    private static string ResolveDmNoticeReason(ModerationCase modCase, CaseExecutionState exec)
+    {
+        if (!string.IsNullOrWhiteSpace(exec.DmNoticeReason))
+        {
+            return exec.DmNoticeReason;
+        }
+
+        var rules = modCase.TriggeredRules.Distinct().Select(r => r.DescribeForUserNotice()).ToList();
+        return rules.Count == 0 ? "触发论坛秩序规则" : string.Join("；", rules);
     }
 
     private static string? BuildThreadPenaltySummary(IReadOnlyList<ThreadExecutionStep> steps)

@@ -43,8 +43,8 @@ public sealed class RuleDetectionEngine
         CachedThreadMeta threadMeta,
         RuleThresholds thresholds)
     {
-        // 首楼消息（ThreadId == MessageId）是发帖本身，不计入刷屏/顶帖。
-        if (current.MessageId == current.ThreadId)
+        // 首楼消息（ThreadId == MessageId）是发帖本身，不计入刷屏/顶帖；豁免身份组永不触发规则。
+        if (current.MessageId == current.ThreadId || current.IsExemptAuthor)
         {
             return null;
         }
@@ -140,6 +140,7 @@ public sealed class RuleDetectionEngine
 
                 if (!msg.HasSubstantiveMedia
                     && !msg.IsReplyToOther
+                    && !msg.IsExemptAuthor
                     && string.Equals(msg.StrictKey, current.StrictKey, StringComparison.Ordinal))
                 {
                     sameKeyMessages.Add(msg);
@@ -173,6 +174,7 @@ public sealed class RuleDetectionEngine
             {
                 if (msg.CreatedAt > current.CreatedAt
                     || msg.MessageId == msg.ThreadId
+                    || msg.IsExemptAuthor
                     || !msg.IsEffectiveLowInfo
                     || msg.IsReplyToOther)
                 {
@@ -265,6 +267,7 @@ public sealed class RuleDetectionEngine
 
                 if (msg.AuthorId != current.AuthorId
                     || msg.MessageId == msg.ThreadId
+                    || msg.IsExemptAuthor
                     || !msg.IsEffectiveLowInfo
                     || msg.IsReplyToOther)
                 {

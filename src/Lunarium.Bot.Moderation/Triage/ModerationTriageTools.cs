@@ -22,7 +22,7 @@ internal static class ModerationTriageTools
         [
             AiToolDefinition.Create(
                 name: "get_thread_context",
-                description: "查询缓存中指定帖子（线程）的近期前后文消息，含时间、作者角色([OP]/[嫌疑人]/[他人])、附件摘要与删帖存活秒数。",
+                description: "查询缓存中指定帖子（线程）的近期前后文消息，含时间、作者角色([OP]/[嫌疑人]/[管理/豁免]/[他人])、附件摘要与删帖存活秒数。",
                 argsTypeInfo: ModerationJsonContext.Relaxed.GetThreadContextArgs,
                 handler: (args, _) =>
                 {
@@ -125,7 +125,7 @@ internal static class ModerationTriageTools
 
     private static ToolMessageItem ToToolMessage(CachedForumMessage msg, ulong ownerId, ulong suspectUserId)
     {
-        var tags = new List<string>(2);
+        var tags = new List<string>(3);
         if (ownerId != 0 && msg.AuthorId == ownerId)
         {
             tags.Add("OP");
@@ -134,6 +134,11 @@ internal static class ModerationTriageTools
         if (msg.AuthorId == suspectUserId)
         {
             tags.Add("嫌疑人");
+        }
+
+        if (msg.IsExemptAuthor)
+        {
+            tags.Add("管理/豁免");
         }
 
         var roleTag = tags.Count == 0 ? "他人" : string.Join('/', tags);
