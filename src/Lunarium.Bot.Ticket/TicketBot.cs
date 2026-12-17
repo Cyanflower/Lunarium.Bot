@@ -1,4 +1,3 @@
-using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Bot.Framework.Health;
@@ -23,7 +22,9 @@ namespace Lunarium.Bot.Ticket;
 
 public class TicketBotService : IHostedService
 {
-    private readonly EnvVar _token;
+    private const string DefaultBotTokenEnvVar = "TICKET_BOT_TOKEN";
+
+    private readonly string _token;
     private readonly ILogger _logger;
     private readonly IServiceProvider _privateServices;
     private readonly ConfigLoader<TicketConfig> _configLoader;
@@ -39,25 +40,34 @@ public class TicketBotService : IHostedService
     private readonly AiKeyEntryNotifier _aiKeyEntryNotifier;
     private bool _isFirstTime = true;
 
-    public TicketBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
+    public TicketBotService(ILogger logger, ProxyUrl? proxyUrl)
     {
-        _token = token;
         _logger = logger.ForContext(LogConfigurator.RootContext);
         _logger.Info("初始化 TicketBotService...");
         // 构建私有DI容器
         _privateServices = ConfigurePrivateServices(proxyUrl, _logger);
-        // 从私有DI容器中取出服务
-        _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
-        _configLoader = _privateServices.GetRequiredService<ConfigLoader<TicketConfig>>();
-        _client = _privateServices.GetRequiredService<DiscordSocketClient>();
-        _interactions = _privateServices.GetRequiredService<InteractionService>();
-        _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
-        _notifier = _privateServices.GetRequiredService<Notifier>();
-        _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
-        _ticketManager = _privateServices.GetRequiredService<TicketManager>();
-        _maintenance = _privateServices.GetRequiredService<TicketMaintenanceService>();
-        _aiClient = _privateServices.GetRequiredService<IAiClient>();
-        _aiKeyEntryNotifier = _privateServices.GetRequiredService<AiKeyEntryNotifier>();
+        try
+        {
+            // 从私有DI容器中取出服务
+            _configLoader = _privateServices.GetRequiredService<ConfigLoader<TicketConfig>>();
+            _token = _configLoader.Value.DeployerConfig.ResolveRequiredBotToken(DefaultBotTokenEnvVar, _logger);
+
+            _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
+            _client = _privateServices.GetRequiredService<DiscordSocketClient>();
+            _interactions = _privateServices.GetRequiredService<InteractionService>();
+            _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _notifier = _privateServices.GetRequiredService<Notifier>();
+            _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
+            _ticketManager = _privateServices.GetRequiredService<TicketManager>();
+            _maintenance = _privateServices.GetRequiredService<TicketMaintenanceService>();
+            _aiClient = _privateServices.GetRequiredService<IAiClient>();
+            _aiKeyEntryNotifier = _privateServices.GetRequiredService<AiKeyEntryNotifier>();
+        }
+        catch
+        {
+            (_privateServices as IDisposable)?.Dispose();
+            throw;
+        }
     }
 
     private IServiceProvider ConfigurePrivateServices(ProxyUrl? proxyUrl, ILogger logger)
@@ -151,7 +161,7 @@ public class TicketBotService : IHostedService
         _logger.Info("斜杠命令模块已加载。");
 
         // 登录和启动
-        await _client.LoginAsync(TokenType.Bot, _token.Value);
+        await _client.LoginAsync(TokenType.Bot, _token);
         await _client.StartAsync();
 
         _logger.Info("TicketBotService 已启动，等待连接完成...");

@@ -1,5 +1,4 @@
-﻿using Lunarium.Common;
-using Lunarium.Common.Net;
+﻿using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
 using Lunarium.Bot.Framework;
@@ -23,9 +22,6 @@ public class Program
             // === 代理 ===
             var proxyUrl = ProxyUrl.FromEnvironment();
 
-            // === Bot Token ===
-            var token = EnvVar.GetRequired("TICKET_BOT_TOKEN");
-
             // 配置主机服务
             var host = Host.CreateDefaultBuilder(args)
                 .ConfigureLogging((context, logging) =>
@@ -44,7 +40,7 @@ public class Program
                         // 添加 Bot 服务
                         .AddHostedService<TicketBotService>(provider =>
                         {
-                            return new TicketBotService(token, _rootLogger, proxyUrl);
+                            return new TicketBotService(_rootLogger, proxyUrl);
                         });
                 })
                 .Build();
