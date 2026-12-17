@@ -19,7 +19,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         ILogger logger,
         DocumentStore<ViolationLedgerDocument> store)
     {
-        _logger = logger.ForContext("Moderation.Ledger");
+        _logger = logger.ForContext("Enforcement.ViolationLedgerService");
         _store = store;
 
         LoadFromStore();

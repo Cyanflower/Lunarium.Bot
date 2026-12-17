@@ -20,10 +20,9 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 {
     private const int TriageWorkerCount = 3;
     private static readonly TimeSpan AiDismissCooldown = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan GhostScanInterval = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan CachePersistInterval = TimeSpan.FromMinutes(10);
 
     private readonly ILogger _logger;
+    private readonly ILogger _audit;
     private readonly ConfigLoader<ModerationConfig> _configLoader;
     private readonly ForumMessageCache _cache;
     private readonly RuleDetectionEngine _ruleEngine;
@@ -62,7 +61,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         EnforcementExecutor executor,
         IDiscordEnforcementGateway discordGateway)
     {
-        _logger = logger.ForContext("Moderation.Workflow");
+        _logger = logger.ForContext("Workflow.ModerationWorkflowService");
+        _audit = logger.ForContext("Audit.ModerationWorkflow");
         _configLoader = configLoader;
         _cache = cache;
         _ruleEngine = ruleEngine;
@@ -83,7 +83,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         _runCts = new CancellationTokenSource();
         var token = _runCts.Token;
-        var tasks = new List<Task>(TriageWorkerCount + 2);
+        var tasks = new List<Task>(TriageWorkerCount);
 
         for (var i = 0; i < TriageWorkerCount; i++)
         {
@@ -91,8 +91,6 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             tasks.Add(Task.Run(() => RunTriageWorkerAsync(workerId, token), CancellationToken.None));
         }
 
-        tasks.Add(Task.Run(() => RunGhostScanLoopAsync(token), CancellationToken.None));
-        tasks.Add(Task.Run(() => RunCacheMaintenanceLoopAsync(token), CancellationToken.None));
         _backgroundTasks = tasks;
 
         _logger.Info("风控工作流已启动: TriageWorkers={Workers}", TriageWorkerCount);
@@ -447,6 +445,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
         }
 
+        _audit.Info(
+            "单据判定误报忽略: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}",
+            updated, updated.GuildId, updated.TargetUserId, actorId);
+
         return (true, null, updated);
     }
 
@@ -507,6 +509,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             var refreshedGrey = ModerationCardBuilder.BuildAiDismissedLogCard(updated, reopenedByActorId: actorId);
             await _discordGateway.EditCardAsync(updated.AuditLogChannelId, updated.AuditLogMessageId, refreshedGrey, cancellationToken);
         }
+
+        _audit.Info(
+            "AI 放行单据人工捞回转审: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}",
+            updated, updated.GuildId, updated.TargetUserId, actorId);
 
         return (true, null, updated);
     }
@@ -672,16 +678,27 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             }
         }
 
+        _audit.Info(
+            "撤销违规记录: RecordId={RecordId}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, LinkedCase={Case}, RemoveTimeout={RemoveTimeout}, Reason={Reason}",
+            ViolationRecord.FormatId(recordId), guildId, record.UserId, actorId, linkedCase?.ToString() ?? "无", removeTimeout, reason.Trim());
+
         return (true, null, record, timeoutNote);
     }
 
     /// <summary><c>/风控 清零</c>：软清零用户活跃违规计数。</summary>
-    public Task<UserLedgerReset> ResetUserLedgerAsync(
+    public async Task<UserLedgerReset> ResetUserLedgerAsync(
         ulong guildId,
         ulong userId,
         ulong actorId,
-        string reason) =>
-        _ledger.ResetUserStreakAsync(guildId, userId, actorId, reason.Trim(), DateTimeOffset.UtcNow);
+        string reason)
+    {
+        var trimmed = reason.Trim();
+        var reset = await _ledger.ResetUserStreakAsync(guildId, userId, actorId, trimmed, DateTimeOffset.UtcNow);
+        _audit.Info(
+            "手工清零违规计数: GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, Reason={Reason}",
+            guildId, userId, actorId, trimmed);
+        return reset;
+    }
 
     #endregion
 
@@ -833,6 +850,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     }
                 }
 
+                _audit.Info(
+                    "AI 预审自动放行: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Rules={Rules}, Confidence={Confidence}",
+                    dismissedCase, trigger.GuildId, trigger.UserId, string.Join(',', trigger.MatchedRules), outcome.Snapshot.Confidence);
+
                 return;
             }
 
@@ -897,6 +918,16 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     await _caseStore.UpdateCaseAsync(pendingCase.CaseId, c => c.AuditLogMessageId = auditMsgId);
                 }
             }
+
+            _audit.Info(
+                "风控单据转人工审批: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Rules={Rules}, AiFallback={AiFallback}, Confidence={Confidence}, Threads={ThreadCount}",
+                pendingCase,
+                trigger.GuildId,
+                trigger.UserId,
+                string.Join(',', trigger.MatchedRules),
+                outcome.Snapshot.AiFallback,
+                outcome.Snapshot.Confidence,
+                pendingCase.InvolvedThreadIds.Count);
         }
         finally
         {
@@ -964,76 +995,40 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    private async Task RunGhostScanLoopAsync(CancellationToken cancellationToken)
+    /// <summary>执行一次幽灵顶帖到期候选扫描（由 <c>GhostBumpScanJob</c> 定时调度）。</summary>
+    public int RunGhostScanOnce(DateTimeOffset? now = null)
     {
-        using var timer = new PeriodicTimer(GhostScanInterval);
-        try
-        {
-            while (await timer.WaitForNextTickAsync(cancellationToken))
-            {
-                try
-                {
-                    var triggers = _ghostTracker.ProcessDueChecks(
-                        DateTimeOffset.UtcNow,
-                        guildId => _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var cfg)
-                            ? cfg.Thresholds
-                            : null);
+        var triggers = _ghostTracker.ProcessDueChecks(
+            now ?? DateTimeOffset.UtcNow,
+            guildId => _configLoader.Value.DeployGuildConfig.TryGetValue(guildId, out var cfg)
+                ? cfg.Thresholds
+                : null);
 
-                    foreach (var trigger in triggers)
-                    {
-                        EnqueueOrMergeTrigger(trigger);
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error(ex, "幽灵顶帖定时巡检异常");
-                }
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        foreach (var trigger in triggers)
         {
+            EnqueueOrMergeTrigger(trigger);
         }
+
+        return triggers.Count;
     }
 
-    private async Task RunCacheMaintenanceLoopAsync(CancellationToken cancellationToken)
+    /// <summary>执行一次过期消息缓存与 AI 放行冷却清理（由 <c>CacheMaintenanceJob</c> 定时调度）。</summary>
+    public async Task<(int PrunedMessages, int RemovedCooldowns)> RunCacheMaintenanceOnceAsync(DateTimeOffset? now = null)
     {
-        using var timer = new PeriodicTimer(CachePersistInterval);
-        try
-        {
-            while (await timer.WaitForNextTickAsync(cancellationToken))
-            {
-                try
-                {
-                    var now = DateTimeOffset.UtcNow;
-                    _cache.Prune(now);
-                    await _cache.SaveAndFlushAsync();
+        var timestamp = now ?? DateTimeOffset.UtcNow;
+        var prunedMessages = _cache.Prune(timestamp);
+        await _cache.SaveAndFlushAsync();
 
-                    // 清理过期的 AI 放行冷却条目
-                    foreach (var (key, until) in _dismissCooldowns.ToArray())
-                    {
-                        if (until <= now)
-                        {
-                            _dismissCooldowns.TryRemove(key, out _);
-                        }
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error(ex, "论坛消息缓存定期维护失败");
-                }
+        var removedCooldowns = 0;
+        foreach (var (key, until) in _dismissCooldowns.ToArray())
+        {
+            if (until <= timestamp && _dismissCooldowns.TryRemove(key, out _))
+            {
+                removedCooldowns++;
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
+
+        return (prunedMessages, removedCooldowns);
     }
 
     #endregion

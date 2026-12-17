@@ -1,6 +1,8 @@
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Common.Debounce;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Lunarium.Bot.Moderation.Detection;
 
@@ -8,25 +10,44 @@ namespace Lunarium.Bot.Moderation.Detection;
 /// 24 小时论坛消息双索引滑动缓存 + 幽灵顶帖观察状态管理。
 /// <para>
 /// 供规则检测引擎与 AI 预审只读工具共享，保证零额外 Discord REST 消耗；
-/// 定期及优雅停机时通过 <see cref="DocumentStore{T}"/> 轻度持久化，重启不丢失近 24h 上下文与待观察幽灵顶帖。
+/// 通过 <see cref="DirtyDebouncer"/> 按脏标记防抖周期落盘，并在优雅停机时强制刷新 <see cref="DocumentStore{T}"/>，
+/// 重启不丢失近 24h 上下文与待观察幽灵顶帖。
 /// </para>
 /// </summary>
 public sealed class ForumMessageCache : IAsyncDisposable
 {
     private static readonly TimeSpan RetentionWindow = TimeSpan.FromHours(25);
+    private static readonly TimeSpan DefaultPersistInterval = TimeSpan.FromSeconds(30);
 
     private readonly ILogger _logger;
     private readonly DocumentStore<MessageWindowDocument> _store;
+    private readonly DirtyDebouncer _persistDebouncer;
     private readonly object _gate = new();
     private readonly Dictionary<ulong, GuildCacheState> _guilds = new();
-    private bool _dirty;
+    private int _disposed;
 
+    [ActivatorUtilitiesConstructor]
     public ForumMessageCache(
         ILogger logger,
         DocumentStore<MessageWindowDocument> store)
+        : this(logger, store, DefaultPersistInterval)
     {
-        _logger = logger.ForContext("Moderation.MessageCache");
+    }
+
+    internal ForumMessageCache(
+        ILogger logger,
+        DocumentStore<MessageWindowDocument> store,
+        TimeSpan persistInterval)
+    {
+        _logger = logger.ForContext("Detection.ForumMessageCache");
         _store = store;
+        _persistDebouncer = Debouncer.CreateDirty(
+            PersistSnapshotAsync,
+            persistInterval,
+            new DirtyDebouncer.Options
+            {
+                OnError = ex => _logger.Error(ex, "论坛消息滑窗缓存防抖落盘失败"),
+            });
 
         LoadFromStore();
     }
@@ -96,7 +117,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
                     && message.CreatedAt <= check.Deadline);
             }
 
-            _dirty = true;
+            MarkDirty();
             return message.Clone();
         }
     }
@@ -118,7 +139,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
 
             message.DeletedAt = deletedAt;
             message.DeleteActorKind = actorKind;
-            _dirty = true;
+            MarkDirty();
             return message.Clone();
         }
     }
@@ -179,7 +200,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
             }
 
             guildState.PendingGhostChecks.Add(check);
-            _dirty = true;
+            MarkDirty();
         }
     }
 
@@ -206,7 +227,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
                     }
 
                     guildState.PendingGhostChecks.RemoveAt(i);
-                    _dirty = true;
+                    MarkDirty();
 
                     // 二次确认观察期内无未删除的实质补发
                     var recovered = guildState.MessagesByThread.TryGetValue(check.ThreadId, out var threadMsgs)
@@ -240,7 +261,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
             }
 
             guildState.ConfirmedGhostBumps.Add(confirmed);
-            _dirty = true;
+            MarkDirty();
         }
     }
 
@@ -383,7 +404,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
             {
                 meta.OwnerId = ownerId;
                 meta.UpdatedAt = DateTimeOffset.UtcNow;
-                _dirty = true;
+                MarkDirty();
             }
         }
     }
@@ -441,44 +462,46 @@ public sealed class ForumMessageCache : IAsyncDisposable
 
             if (removedCount > 0)
             {
-                _dirty = true;
+                MarkDirty();
             }
         }
 
         return removedCount;
     }
 
-    /// <summary>若有变更则将当前 24h 滑动窗口快照落盘。</summary>
+    /// <summary>若有变更（或指定强制）则立即将当前 24h 滑动窗口快照落盘。</summary>
     public async Task SaveAndFlushAsync(bool force = false)
     {
-        var shouldFlush = false;
-
-        lock (_gate)
+        if (Volatile.Read(ref _disposed) != 0)
         {
-            if (force || _dirty)
-            {
-                SaveLocked();
-                _dirty = false;
-                shouldFlush = true;
-            }
+            return;
         }
 
-        if (shouldFlush)
+        if (force || _persistDebouncer.IsDirty)
         {
-            await _store.FlushAsync();
+            await _persistDebouncer.ExecuteNowAsync();
         }
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
             Prune(DateTimeOffset.UtcNow);
-            await SaveAndFlushAsync(force: true);
+            await _persistDebouncer.ExecuteNowAsync();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "退出时刷新论坛消息缓存失败");
+        }
+        finally
+        {
+            await _persistDebouncer.DisposeAsync();
         }
     }
 
@@ -528,33 +551,50 @@ public sealed class ForumMessageCache : IAsyncDisposable
             _guilds.Count, loadedMessages, loadedPendingGhosts);
     }
 
-    private void SaveLocked()
+    private void MarkDirty()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         try
         {
-            var document = new MessageWindowDocument
-            {
-                Guilds = _guilds.Select(pair => new MessageWindowGuildBucket
-                {
-                    GuildId = pair.Key,
-                    Threads = pair.Value.Threads.Values.Select(t => t.Clone()).ToList(),
-                    Messages = pair.Value.MessagesById.Values
-                        .OrderBy(m => m.CreatedAt)
-                        .ThenBy(m => m.MessageId)
-                        .Select(m => m.Clone())
-                        .ToList(),
-                    PendingGhostChecks = pair.Value.PendingGhostChecks.Select(p => p.Clone()).ToList(),
-                    ConfirmedGhostBumps = pair.Value.ConfirmedGhostBumps.Select(g => g.Clone()).ToList(),
-                }).ToList(),
-            };
-
-            _store.Set(document);
+            _persistDebouncer.MarkDirty();
         }
-        catch (Exception ex)
+        catch (ObjectDisposedException)
         {
-            _logger.Error(ex, "序列化论坛消息滑窗缓存失败");
+            // 停机收尾阶段忽略并发晚到的脏标记
         }
     }
+
+    private async Task PersistSnapshotAsync(CancellationToken _)
+    {
+        MessageWindowDocument document;
+        lock (_gate)
+        {
+            document = BuildDocumentLocked();
+        }
+
+        _store.Set(document);
+        await _store.FlushAsync();
+    }
+
+    private MessageWindowDocument BuildDocumentLocked() => new()
+    {
+        Guilds = _guilds.Select(pair => new MessageWindowGuildBucket
+        {
+            GuildId = pair.Key,
+            Threads = pair.Value.Threads.Values.Select(t => t.Clone()).ToList(),
+            Messages = pair.Value.MessagesById.Values
+                .OrderBy(m => m.CreatedAt)
+                .ThenBy(m => m.MessageId)
+                .Select(m => m.Clone())
+                .ToList(),
+            PendingGhostChecks = pair.Value.PendingGhostChecks.Select(p => p.Clone()).ToList(),
+            ConfirmedGhostBumps = pair.Value.ConfirmedGhostBumps.Select(g => g.Clone()).ToList(),
+        }).ToList(),
+    };
 
     private GuildCacheState GetOrCreateGuildLocked(ulong guildId)
     {

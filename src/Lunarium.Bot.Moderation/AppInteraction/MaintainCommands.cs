@@ -7,6 +7,7 @@ using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.Interaction;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Common;
 using Lunarium.Common.UID;
 using Lunarium.Logging;
 using Microsoft.Extensions.Options;
@@ -136,7 +137,7 @@ public sealed class MaintainCommands : InteractionModuleBase<SocketInteractionCo
             var deployer = _configLoader.Value.DeployerConfig;
             var options = _aiOptions.CurrentValue;
             var hasEnvKey = !string.IsNullOrWhiteSpace(options.ApiKeyEnvironmentVariable)
-                            && !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(options.ApiKeyEnvironmentVariable));
+                            && EnvVar.Get(options.ApiKeyEnvironmentVariable) is not null;
 
             var card = BuildAiStatusCard(
                 deployer: deployer,

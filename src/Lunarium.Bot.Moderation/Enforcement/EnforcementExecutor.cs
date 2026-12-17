@@ -104,6 +104,7 @@ public sealed record CaseExecutionInput
 public sealed class EnforcementExecutor
 {
     private readonly ILogger _logger;
+    private readonly ILogger _audit;
     private readonly ModerationCaseStore _caseStore;
     private readonly ViolationLedgerService _ledger;
     private readonly IArchiveRpcClient _archiveRpc;
@@ -116,7 +117,8 @@ public sealed class EnforcementExecutor
         IArchiveRpcClient archiveRpc,
         IDiscordEnforcementGateway discordGateway)
     {
-        _logger = logger.ForContext("Moderation.Enforcement");
+        _logger = logger.ForContext("Enforcement.EnforcementExecutor");
+        _audit = logger.ForContext("Audit.Enforcement");
         _caseStore = caseStore;
         _ledger = ledger;
         _archiveRpc = archiveRpc;
@@ -416,6 +418,18 @@ public sealed class EnforcementExecutor
         _logger.Info(
             "风控单据执行结束: Case={Case}, GuildId={GuildId}, UserId={UserId}, Status={Status}, Tier={Tier}, RecordId={RecordId}",
             updated, updated.GuildId, updated.TargetUserId, finalStatus, exec.AppliedTier, exec.LedgerRecordId);
+        _audit.Info(
+            "处罚执行结束: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, Status={Status}, Tier={Tier}, TimeoutMinutes={TimeoutMinutes}, ThreadActions={ThreadActions}, PublicitySent={PublicitySent}, RecordId={RecordId}",
+            updated,
+            updated.GuildId,
+            updated.TargetUserId,
+            actorId,
+            finalStatus,
+            exec.AppliedTier,
+            actualTimeoutMinutes,
+            succeededThreadSummary ?? "无",
+            exec.PublicitySent,
+            exec.LedgerRecordId);
 
         return (true, null, updated);
     }
@@ -449,6 +463,13 @@ public sealed class EnforcementExecutor
                 Detail = "管理员确认其余失败步骤已手动处理完毕",
             });
         });
+
+        if (updated is not null)
+        {
+            _audit.Info(
+                "单据人工接管结案: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}",
+                updated, updated.GuildId, updated.TargetUserId, actorId);
+        }
 
         return (true, null, updated);
     }

@@ -9,6 +9,7 @@
     <PackageReference Include="System.Threading.RateLimiting" />
     <PackageReference Include="Lunarium.Logging" />
     <PackageReference Include="Lunarium.Logging.Hosting" />
+    <PackageReference Include="Lunarium.Scheduler" />
   </ItemGroup>
 
   <ItemGroup>

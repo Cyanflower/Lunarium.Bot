@@ -46,7 +46,7 @@ public sealed class DiscordAuditLogDeleteAuditor : IGhostDeleteAuditor
         DiscordSocketClient client,
         RateLimitedExecutor rateLimiter)
     {
-        _logger = logger.ForContext("Moderation.AuditLog");
+        _logger = logger.ForContext("Detection.DiscordAuditLogDeleteAuditor");
         _client = client;
         _rateLimiter = rateLimiter;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
@@ -133,7 +133,7 @@ public sealed class GhostBumpTracker
         RuleDetectionEngine ruleEngine,
         IGhostDeleteAuditor auditor)
     {
-        _logger = logger.ForContext("Moderation.GhostTracker");
+        _logger = logger.ForContext("Detection.GhostBumpTracker");
         _cache = cache;
         _ruleEngine = ruleEngine;
         _auditor = auditor;

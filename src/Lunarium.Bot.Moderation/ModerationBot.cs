@@ -10,6 +10,7 @@ using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Bot.Moderation.AppInteraction;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Jobs;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Moderation.Triage;
 using Lunarium.Bot.Moderation.Workflow;
@@ -17,6 +18,8 @@ using Lunarium.Common;
 using Lunarium.Common.Net;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
+using Lunarium.Logging.Extensions;
+using Lunarium.Scheduler;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -42,6 +45,7 @@ public sealed class ModerationBotService : IHostedService
     private readonly Notifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly ModerationWorkflowService _workflow;
+    private readonly LunariumScheduler _scheduler;
     private readonly IAiAgentRunner _agentRunner;
     private bool _isFirstTime = true;
 
@@ -61,6 +65,7 @@ public sealed class ModerationBotService : IHostedService
         _notifier = _privateServices.GetRequiredService<Notifier>();
         _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
         _workflow = _privateServices.GetRequiredService<ModerationWorkflowService>();
+        _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
         _agentRunner = _privateServices.GetRequiredService<IAiAgentRunner>();
 
         _logger.Info("✅ ModerationBotService 初始化完成。");
@@ -121,6 +126,11 @@ public sealed class ModerationBotService : IHostedService
             .AddSingleton<ModerationTriageService>()
             .AddSingleton<EnforcementExecutor>()
             .AddSingleton<ModerationWorkflowService>()
+            // ==== 定时调度任务（Lunarium.Scheduler） ====
+            .AddSingleton<GhostBumpScanJob>()
+            .AddSingleton<CacheMaintenanceJob>()
+            .AddSingleton<LunariumScheduler>(provider =>
+                new LunariumScheduler(provider, logger.ToMicrosoftLogger("Scheduler")))
             .BuildServiceProvider();
     }
 
@@ -149,7 +159,8 @@ public sealed class ModerationBotService : IHostedService
     {
         _logger.Info("正在停止 ModerationBotService...");
 
-        // 1. 先断开 Gateway 事件，避免停机期间继续写入缓存/入队
+        // 1. 先停调度器并断开 Gateway 事件，避免停机期间继续调度任务或写入缓存/入队
+        _scheduler.Stop();
         _client.Log -= _discordLogAdapter.Handle;
         _client.Ready -= ReadyAsync;
         _client.InteractionCreated -= HandleInteractionAsync;
@@ -157,7 +168,9 @@ public sealed class ModerationBotService : IHostedService
         _client.MessageDeleted -= _workflow.HandleMessageDeletedAsync;
         _healthMonitoring.RemoveConnectEventHandler();
 
-        // 2. 排空 AI 预审与定时巡检并刷新持久化缓存
+        await _scheduler.DisposeAsync();
+
+        // 2. 排空 AI 预审队列并刷新持久化缓存
         await _workflow.StopAsync();
 
         // 3. 停止 Discord 客户端
@@ -183,6 +196,14 @@ public sealed class ModerationBotService : IHostedService
             {
                 _healthMonitoring.AddConnectEventHandler();
                 _workflow.Start();
+
+                var timeZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
+                _scheduler
+                    .ScheduleInterval<GhostBumpScanJob>(intervalMinutes: 1, name: "幽灵顶帖巡检", timeZone: timeZone)
+                    .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: timeZone);
+                _scheduler.Start();
+                _logger.Info("定时任务调度器已启动:\n{Jobs}", _scheduler.GetAllJobsInfo());
+
                 _isFirstTime = false;
 
                 var guildIds = _configLoader.Value.DeployGuildConfig.Keys.ToList();

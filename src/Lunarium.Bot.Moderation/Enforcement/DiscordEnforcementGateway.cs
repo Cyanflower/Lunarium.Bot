@@ -28,7 +28,7 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
         DiscordSocketClient client,
         RateLimitedExecutor rateLimiter)
     {
-        _logger = logger.ForContext("Moderation.DiscordGateway");
+        _logger = logger.ForContext("Enforcement.DiscordEnforcementGateway");
         _client = client;
         _rateLimiter = rateLimiter;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);

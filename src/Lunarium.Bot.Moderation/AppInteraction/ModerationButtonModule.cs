@@ -34,7 +34,7 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         ViolationLedgerService ledger,
         ModerationWorkflowService workflow)
     {
-        _logger = logger.ForContext("AppInteraction.ModerationButton");
+        _logger = logger.ForContext("AppInteraction.ModerationButtonModule");
         _configLoader = configLoader;
         _caseStore = caseStore;
         _ledger = ledger;

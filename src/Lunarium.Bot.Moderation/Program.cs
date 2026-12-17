@@ -16,7 +16,7 @@ public static class Program
         try
         {
             rootLogger = LogConfigurator.Initialize();
-            var mainLogger = rootLogger.ForContext("Main");
+            var mainLogger = rootLogger.ForContext("Program");
 
             var proxyUrl = ProxyUrl.FromEnvironment();
             var token = EnvVar.GetRequired("MODERATION_BOT_TOKEN");

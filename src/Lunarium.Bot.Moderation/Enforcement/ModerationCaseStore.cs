@@ -11,6 +11,7 @@ namespace Lunarium.Bot.Moderation.Enforcement;
 public sealed class ModerationCaseStore : IAsyncDisposable
 {
     private readonly ILogger _logger;
+    private readonly ILogger _audit;
     private readonly DocumentStore<ModerationCaseDocument> _store;
     private readonly object _gate = new();
     private readonly Dictionary<int, ModerationCase> _cases = new();
@@ -21,7 +22,8 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         ILogger logger,
         DocumentStore<ModerationCaseDocument> store)
     {
-        _logger = logger.ForContext("Moderation.CaseStore");
+        _logger = logger.ForContext("Enforcement.ModerationCaseStore");
+        _audit = logger.ForContext("Audit.ModerationCaseStore");
         _store = store;
 
         LoadFromStore();
@@ -145,6 +147,9 @@ public sealed class ModerationCaseStore : IAsyncDisposable
                         Action = "重启恢复",
                         Detail = "上次执行中断，已置为部分失败，可点击「重试失败步骤」继续完成",
                     });
+                    _audit.Warning(
+                        "单据重启恢复: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Transition=Executing->PartialFailed",
+                        item, item.GuildId, item.TargetUserId);
                 }
 
                 _cases[item.CaseId] = item;

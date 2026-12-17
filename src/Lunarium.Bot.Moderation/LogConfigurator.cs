@@ -7,8 +7,8 @@ public static class LogConfigurator
 {
     public const string RootContext = "ModerationBot";
 
-    private static readonly List<string> AuditOnlyPrefixes = [$"{RootContext}.Audit"];
-    private static readonly List<string> SharedAuditPrefixes = [$"{RootContext}.AppInteraction"];
+    internal static readonly List<string> AuditOnlyPrefixes = [$"{RootContext}.Audit"];
+    internal static readonly List<string> SharedAuditPrefixes = [$"{RootContext}.AppInteraction"];
 
     public static ILogger Initialize()
     {

@@ -38,7 +38,7 @@ public sealed class ModerationTriageService
         ForumMessageCache cache,
         ViolationLedgerService ledger)
     {
-        _logger = logger.ForContext("Moderation.Triage");
+        _logger = logger.ForContext("Triage.ModerationTriageService");
         _configLoader = configLoader;
         _agentRunner = agentRunner;
         _cache = cache;

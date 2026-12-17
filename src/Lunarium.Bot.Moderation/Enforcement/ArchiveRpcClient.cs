@@ -45,7 +45,7 @@ public sealed class LocalArchiveRpcClient : IArchiveRpcClient, IDisposable
     public LocalArchiveRpcClient(ILogger logger, Uri baseAddress, string? authToken)
     {
         _httpClient = new LocalHttpClient(
-            logger.ForContext("Moderation.ArchiveRpc"),
+            logger.ForContext("Enforcement.LocalArchiveRpcClient"),
             new LocalHttpClientOptions
             {
                 BaseAddress = baseAddress,
