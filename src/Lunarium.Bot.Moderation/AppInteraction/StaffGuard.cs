@@ -85,8 +85,17 @@ internal static class StaffGuard
         return failure is null ? (guildConfig, null) : (null, failure);
     }
 
-    private static HashSet<ulong> BuildBypassSet(ConfigLoader<ModerationConfig> configLoader) =>
-        configLoader.Value.DeployerConfig.DeployerIds
-            .Append(configLoader.Value.DeployerConfig.MaintainerId)
-            .ToHashSet();
+    /// <summary>校验当前用户是否是部署者或维护者（仅走 RequireMaintainer，不受频道范围收窄限制）。</summary>
+    public static Task<MessageComponent?> ValidateMaintainerAsync(
+        IInteractionContext context,
+        ConfigLoader<ModerationConfig> configLoader) =>
+        RuleEngine.ValidateAsync(
+            context,
+            new BaseRuleSet.RequireMaintainer(BuildBypassSet(configLoader)));
+
+    private static HashSet<ulong> BuildBypassSet(ConfigLoader<ModerationConfig> configLoader)
+    {
+        var deployer = configLoader.Value.DeployerConfig;
+        return MaintainerIds.Build(deployer.DeployerIds, deployer.MaintainerId);
+    }
 }

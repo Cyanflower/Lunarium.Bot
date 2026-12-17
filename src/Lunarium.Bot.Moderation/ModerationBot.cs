@@ -7,6 +7,7 @@ using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Moderation.AppInteraction;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
 using Lunarium.Bot.Moderation.Model;
@@ -41,6 +42,7 @@ public sealed class ModerationBotService : IHostedService
     private readonly Notifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly ModerationWorkflowService _workflow;
+    private readonly IAiAgentRunner _agentRunner;
     private bool _isFirstTime = true;
 
     public ModerationBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
@@ -59,6 +61,7 @@ public sealed class ModerationBotService : IHostedService
         _notifier = _privateServices.GetRequiredService<Notifier>();
         _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
         _workflow = _privateServices.GetRequiredService<ModerationWorkflowService>();
+        _agentRunner = _privateServices.GetRequiredService<IAiAgentRunner>();
 
         _logger.Info("✅ ModerationBotService 初始化完成。");
     }
@@ -125,6 +128,8 @@ public sealed class ModerationBotService : IHostedService
     {
         _logger.Info("启动 ModerationBotService...");
 
+        LogAiTriageStatusOnStartup();
+
         _client.Log += _discordLogAdapter.Handle;
         _client.Ready += ReadyAsync;
         _client.InteractionCreated += HandleInteractionAsync;
@@ -187,6 +192,9 @@ public sealed class ModerationBotService : IHostedService
                 await _notifier.SendLoginNotificationAsync(
                     _configLoader.Value.DeployerConfig.StatusChannelId,
                     guildIds);
+
+                // 启用 AI 预审但未配置 Key 时，在状态频道留一个仅部署者/维护者可用的输入入口
+                await NotifyAiKeyEntryIfNeededAsync();
             }
             else
             {
@@ -199,6 +207,42 @@ public sealed class ModerationBotService : IHostedService
         {
             _logger.Error(ex, "ReadyAsync 出现异常");
         }
+    }
+
+    private void LogAiTriageStatusOnStartup()
+    {
+        var deployer = _configLoader.Value.DeployerConfig;
+        if (!deployer.EnableAiTriage)
+        {
+            _logger.Info("AI 预审: 已在配置中关闭（DeployerConfig.EnableAiTriage = false）");
+        }
+        else if (_agentRunner.IsAvailable)
+        {
+            _logger.Info("AI 预审: 已启用（Model={Model}, ReasoningEffort={Effort}）",
+                deployer.AiModel, deployer.AiReasoningEffort);
+        }
+        else
+        {
+            _logger.Warning(
+                "AI 预审: 未找到 API Key，将暂降级转人工。请设置环境变量 DEEPSEEK_API_KEY，或使用 /维护 设置ai密钥 在运行期设置");
+        }
+    }
+
+    /// <summary>启用 AI 预审且未配置 Key 时，在状态频道发一条带"输入"按钮的提示（仅首次就绪）。</summary>
+    private async Task NotifyAiKeyEntryIfNeededAsync()
+    {
+        if (!_configLoader.Value.DeployerConfig.EnableAiTriage || _agentRunner.IsAvailable)
+        {
+            return;
+        }
+
+        await _notifier.SendKeyEntryMessageAsync(
+            _configLoader.Value.DeployerConfig.StatusChannelId,
+            ModerationAiKeyEntry.ButtonCustomId,
+            """
+            论坛风控 AI 预审需要 DeepSeek API Key。
+            仅部署者/维护者可点击下方按钮输入；密钥只保存在进程内存中，重启后会自动回落到环境变量。
+            """);
     }
 
     private async Task HandleMessageReceivedAsync(SocketMessage message)

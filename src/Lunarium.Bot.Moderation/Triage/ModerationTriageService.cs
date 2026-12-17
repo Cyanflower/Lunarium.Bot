@@ -61,7 +61,7 @@ public sealed class ModerationTriageService
         {
             _logger.Warning("AI 预审未配置 API Key，已降级转人工: GuildId={GuildId}, UserId={UserId}",
                 trigger.GuildId, trigger.UserId);
-            return BuildFallback(trigger, "未配置 DEEPSEEK_API_KEY，已跳过 AI 预审并转人工审批");
+            return BuildFallback(trigger, "未配置 AI API Key（环境变量与运行期均未设置），已跳过 AI 预审并转人工审批");
         }
 
         var tools = ModerationTriageTools.BuildForGuild(
