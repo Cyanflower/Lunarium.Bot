@@ -84,6 +84,7 @@ tests/agent/.env
 tests/agent/guild/
 # OpsLog
 synced_logs
+synced_logs_from_BotCenterVPS
 # 框架库参考
 Discord.Net/
 # 参考项目（OPZ Hub）
