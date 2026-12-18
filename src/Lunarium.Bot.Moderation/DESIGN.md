@@ -197,6 +197,9 @@ public sealed class ModerationConfig : BotConfig<GuildConfig>
 
 public sealed class GuildConfig : IValidatableObject
 {
+    /// <summary>运行模式（Active 正常 / ObserveOnly 仅观察不出手 / ReadOnly 只读不触发新卡片，支持 /维护 编辑配置 热切换）。</summary>
+    public ModerationMode Mode { get; set; } = ModerationMode.Active;
+
     /// <summary>需要监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
     public List<ulong> MonitorForumChannelIds { get; set; } = [];
 
