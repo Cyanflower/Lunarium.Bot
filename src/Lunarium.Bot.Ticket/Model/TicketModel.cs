@@ -17,6 +17,9 @@ public sealed class TicketData
     /// <summary>工单频道ID（Tick-0001）。为 0 表示尚未创建，启动对账时会按频道名认领或重建。</summary>
     public ulong ChannelId { get; set; }
 
+    /// <summary>工单频道首条开场消息ID（用于关闭后同步禁用消息上的关闭按钮）。旧工单为 0。</summary>
+    public ulong StartMessageId { get; set; }
+
     /// <summary>状态消息所在频道ID（投诉记录频道，建单时快照，防配置变更后找不回旧消息）。</summary>
     public ulong StatusChannelId { get; set; }
 

@@ -74,6 +74,9 @@ public sealed class TicketCrawler
             }
         }
 
+        // 忽略标注系统消息：其正文为空且带被标注消息引用，原样落盘会在归档 HTML 中产生空白“回复消息”气泡
+        raw.RemoveAll(m => m.Type == MessageType.ChannelPinnedMessage);
+
         // GetMessagesAsync 返回"新→旧"，归档按时间正序渲染
         raw.Reverse();
 

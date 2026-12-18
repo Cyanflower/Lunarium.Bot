@@ -1,4 +1,5 @@
 using Discord;
+using Discord.Interactions;
 
 using Lunarium.Bot.Ticket.Model;
 
@@ -6,14 +7,21 @@ namespace Lunarium.Bot.Ticket.Component;
 
 public static partial class ComponentTemplate
 {
-    /// <summary>工单频道创建时发送的开场消息（之后不再变化）。</summary>
+    /// <summary>工单频道创建时发送的开场消息（关闭后按钮会同步更新为禁用态）。</summary>
     public static class StartMessage
     {
-        public static MessageComponent ToComponent(int ticketId, ulong ticketCreatorId, string content)
+        public const string ClosePrefix = "ticket:close";
+        public const string ClosedPrefix = "ticket:closed";
+
+        public static MessageComponent ToComponent(
+            int ticketId,
+            ulong ticketCreatorId,
+            string content,
+            bool isClosed = false)
         {
             return new ComponentBuilderV2().WithContainer(container =>
             {
-                container.WithAccentColor(Color.Blue);
+                container.WithAccentColor(isClosed ? Color.LightGrey : Color.Blue);
                 container.WithTextDisplay($"## 📋 社区服务中心 | {TicketData.FormatId(ticketId)}");
                 container.WithSeparator();
                 container.WithTextDisplay("""
@@ -43,9 +51,61 @@ public static partial class ComponentTemplate
                 container.WithSeparator();
                 container.WithTextDisplay($"""
                 提交人：<@{ticketCreatorId}>
+                -# 以下按钮仅管理组可操作
                 """);
+                container.WithActionRow(row =>
+                {
+                    if (isClosed)
+                    {
+                        row.WithButton(
+                            label: "工单已关闭",
+                            customId: $"{ClosedPrefix}:{ticketId}",
+                            style: ButtonStyle.Secondary,
+                            emote: new Emoji("🔒"),
+                            disabled: true);
+                    }
+                    else
+                    {
+                        row.WithButton(
+                            label: "关闭工单",
+                            customId: $"{ClosePrefix}:{ticketId}",
+                            style: ButtonStyle.Danger,
+                            emote: new Emoji("🔒"));
+                    }
+                });
             })
             .Build();
+        }
+    }
+
+    /// <summary>关闭工单的二次确认模态窗（customId 带工单号，关闭说明可选）。</summary>
+    public static class CloseModal
+    {
+        /// <summary>模态窗 customId 前缀；实际 ID 为 <c>modal:ticket:close:{ticketId}</c>。</summary>
+        public const string ModalCustomIdPrefix = "modal:ticket:close";
+
+        public static Modal ToModal(int ticketId)
+        {
+            return new ModalBuilder()
+                .WithTitle($"关闭 {TicketData.FormatId(ticketId)}")
+                .WithCustomId($"{ModalCustomIdPrefix}:{ticketId}")
+                .AddTextInput(
+                    label: "关闭说明（可选）",
+                    customId: "reason",
+                    placeholder: "留空则直接关闭；填写后将记录在频道关闭通告内",
+                    style: TextInputStyle.Paragraph,
+                    maxLength: 1000,
+                    required: false)
+                .Build();
+        }
+
+        public sealed class InteractionModal : IModal
+        {
+            public string Title => "关闭工单";
+
+            [ModalTextInput("reason")]
+            [RequiredInput(false)]
+            public string Reason { get; set; } = string.Empty;
         }
     }
 

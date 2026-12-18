@@ -189,6 +189,146 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
         }
     }
 
+    /// <summary>首条开场消息上的「关闭工单」按钮：鉴权后弹出二次确认模态窗。</summary>
+    [ComponentInteraction("ticket:close:*", ignoreGroupNames: true)]
+    public async Task CloseFromStartMessageAsync(string ticketIdText)
+    {
+        using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
+        try
+        {
+            if (Context.Interaction is not SocketMessageComponent component)
+            {
+                await RespondAsync(components: MessagePrefab.FunctionFail("当前交互不是消息组件交互"), ephemeral: true);
+                return;
+            }
+
+            var resolved = await ResolveAndAuthorizeFromCustomIdAsync(track, ticketIdText);
+            if (!resolved.Success)
+            {
+                await RespondAsync(components: resolved.Failure, ephemeral: true);
+                return;
+            }
+
+            var ticket = resolved.Ticket!;
+
+            if (ticket.Status is TicketStatus.Closed or TicketStatus.Archived)
+            {
+                await TryMarkStartMessageClosedAsync(component.Message, ticket);
+                var statusText = ticket.Status == TicketStatus.Archived ? "已归档" : "已关闭";
+                await RespondAsync(
+                    components: MessagePrefab.AnyNotifier($"工单 {ticket} {statusText}，无需重复操作", $"### {statusText}"),
+                    ephemeral: true);
+                return;
+            }
+
+            if (ticket.Status != TicketStatus.Open)
+            {
+                await RespondAsync(
+                    components: MessagePrefab.AnyNotifier($"工单当前状态为 {ticket.Status}，无法关闭", "### 状态不符"),
+                    ephemeral: true);
+                return;
+            }
+
+            // 兼容发完首条消息后未来得及落盘坐标的异常态：补回并立即落盘，
+            // 避免填写模态窗期间进程重启后关闭流程仍从磁盘读到 0，无法禁用开场消息按钮
+            if (ticket.StartMessageId == 0)
+            {
+                ticket.StartMessageId = component.Message.Id;
+                try
+                {
+                    await _ticketManager.SaveAsync(ticket);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.Warning(ex, "补存工单首条消息坐标失败: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
+                        ticket, Context.Channel?.Id, component.Message.Id);
+                }
+            }
+
+            // 不 defer：模态窗本身就是这次交互的响应
+            await RespondWithModalAsync(ComponentTemplate.CloseModal.ToModal(ticket.Id));
+        }
+        catch (Exception ex)
+        {
+            track.Error(ex, "首条消息关闭按钮处理失败: TicketId={TicketId} GuildId={GuildId} ChannelId={ChannelId} UserId={UserId}",
+                ticketIdText, Context.Guild?.Id, Context.Channel?.Id, Context.User.Id);
+            await TryReportFailureAsync("打开关闭确认窗口时发生内部错误");
+        }
+    }
+
+    /// <summary>首条开场消息关闭确认模态窗提交：二次鉴权后执行关闭工作流。</summary>
+    [ModalInteraction("modal:ticket:close:*", ignoreGroupNames: true)]
+    public async Task CloseModalFromStartMessageAsync(string ticketIdText, ComponentTemplate.CloseModal.InteractionModal modal)
+    {
+        using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
+        try
+        {
+            if (Context.Interaction is not SocketModal)
+            {
+                await RespondAsync(components: MessagePrefab.FunctionFail("当前交互不是模态窗交互"), ephemeral: true);
+                return;
+            }
+
+            // 二次鉴权：弹窗打开期间权限或工单状态可能已变化
+            var resolved = await ResolveAndAuthorizeFromCustomIdAsync(track, ticketIdText);
+            if (!resolved.Success)
+            {
+                await RespondAsync(components: resolved.Failure, ephemeral: true);
+                return;
+            }
+
+            var guild = resolved.Guild!;
+            var ticket = resolved.Ticket!;
+
+            if (ticket.Status is TicketStatus.Closed or TicketStatus.Archived)
+            {
+                var statusText = ticket.Status == TicketStatus.Archived ? "已归档" : "已关闭";
+                await RespondAsync(
+                    components: MessagePrefab.AnyNotifier($"工单 {ticket} {statusText}，无需重复操作", $"### {statusText}"),
+                    ephemeral: true);
+                return;
+            }
+
+            if (!_ticketManager.TryBeginTransition(ticket.Id))
+            {
+                await RespondAsync(
+                    components: MessagePrefab.AnyNotifier("该工单正在被处理，请稍后重试", "### 请稍候"),
+                    ephemeral: true);
+                return;
+            }
+
+            try
+            {
+                if (ticket.Status != TicketStatus.Open)
+                {
+                    await RespondAsync(
+                        components: MessagePrefab.AnyNotifier($"工单当前状态为 {ticket.Status}，无法关闭", "### 状态不符"),
+                        ephemeral: true);
+                    return;
+                }
+
+                await DeferAsync(ephemeral: true);
+                track.Info("按钮关闭: Defer 完成，开始执行工作流: Ticket={Ticket} UserId={UserId}", ticket, Context.User.Id);
+
+                var reason = string.IsNullOrWhiteSpace(modal.Reason) ? null : modal.Reason.Trim();
+                var result = await _workflow.CloseAsync(guild, ticket, TicketActor.From(Context.User), reason);
+                track.Info("按钮关闭: 工作流完成 Success={Success} Message={Message}", result.Success, result.Message);
+
+                await TrySendResultAsync(result);
+            }
+            finally
+            {
+                _ticketManager.EndTransition(ticket.Id);
+            }
+        }
+        catch (Exception ex)
+        {
+            track.Error(ex, "关闭工单模态窗处理失败: TicketId={TicketId} GuildId={GuildId} ChannelId={ChannelId} UserId={UserId}",
+                ticketIdText, Context.Guild?.Id, Context.Channel?.Id, Context.User.Id);
+            await TryReportFailureAsync("关闭工单时发生内部错误");
+        }
+    }
+
     /// <summary>关闭通告上的「归档并删除频道」按钮。</summary>
     [ComponentInteraction("close:archive:delete:*", ignoreGroupNames: true)]
     public Task ArchiveDeleteFromNoticeAsync(string ticketId)
@@ -208,47 +348,20 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
         try
         {
-            if (!int.TryParse(ticketIdText, out var ticketId))
+            var resolved = await ResolveAndAuthorizeFromCustomIdAsync(track, ticketIdText);
+            if (!resolved.Success)
             {
-                await RespondAsync(components: MessagePrefab.FunctionFail("按钮参数无效"), ephemeral: true);
+                await RespondAsync(components: resolved.Failure, ephemeral: true);
                 return;
             }
 
-            if (Context.Guild is not SocketGuild guild)
-            {
-                await RespondAsync(components: MessagePrefab.FunctionFail("解析服务器信息失败"), ephemeral: true);
-                return;
-            }
-
-            if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
-            {
-                await RespondAsync(components: MessagePrefab.ConfigFail("当前配置中并无本服务器配置"), ephemeral: true);
-                return;
-            }
-
-            // customId 里的工单号可能被复用到其它频道，必须用频道交叉校验；
-            // LoadAny 在归档后仍能读到磁盘数据，便于识别“已归档”并自我修复按钮状态
-            var ticket = _ticketManager.LoadAny(ticketId);
-            if (ticket is null
-                || ticket.GuildId != guild.Id
-                || ticket.ChannelId != Context.Channel.Id)
-            {
-                await RespondAsync(
-                    components: MessagePrefab.AnyFail("按钮与当前工单不匹配", "### 无法操作"),
-                    ephemeral: true);
-                return;
-            }
-
-            var failure = await ValidateAdminAsync(config);
-            if (failure is not null)
-            {
-                await RespondAsync(components: failure, ephemeral: true);
-                return;
-            }
+            var guild = resolved.Guild!;
+            var config = resolved.Config!;
+            var ticket = resolved.Ticket!;
 
             if (ticket.Status == TicketStatus.Archived)
             {
-                await TryMarkCloseNoticeArchivedAsync(ticketId, deleteChannel: null);
+                await TryMarkCloseNoticeArchivedAsync(ticket.Id, deleteChannel: null);
                 await RespondAsync(
                     components: MessagePrefab.AnyNotifier($"工单 {ticket} 已归档，无需重复操作", "### 已归档"),
                     ephemeral: true);
@@ -282,7 +395,7 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
 
                 if (result.Success)
                 {
-                    await TryMarkCloseNoticeArchivedAsync(ticketId, deleteChannel);
+                    await TryMarkCloseNoticeArchivedAsync(ticket.Id, deleteChannel);
                 }
 
                 await TrySendResultAsync(result);
@@ -294,8 +407,66 @@ public sealed class TicketManageHandle : InteractionModuleBase<SocketInteraction
         }
         catch (Exception ex)
         {
-            track.Error(ex, "关闭通告归档按钮处理失败");
+            track.Error(ex, "关闭通告归档按钮处理失败: TicketId={TicketId} GuildId={GuildId} ChannelId={ChannelId} UserId={UserId}",
+                ticketIdText, Context.Guild?.Id, Context.Channel?.Id, Context.User.Id);
             await TryReportFailureAsync("归档工单时发生内部错误");
+        }
+    }
+
+    /// <summary>
+    /// 按 customId 解析工单并完成频道一致性与管理组鉴权。
+    /// 范围校验（GuildId / ChannelId）排在 <see cref="BaseRuleSet.MaintainerBypass"/> 之前，
+    /// 防止按钮 customId 跨频道/跨服触发；同时使用 <see cref="TicketManager.LoadAny"/> 便于识别已归档工单并自愈按钮状态。
+    /// </summary>
+    private async Task<ResolvedTicket> ResolveAndAuthorizeFromCustomIdAsync(TrackScope track, string ticketIdText)
+    {
+        if (!int.TryParse(ticketIdText, out var ticketId))
+        {
+            return ResolvedTicket.Fail(MessagePrefab.FunctionFail("按钮参数无效"));
+        }
+
+        if (Context.Guild is not SocketGuild guild)
+        {
+            return ResolvedTicket.Fail(MessagePrefab.FunctionFail("解析服务器信息失败"));
+        }
+
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var config))
+        {
+            return ResolvedTicket.Fail(MessagePrefab.ConfigFail("当前配置中并无本服务器配置"));
+        }
+
+        var ticket = _ticketManager.LoadAny(ticketId);
+        if (ticket is null
+            || ticket.GuildId != guild.Id
+            || ticket.ChannelId != Context.Channel.Id)
+        {
+            return ResolvedTicket.Fail(MessagePrefab.AnyFail("按钮与当前工单不匹配", "### 无法操作"));
+        }
+
+        var failure = await ValidateAdminAsync(config);
+        if (failure is not null)
+        {
+            track.Warning("工单频道组件鉴权失败: Ticket={Ticket} GuildId={GuildId} ChannelId={ChannelId} UserId={UserId}",
+                ticket, guild.Id, Context.Channel.Id, Context.User.Id);
+            return ResolvedTicket.Fail(failure);
+        }
+
+        return new ResolvedTicket(guild, config, ticket, null);
+    }
+
+    /// <summary>把首条开场消息上的关闭按钮改为禁用态（自我修复旧状态）。</summary>
+    private async Task TryMarkStartMessageClosedAsync(IUserMessage message, TicketData ticket)
+    {
+        try
+        {
+            var components = ComponentTemplate.StartMessage.ToComponent(
+                ticket.Id, ticket.TicketCreator.UserId, ticket.Content, isClosed: true);
+            await message.ModifyAsync(props => props.Components = components);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "自我修复首条开场消息按钮状态失败: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
+                ticket, message.Channel.Id, message.Id);
         }
     }
 

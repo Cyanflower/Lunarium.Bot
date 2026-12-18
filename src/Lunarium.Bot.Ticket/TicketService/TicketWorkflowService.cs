@@ -254,6 +254,8 @@ public sealed class TicketWorkflowService
 
         await TrySetCreatorOverwriteAsync(guild, channel, ticket, CreatorReadOnlyPermissions);
 
+        await TryUpdateStartMessageClosedAsync(channel, ticket);
+
         await TrySendChannelNoticeAsync(
             channel,
             BuildCloseNoticeEmbed(ticket, actor, reason),
@@ -371,7 +373,7 @@ public sealed class TicketWorkflowService
         GuildConfig config,
         TicketData ticket)
     {
-        if (guild.GetChannel(config.TicketCategory) is not ICategoryChannel)
+        if (guild.GetChannel(config.TicketCategory) is not ICategoryChannel category)
         {
             _logger.Warning("工单频道分组不存在: {Ticket} CategoryId={CategoryId}", ticket, config.TicketCategory);
             return null;
@@ -393,7 +395,7 @@ public sealed class TicketWorkflowService
             {
                 props.CategoryId = config.TicketCategory;
                 props.Topic = $"工单 {ticket} | 提交人 {ticket.TicketCreator.DisplayName}";
-                props.PermissionOverwrites = BuildOverwrites(guild, config, ticket);
+                props.PermissionOverwrites = BuildOverwrites(guild, category, config, ticket);
                 // 年龄限制频道：Discord 禁止把 NSFW 频道的消息转发到普通频道，
                 // 工单里需要转发敏感内容时，非 NSFW 频道会直接失败
                 props.IsNsfw = true;
@@ -410,14 +412,25 @@ public sealed class TicketWorkflowService
         }
     }
 
-    private static List<Overwrite> BuildOverwrites(SocketGuild guild, GuildConfig config, TicketData ticket)
+    private static List<Overwrite> BuildOverwrites(
+        SocketGuild guild,
+        ICategoryChannel category,
+        GuildConfig config,
+        TicketData ticket)
     {
+        // Discord 已将标注权限拆分为独立的 PinMessages：仅在 Bot 自身在分组下拥有该权限时才写入覆写，
+        // 既避免分类级 @everyone 拒绝 PinMessages 导致标注失败，也防止 Bot 缺权限时建频道触发 403。
+        var canGrantPin = guild.CurrentUser.GuildPermissions.Administrator
+            || guild.CurrentUser.GetPermissions(category).PinMessages;
+        var botPermissions = canGrantPin ? WithPinMessages(BotPermissions) : BotPermissions;
+        var adminPermissions = canGrantPin ? WithPinMessages(AdminPermissions) : AdminPermissions;
+
         var overwrites = new List<Overwrite>
         {
             // 分类可能已经收紧了默认权限；这里显式再拒绝一次，保证默认成员进不来
             new(guild.EveryoneRole.Id, PermissionTarget.Role, new OverwritePermissions(viewChannel: PermValue.Deny)),
             new(ticket.TicketCreator.UserId, PermissionTarget.User, CreatorPermissions),
-            new(guild.CurrentUser.Id, PermissionTarget.User, BotPermissions),
+            new(guild.CurrentUser.Id, PermissionTarget.User, botPermissions),
         };
 
         foreach (var roleId in config.AllowManageTicketAdminRoleIds)
@@ -425,21 +438,53 @@ public sealed class TicketWorkflowService
             // 角色可能已被删除，传不存在的 ID 会让建频道请求 400
             if (guild.GetRole(roleId) is not null)
             {
-                overwrites.Add(new Overwrite(roleId, PermissionTarget.Role, AdminPermissions));
+                overwrites.Add(new Overwrite(roleId, PermissionTarget.Role, adminPermissions));
             }
         }
 
         return overwrites;
     }
 
+    /// <summary>
+    /// 在现有覆写基础上附加 <see cref="ChannelPermission.PinMessages"/>。
+    /// Discord.Net 3.20.2 的 <see cref="OverwritePermissions"/> 命名构造函数暂未提供该参数，按位合并即可。
+    /// </summary>
+    private static OverwritePermissions WithPinMessages(OverwritePermissions permissions) =>
+        new(permissions.AllowValue | (ulong)ChannelPermission.PinMessages, permissions.DenyValue);
+
     private async Task TrySendStartMessageAsync(ITextChannel channel, TicketData ticket, string? apology = null)
     {
+        IUserMessage? startMessage = null;
         try
         {
-            await _retryPolicy.ExecuteAsync(() => channel.SendMessageAsync(
+            startMessage = await _retryPolicy.ExecuteAsync(() => channel.SendMessageAsync(
                 components: ComponentTemplate.StartMessage.ToComponent(
-                    ticket.Id, ticket.TicketCreator.UserId, ticket.Content)));
+                    ticket.Id, ticket.TicketCreator.UserId, ticket.Content),
+                allowedMentions: AllowedMentions.None));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Warning(ex, "发送工单频道开场消息失败: {Ticket} ChannelId={ChannelId}", ticket, channel.Id);
+        }
 
+        if (startMessage is not null)
+        {
+            try
+            {
+                ticket.StartMessageId = startMessage.Id;
+                await _ticketManager.SaveAsync(ticket);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.Warning(ex, "保存工单首条消息坐标失败: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
+                    ticket, channel.Id, startMessage.Id);
+            }
+
+            await TryPinStartMessageAsync(startMessage, ticket);
+        }
+
+        try
+        {
             // 组件里的提及不会触发通知，补一条真正的提及
             var notice = $"<@{ticket.TicketCreator.UserId}> 工单频道已创建，请在此与管理组沟通。";
 
@@ -453,7 +498,52 @@ public sealed class TicketWorkflowService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.Warning(ex, "发送工单频道开场消息失败: {Ticket} ChannelId={ChannelId}", ticket, channel.Id);
+            _logger.Warning(ex, "发送工单频道欢迎提及失败: {Ticket} ChannelId={ChannelId}", ticket, channel.Id);
+        }
+    }
+
+    private async Task TryPinStartMessageAsync(IUserMessage startMessage, TicketData ticket)
+    {
+        try
+        {
+            await _retryPolicy.ExecuteAsync(() => startMessage.PinAsync(new RequestOptions
+            {
+                AuditLogReason = $"自动标注工单 {ticket} 首条消息",
+            }));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Warning(
+                ex,
+                "自动标注工单首条消息失败（请检查 Bot 的 PinMessages 权限）: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
+                ticket, startMessage.Channel.Id, startMessage.Id);
+        }
+    }
+
+    private async Task TryUpdateStartMessageClosedAsync(ITextChannel channel, TicketData ticket)
+    {
+        if (ticket.StartMessageId == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (await channel.GetMessageAsync(ticket.StartMessageId) is not IUserMessage message)
+            {
+                _logger.Warning("首条开场消息已不存在，跳过禁用关闭按钮: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
+                    ticket, channel.Id, ticket.StartMessageId);
+                return;
+            }
+
+            var components = ComponentTemplate.StartMessage.ToComponent(
+                ticket.Id, ticket.TicketCreator.UserId, ticket.Content, isClosed: true);
+            await _retryPolicy.ExecuteAsync(() => message.ModifyAsync(props => props.Components = components));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Warning(ex, "更新首条开场消息按钮为已关闭状态失败: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
+                ticket, channel.Id, ticket.StartMessageId);
         }
     }
 
