@@ -88,12 +88,16 @@ CREATE TABLE IF NOT EXISTS posts_main (
 
     -- 标签
     tags TEXT,
-
-    -- 是否已经删除
+    
+    -- 规则合规性: 帖子本身是否符合 可收录作品 的条件
     is_valid BOOLEAN NOT NULL,
+    -- 是否已经锁贴
     is_locked BOOLEAN NOT NULL,
+    -- 是否已经删除
     is_deleted BOOLEAN NOT NULL,
+    -- 是论坛频道的帖子
     in_forum BOOLEAN NOT NULL,
+    -- 删除于
     delete_at TIMESTAMPTZ,
     
     -- 标题和首楼内容
