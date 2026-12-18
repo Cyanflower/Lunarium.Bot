@@ -112,44 +112,59 @@ public sealed class ConfigEditorTests
             AllowModify: true);
         var session = context.CreateSession($"{DeployerUserId}|abc1234567", DateTimeOffset.UtcNow.AddHours(1));
 
-        // 1. 活跃态渲染：组件总数不超过 Discord 40 上限，且 10 个按钮齐全且启用
+        // 1. 活跃态渲染：组件总数不超过 Discord 40 上限，且 13 个按钮齐全（当前模式按钮高亮并禁用，其余 12 个启用）
         var activeRendered = session.Render();
         var activeCount = CountAllComponents(activeRendered);
         Assert.True(activeCount <= 40, $"Component count {activeCount} exceeded Discord limit 40");
-        Assert.Equal(23, activeCount);
+        Assert.Equal(27, activeCount);
 
         var activeButtons = CollectButtons(activeRendered);
-        Assert.Equal(10, activeButtons.Count);
+        Assert.Equal(13, activeButtons.Count);
         Assert.All(activeButtons, button =>
         {
-            Assert.False(button.IsDisabled);
             Assert.StartsWith($"{ModerationConfigEditorSession.ScopeName}:", button.CustomId);
             Assert.EndsWith($":{session.SessionId}", button.CustomId);
         });
+        var activeModeBtn = Assert.Single(activeButtons, b => b.CustomId.Contains($":{ModerationConfigEditorSession.ActionSetModeActive}:"));
+        Assert.True(activeModeBtn.IsDisabled);
+        Assert.Equal(ButtonStyle.Primary, activeModeBtn.Style);
+        Assert.All(activeButtons.Where(b => b != activeModeBtn), button => Assert.False(button.IsDisabled));
 
-        // 2. 修改草稿不污染原始 GuildConfig
+        // 2. 修改草稿（含模式切换）不污染原始 GuildConfig
+        session.SetMode(ModerationMode.ObserveOnly);
         session.SetRoles([61001UL, 61001UL, 0UL], [62001UL]);
         session.SetMonitorForumChannelIds([21001UL, 21002UL, 21001UL]);
         session.SetChannels(41001UL, 0UL, 41003UL, 0UL);
         session.SetBaseThresholds(8, 5, 14);
+        Assert.Equal(ModerationMode.Active, original.Mode);
         Assert.Equal([StaffRoleId], original.StaffRoleIds);
         Assert.Equal(40001UL, original.ReviewChannelId);
         Assert.Equal(5, original.Thresholds.MinSubstantiveChars);
 
+        Assert.Equal(ModerationMode.ObserveOnly, session.Snapshot.Mode);
         Assert.Equal([61001UL], session.Snapshot.StaffRoleIds);
         Assert.Equal([21001UL, 21002UL], session.Snapshot.MonitorForumChannelIds);
         Assert.Equal(8, session.Snapshot.Thresholds.MinSubstantiveChars);
 
-        var updatedText = CollectAllTextDisplays(session.Render());
+        var updatedRendered = session.Render();
+        var updatedButtons = CollectButtons(updatedRendered);
+        var observeBtn = Assert.Single(updatedButtons, b => b.CustomId.Contains($":{ModerationConfigEditorSession.ActionSetModeObserve}:"));
+        Assert.True(observeBtn.IsDisabled);
+        Assert.Equal(ButtonStyle.Primary, observeBtn.Style);
+        Assert.False(Assert.Single(updatedButtons, b => b.CustomId.Contains($":{ModerationConfigEditorSession.ActionSetModeActive}:")).IsDisabled);
+
+        var updatedText = CollectAllTextDisplays(updatedRendered);
         Assert.Contains("TestGuild", updatedText);
+        Assert.Contains("仅观察", updatedText);
         Assert.Contains("<@&61001>", updatedText);
         Assert.Contains("<#21001>", updatedText);
         Assert.Contains("<#41001>", updatedText);
         Assert.Contains("**8** 字", updatedText);
 
-        // 3. 恢复默认只重置阈值
+        // 3. 恢复默认只重置阈值（保留已切换的运行模式与频道）
         session.ResetThresholdsToDefault();
         Assert.Equal(5, session.Snapshot.Thresholds.MinSubstantiveChars);
+        Assert.Equal(ModerationMode.ObserveOnly, session.Snapshot.Mode);
         Assert.Equal(41001UL, session.Snapshot.ReviewChannelId);
 
         // 4. Complete 后：编辑按钮全部禁用、隐藏应用/取消、状态文案切换
@@ -158,7 +173,7 @@ public sealed class ConfigEditorTests
         Assert.True(session.IsCompleted);
         var completedRendered = session.Render();
         var completedButtons = CollectButtons(completedRendered);
-        Assert.Equal(8, completedButtons.Count);
+        Assert.Equal(11, completedButtons.Count);
         Assert.All(completedButtons, button => Assert.True(button.IsDisabled));
         Assert.Contains("配置已应用", CollectAllTextDisplays(completedRendered));
 
@@ -229,6 +244,7 @@ public sealed class ConfigEditorTests
     {
         var existing = new GuildConfig
         {
+            Mode = ModerationMode.ReadOnly,
             MonitorForumChannelIds = [20001UL],
             StaffRoleIds = [StaffRoleId],
             ReviewChannelId = 40001UL,
@@ -243,6 +259,7 @@ public sealed class ConfigEditorTests
         Assert.Empty(CollectButtons(existingPreview));
         var existingText = CollectAllTextDisplays(existingPreview);
         Assert.Contains("只读", existingText);
+        Assert.Contains("ReadOnly", existingText);
         Assert.Contains("AllowModifyByInteraction = false", existingText);
         Assert.Contains("<#40001>", existingText);
 
@@ -541,7 +558,8 @@ public sealed class ConfigEditorTests
             Assert.NotEmpty(failedErrors);
             Assert.False(loader.Value.GuildConfigs.ContainsKey(UnconfiguredGuildId));
 
-            // 2. 补齐 ReviewChannelId 与自定义阈值后再次应用：成功落盘并即时更新内存快照
+            // 2. 补齐 ReviewChannelId、运行模式与自定义阈值后再次应用：成功落盘并即时更新内存快照
+            newSession.SetMode(ModerationMode.ObserveOnly);
             newSession.SetRoles([61001UL], [61002UL]);
             newSession.SetMonitorForumChannelIds([22001UL]);
             newSession.SetChannels(42001UL, 42002UL, 0UL, 42004UL);
@@ -552,9 +570,14 @@ public sealed class ConfigEditorTests
 
             // 内存快照即时生效
             Assert.True(loader.Value.GuildConfigs.TryGetValue(UnconfiguredGuildId, out var saved));
+            Assert.Equal(ModerationMode.ObserveOnly, saved.Mode);
             Assert.Equal(42001UL, saved.ReviewChannelId);
             Assert.Equal(7, saved.Thresholds.MinSubstantiveChars);
             Assert.Equal([22001UL], saved.MonitorForumChannelIds);
+
+            // 磁盘 JSON 写为人类可读枚举字符串而非裸整数
+            var writtenJson = File.ReadAllText(loader.FilePath);
+            Assert.Contains("\"Mode\": \"ObserveOnly\"", writtenJson);
 
             // 原有服务器配置与其他顶层节完全保留、未被误改
             Assert.True(loader.Value.GuildConfigs.ContainsKey(ConfiguredGuildId));
@@ -566,9 +589,18 @@ public sealed class ConfigEditorTests
             // 从磁盘重新加载验证原子持久化一致
             var reloaded = new ConfigLoader<ModerationConfig>(logger, loader.FilePath);
             Assert.True(reloaded.Value.GuildConfigs.TryGetValue(UnconfiguredGuildId, out var reloadedGuild));
+            Assert.Equal(ModerationMode.ObserveOnly, reloadedGuild.Mode);
             Assert.Equal(42001UL, reloadedGuild.ReviewChannelId);
             Assert.Equal(10, reloadedGuild.Thresholds.CleanResetDays);
             Assert.Equal(3, reloaded.Value.GuildConfigs.Count);
+
+            // 非法枚举整数值应被 Validate 拒绝
+            var invalidModeErrors = ConfigValidation.Validate(new GuildConfig
+            {
+                Mode = (ModerationMode)99,
+                ReviewChannelId = 42001UL,
+            });
+            Assert.Contains(invalidModeErrors, e => e.Contains("Mode"));
         }
         finally
         {

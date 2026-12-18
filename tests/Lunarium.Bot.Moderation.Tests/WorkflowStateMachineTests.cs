@@ -221,7 +221,8 @@ public sealed class WorkflowStateMachineTests
             Assert.Equal(1, h.Rpc.PriorityAddCalls);
             Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 555, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
 
-            await h.Workflow.ResetUserLedgerAsync(GuildId, 555, actorId: 9003, reason: "特赦清零");
+            var resetResult = await h.Workflow.ResetUserLedgerAsync(GuildId, 555, actorId: 9003, reason: "特赦清零");
+            Assert.True(resetResult.Accepted);
             Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 555, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
         }
         finally
@@ -265,6 +266,138 @@ public sealed class WorkflowStateMachineTests
             Assert.True(trigger.IsOpViolation);
             Assert.Contains(ModerationRuleKind.OpGhostBump, trigger.MatchedRules);
             Assert.Equal([8001UL, 8002UL], trigger.EvidenceMessageIds);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task ModerationMode_ObserveOnlyAndReadOnly_EnforceDetectionAndWriteGuardsWithHotSwitch()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var aiCalls = 0;
+            var nextDecision = TriageDecision.Escalate;
+            await using var h = CreateWorkflowHarness(dir, (_, _) =>
+            {
+                aiCalls++;
+                return Task.FromResult(new TriageVerdict
+                {
+                    Decision = nextDecision,
+                    Confidence = TriageConfidence.High,
+                    Summary = "模式测试预审结论",
+                });
+            });
+
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, threadId: 5101, msgId: 6101, userId: 401, ownerId: 401, content: "顶", t0);
+            SeedCachedMessage(h.Cache, threadId: 5102, msgId: 6102, userId: 402, ownerId: 999, content: "哈哈", t0);
+
+            // 1. 热切换到 ObserveOnly：规则触发与 AI 预审照常运行并出待审卡 + 灰卡
+            Assert.Empty(h.ConfigLoader.TryUpdate(cfg => cfg.GuildConfigs[GuildId].Mode = ModerationMode.ObserveOnly));
+
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(401, isOp: true, ModerationRuleKind.OpHighFreqSelfBump, [5101], [6101], t0),
+                CancellationToken.None));
+            Assert.Equal(1, aiCalls);
+            var pendingCase = h.CaseStore.FindPendingCase(GuildId, 401);
+            Assert.NotNull(pendingCase);
+            Assert.Single(pendingCase.EvidenceSnapshots); // 完整证据快照正常保留
+
+            nextDecision = TriageDecision.Dismiss;
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(402, isOp: false, ModerationRuleKind.NonOpSameThreadRepeat, [5102], [6102], t0),
+                CancellationToken.None));
+            Assert.Equal(2, aiCalls);
+            var dismissedByAi = h.CaseStore.GetCase(2)!;
+            Assert.Equal(ModerationCaseStatus.DismissedByAi, dismissedByAi.Status);
+
+            // ObserveOnly 下全部审单写操作与 /风控 写命令均被拦截，不改状态、不写账本、不调 RPC/Discord
+            var approveRes = await h.Workflow.ApproveRecommendedAsync(pendingCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.False(approveRes.Accepted);
+            Assert.Contains("仅观察模式", approveRes.Error);
+
+            var customRes = await h.Workflow.ApproveCustomAsync(
+                pendingCase.CaseId, actorId: 9001, tier: 2, customReason: "test",
+                customTimeoutMinutes: null, disableTimeout: false, customThreadAction: null,
+                customThreadDurationMinutes: null, customThreadPermanent: false, CancellationToken.None);
+            Assert.False(customRes.Accepted);
+            Assert.Contains("仅观察模式", customRes.Error);
+
+            var dismissRes = await h.Workflow.DismissByStaffAsync(pendingCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.False(dismissRes.Accepted);
+            Assert.Contains("仅观察模式", dismissRes.Error);
+
+            var reopenRes = await h.Workflow.ReopenAiDismissedAsync(dismissedByAi.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.False(reopenRes.Accepted);
+            Assert.Contains("仅观察模式", reopenRes.Error);
+
+            var retryRes = await h.Workflow.RetryFailedCaseAsync(pendingCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.False(retryRes.Accepted);
+            Assert.Contains("仅观察模式", retryRes.Error);
+
+            var resolveRes = await h.Workflow.MarkManuallyResolvedAsync(pendingCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.False(resolveRes.Accepted);
+            Assert.Contains("仅观察模式", resolveRes.Error);
+
+            var manualRes = await h.Workflow.CreateAndExecuteManualCaseAsync(
+                GuildId, targetUserId: 403, targetDisplayName: "U403", actorId: 9001, tier: 1,
+                reason: "manual", involvedThreadIds: [], applyOpThreadPenalty: false,
+                customTimeoutMinutes: null, disableTimeout: false, customThreadAction: null,
+                customThreadDurationMinutes: null, customThreadPermanent: false, CancellationToken.None);
+            Assert.False(manualRes.Accepted);
+            Assert.Contains("仅观察模式", manualRes.Error);
+
+            var revokeRes = await h.Workflow.RevokeRecordAsync(GuildId, recordId: 1, actorId: 9001, reason: "r", removeTimeout: false, CancellationToken.None);
+            Assert.False(revokeRes.Success);
+            Assert.Contains("仅观察模式", revokeRes.Error);
+
+            var resetRes = await h.Workflow.ResetUserLedgerAsync(GuildId, userId: 401, actorId: 9001, reason: "r");
+            Assert.False(resetRes.Accepted);
+            Assert.Contains("仅观察模式", resetRes.Error);
+
+            Assert.Equal(ModerationCaseStatus.PendingReview, h.CaseStore.GetCase(pendingCase.CaseId)!.Status);
+            Assert.Equal(ModerationCaseStatus.DismissedByAi, h.CaseStore.GetCase(dismissedByAi.CaseId)!.Status);
+            Assert.Equal(0, h.Rpc.PriorityAddCalls);
+            Assert.Equal(0, h.Rpc.LockCalls);
+            Assert.Empty(h.Gateway.PublicityPayloads);
+            Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 401, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+
+            // 2. 热切换到 ReadOnly：
+            //    a) 删帖仅标记本地缓存 IsDeleted，不查 Audit Log、不登记幽灵顶帖；
+            //    b) 到期幽灵顶帖巡检跳过，不产生触发；
+            //    c) 在途触发直接丢弃，零 AI 调用、零新卡片；
+            //    d) 写操作同样被拦截并提示只读模式。
+            Assert.Empty(h.ConfigLoader.TryUpdate(cfg => cfg.GuildConfigs[GuildId].Mode = ModerationMode.ReadOnly));
+
+            SeedCachedMessage(h.Cache, threadId: 5103, msgId: 6103, userId: 405, ownerId: 405, content: ".", t0);
+            Assert.False(await h.Workflow.HandleMessageDeletedForTestAsync(6103, 5103, t0.AddSeconds(10), CancellationToken.None));
+            Assert.Equal(0, h.Auditor.Calls);
+            Assert.NotNull(h.Cache.GetMessage(GuildId, 6103)!.DeletedAt);
+            Assert.Equal(0, h.Workflow.RunGhostScanOnce(t0.AddMinutes(30)));
+
+            nextDecision = TriageDecision.Escalate;
+            var sentBeforeReadOnly = h.Gateway.SentCards.Count;
+            Assert.False(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(405, isOp: true, ModerationRuleKind.OpHighFreqSelfBump, [5103], [6103], t0),
+                CancellationToken.None));
+            Assert.Equal(2, aiCalls);
+            Assert.Equal(sentBeforeReadOnly, h.Gateway.SentCards.Count);
+
+            var readOnlyApprove = await h.Workflow.ApproveRecommendedAsync(pendingCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.False(readOnlyApprove.Accepted);
+            Assert.Contains("只读模式", readOnlyApprove.Error);
+
+            // 3. 热切回 Active：刚才在 ObserveOnly 期间产生的待审单据立即可正常审批执行
+            Assert.Empty(h.ConfigLoader.TryUpdate(cfg => cfg.GuildConfigs[GuildId].Mode = ModerationMode.Active));
+            var executed = await h.Workflow.ApproveRecommendedAsync(pendingCase.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.True(executed.Accepted);
+            Assert.Equal(ModerationCaseStatus.Executed, executed.Case!.Status);
+            Assert.Equal(1, h.Rpc.PriorityAddCalls);
+            Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 401, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
         }
         finally
         {
@@ -368,7 +501,8 @@ public sealed class WorkflowStateMachineTests
 
         var cache = new ForumMessageCache(logger, msgStore);
         var ruleEngine = new RuleDetectionEngine(cache);
-        var ghostTracker = new GhostBumpTracker(logger, cache, ruleEngine, new NoOpAuditor());
+        var auditor = new NoOpAuditor();
+        var ghostTracker = new GhostBumpTracker(logger, cache, ruleEngine, auditor);
         var ledger = new ViolationLedgerService(logger, ledgerStore);
         var caseStore = new ModerationCaseStore(logger, caseStoreDoc);
         var rpc = new CountingArchiveRpc();
@@ -377,7 +511,7 @@ public sealed class WorkflowStateMachineTests
         var executor = new EnforcementExecutor(logger, caseStore, ledger, rpc, gateway);
         var workflow = new ModerationWorkflowService(logger, configLoader, cache, ruleEngine, ghostTracker, triage, ledger, caseStore, executor, gateway);
 
-        return new WorkflowHarness(logger, msgStore, ledgerStore, caseStoreDoc, cache, ghostTracker, ledger, caseStore, rpc, gateway, workflow);
+        return new WorkflowHarness(logger, configLoader, auditor, msgStore, ledgerStore, caseStoreDoc, cache, ghostTracker, ledger, caseStore, rpc, gateway, workflow);
     }
 
     private static string CreateTempDir()
@@ -400,8 +534,13 @@ public sealed class WorkflowStateMachineTests
 
     private sealed class NoOpAuditor : IGhostDeleteAuditor
     {
-        public Task<DeleteActorKind> ResolveDeleteActorAsync(ulong guildId, ulong threadId, ulong authorId, DateTimeOffset deletedAt, CancellationToken cancellationToken) =>
-            Task.FromResult(DeleteActorKind.Self);
+        public int Calls { get; private set; }
+
+        public Task<DeleteActorKind> ResolveDeleteActorAsync(ulong guildId, ulong threadId, ulong authorId, DateTimeOffset deletedAt, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(DeleteActorKind.Self);
+        }
     }
 
     private sealed class StubAiRunner(Func<AiAgentRequest, CancellationToken, Task<TriageVerdict>> handler) : IAiAgentRunner
@@ -494,6 +633,8 @@ public sealed class WorkflowStateMachineTests
 
     private sealed class WorkflowHarness(
         ILogger logger,
+        ConfigLoader<ModerationConfig> configLoader,
+        NoOpAuditor auditor,
         DocumentStore<MessageWindowDocument> msgStore,
         DocumentStore<ViolationLedgerDocument> ledgerStore,
         DocumentStore<ModerationCaseDocument> caseStoreDoc,
@@ -505,6 +646,8 @@ public sealed class WorkflowStateMachineTests
         RecordingDiscordGateway gateway,
         ModerationWorkflowService workflow) : IAsyncDisposable
     {
+        public ConfigLoader<ModerationConfig> ConfigLoader { get; } = configLoader;
+        public NoOpAuditor Auditor { get; } = auditor;
         public ForumMessageCache Cache { get; } = cache;
         public GhostBumpTracker GhostTracker { get; } = ghostTracker;
         public ViolationLedgerService Ledger { get; } = ledger;
