@@ -322,8 +322,8 @@ def generate_scripts_for_project(project_dir: Path) -> None:
 def main():
     """主函数"""
     # 获取脚本所在目录的父目录（假设脚本放在项目根目录）
-    script_dir = Path(__file__).parent.parent
-    src_dir = script_dir / "src"
+    repo_root = Path(__file__).resolve().parents[2]
+    src_dir = repo_root / "src"
     
     if not src_dir.exists():
         print(f"错误：找不到 src 目录: {src_dir}")

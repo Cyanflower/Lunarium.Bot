@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import argparse
 import os
 import re
 from pathlib import Path
 
 def is_ignored_directory(dir_name):
     """检查是否为需要忽略的目录"""
-    ignored_dirs = {'bin', 'obj'}
+    ignored_dirs = {'bin', 'obj', 'discord.net'}
     return dir_name.lower() in ignored_dirs
 
 def analyze_cs_file(file_path):
@@ -79,11 +80,22 @@ def find_cs_files(root_dir):
 
 def main():
     """主函数"""
+    parser = argparse.ArgumentParser(description="C# 代码文件分析工具")
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="要分析的目标路径（支持 ~，默认为当前目录）",
+    )
+    args = parser.parse_args()
+
     print("C# 代码文件分析工具")
     print("=" * 50)
     
-    # 获取当前目录
-    current_dir = os.getcwd()
+    # 解析目标目录（支持 ~ 和相对路径）
+    current_dir = os.path.abspath(os.path.expanduser(args.path))
+    if not os.path.isdir(current_dir):
+        parser.error(f"目标路径不存在或不是目录: {current_dir}")
     print(f"分析目录: {current_dir}")
     print()
     

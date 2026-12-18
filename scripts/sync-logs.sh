@@ -3,21 +3,27 @@
 # ============================================
 # 日志文件同步脚本
 # 从远程主机同步 .log 和 .jsonl 文件
+#
+# 用法:
+#   scripts/sync-logs.sh [LOCAL_FOLDER]
+#
+# LOCAL_FOLDER 相对于仓库根目录，默认 synced_logs。
 # ============================================
 
-# 配置区域 - 请根据实际情况修改
+# 配置区域
 # 连接走 ~/.ssh/config 的 BotCenterVPS-Proxy（2222 端口 + 本机 7897 代理）
 REMOTE_HOST="BotCenterVPS-Proxy"
 REMOTE_PATH="~/services/Lunarium.Bot/"  # 修改为实际的远程路径
-LOCAL_FOLDER="synced_logs"  # 本地保存文件夹名称
+LOCAL_FOLDER="${1:-synced_logs}"  # 本地保存文件夹名称（相对仓库根目录）
 
 # ============================================
 # 脚本开始
 # ============================================
 
-# 获取脚本所在目录
+# 获取脚本所在目录及仓库根目录
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_PATH="${SCRIPT_DIR}/${LOCAL_FOLDER}"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+LOCAL_PATH="${ROOT_DIR}/${LOCAL_FOLDER}"
 
 # 颜色输出
 RED='\033[0;31m'
@@ -75,17 +81,14 @@ echo ""
 # --exclude: 排除规则
 # --stats: 显示统计信息
 
-rsync -avzu --progress \
+if rsync -avzu --progress \
     --include='*/' \
     --include='*.log' \
     --include='*.jsonl' \
     --exclude='*' \
     --stats \
     "${REMOTE_HOST}:${REMOTE_PATH}" \
-    "${LOCAL_PATH}/"
-
-# 检查rsync执行结果
-if [ $? -eq 0 ]; then
+    "${LOCAL_PATH}/"; then
     echo ""
     print_info "===== 同步完成 ====="
     print_info "文件保存在: ${LOCAL_PATH}"
