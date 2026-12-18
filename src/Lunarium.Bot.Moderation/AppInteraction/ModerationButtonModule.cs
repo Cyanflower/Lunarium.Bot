@@ -53,6 +53,11 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
             return;
         }
 
+        if (await TryRejectByModeAsync(track, guildConfig, modCase, "按建议执行"))
+        {
+            return;
+        }
+
         var (accepted, error, updated) = await _workflow.ApproveRecommendedAsync(
             modCase.CaseId, Context.User.Id, CancellationToken.None);
 
@@ -100,6 +105,17 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
             return;
         }
 
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            _logger.Info(
+                "当前运行模式拦截审单交互: Mode={Mode}, Action={Action}, Case={Case}, GuildId={GuildId}, ActorId={ActorId}",
+                guildConfig.Mode, "打开自定义执行弹窗", modCase, modCase.GuildId, Context.User.Id);
+            await RespondAsync(
+                components: MessagePrefab.AnyNotifier(guildConfig.Mode.GetBlockedActionMessage(), "### 当前模式禁止执行"),
+                ephemeral: true);
+            return;
+        }
+
         if (modCase.Status != ModerationCaseStatus.PendingReview)
         {
             await RespondAsync(components: MessagePrefab.AnyFail($"单据 {modCase} 当前状态为 {modCase.Status}，不可修改执行", "### 状态已变更"), ephemeral: true);
@@ -119,6 +135,11 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
 
         var (modCase, guildConfig) = await LoadAndAuthorizeAsync(caseIdRaw);
         if (modCase is null || guildConfig is null)
+        {
+            return;
+        }
+
+        if (await TryRejectByModeAsync(track, guildConfig, modCase, "自定义/跳级执行"))
         {
             return;
         }
@@ -183,8 +204,13 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
         await DeferAsync(ephemeral: true);
 
-        var (modCase, _) = await LoadAndAuthorizeAsync(caseIdRaw);
-        if (modCase is null)
+        var (modCase, guildConfig) = await LoadAndAuthorizeAsync(caseIdRaw);
+        if (modCase is null || guildConfig is null)
+        {
+            return;
+        }
+
+        if (await TryRejectByModeAsync(track, guildConfig, modCase, "误报忽略"))
         {
             return;
         }
@@ -226,8 +252,13 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
         await DeferAsync(ephemeral: true);
 
-        var (modCase, _) = await LoadAndAuthorizeAsync(caseIdRaw);
-        if (modCase is null)
+        var (modCase, guildConfig) = await LoadAndAuthorizeAsync(caseIdRaw);
+        if (modCase is null || guildConfig is null)
+        {
+            return;
+        }
+
+        if (await TryRejectByModeAsync(track, guildConfig, modCase, "人工捞回转审"))
         {
             return;
         }
@@ -254,8 +285,13 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
         await DeferAsync(ephemeral: true);
 
-        var (modCase, _) = await LoadAndAuthorizeAsync(caseIdRaw);
-        if (modCase is null)
+        var (modCase, guildConfig) = await LoadAndAuthorizeAsync(caseIdRaw);
+        if (modCase is null || guildConfig is null)
+        {
+            return;
+        }
+
+        if (await TryRejectByModeAsync(track, guildConfig, modCase, "重试失败步骤"))
         {
             return;
         }
@@ -290,8 +326,13 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
         await DeferAsync(ephemeral: true);
 
-        var (modCase, _) = await LoadAndAuthorizeAsync(caseIdRaw);
-        if (modCase is null)
+        var (modCase, guildConfig) = await LoadAndAuthorizeAsync(caseIdRaw);
+        if (modCase is null || guildConfig is null)
+        {
+            return;
+        }
+
+        if (await TryRejectByModeAsync(track, guildConfig, modCase, "标记人工接管结案"))
         {
             return;
         }
@@ -335,6 +376,26 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         }
 
         return (modCase, guildConfig);
+    }
+
+    private async Task<bool> TryRejectByModeAsync(
+        TrackScope track,
+        GuildConfig guildConfig,
+        ModerationCase modCase,
+        string actionName)
+    {
+        if (guildConfig.Mode.AllowsWriteActions())
+        {
+            return false;
+        }
+
+        track.Info(
+            "当前运行模式拦截审单交互: Mode={Mode}, Action={Action}, Case={Case}, GuildId={GuildId}, ActorId={ActorId}",
+            guildConfig.Mode, actionName, modCase, modCase.GuildId, Context.User.Id);
+        await FollowupAsync(
+            components: MessagePrefab.AnyNotifier(guildConfig.Mode.GetBlockedActionMessage(), "### 当前模式禁止执行"),
+            ephemeral: true);
+        return true;
     }
 
     private static bool TryParseCaseId(string raw, out int caseId) =>

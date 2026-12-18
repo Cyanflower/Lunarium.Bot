@@ -91,6 +91,11 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
             return;
         }
 
+        if (await TryRejectByModeAsync(track, guildConfig, "/风控 处罚"))
+        {
+            return;
+        }
+
         var trimmedReason = reason?.Trim() ?? string.Empty;
         if (trimmedReason.Length == 0 || trimmedReason.Length > MaxReasonLength)
         {
@@ -209,6 +214,11 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
             return;
         }
 
+        if (await TryRejectByModeAsync(track, guildConfig, "/风控 撤销"))
+        {
+            return;
+        }
+
         if (!TryParseRecordId(recordIdRaw, out var recordId))
         {
             await FollowupAsync(components: MessagePrefab.AnyFail("记录编号格式无效，示例：V-00001 或 1", "### 输入无效"), ephemeral: true);
@@ -282,6 +292,11 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
             return;
         }
 
+        if (await TryRejectByModeAsync(track, guildConfig, "/风控 清零"))
+        {
+            return;
+        }
+
         var trimmedReason = reason?.Trim() ?? string.Empty;
         if (trimmedReason.Length == 0 || trimmedReason.Length > MaxReasonLength)
         {
@@ -291,7 +306,13 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
             return;
         }
 
-        await _workflow.ResetUserLedgerAsync(Context.Guild.Id, user.Id, Context.User.Id, trimmedReason);
+        var (accepted, error, _) = await _workflow.ResetUserLedgerAsync(Context.Guild.Id, user.Id, Context.User.Id, trimmedReason);
+        if (!accepted)
+        {
+            await FollowupAsync(components: MessagePrefab.AnyFail(error ?? "清零失败", "### 无法操作"), ephemeral: true);
+            return;
+        }
+
         track.Info("手工清零违规计数: GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}",
             Context.Guild.Id, user.Id, Context.User.Id);
 
@@ -299,6 +320,22 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
             components: MessagePrefab.OperateSuccess($"已清零 <@{user.Id}> 的当前有效违规计数（历史记录保留用于审计）。"),
             allowedMentions: AllowedMentions.None,
             ephemeral: true);
+    }
+
+    private async Task<bool> TryRejectByModeAsync(TrackScope track, GuildConfig guildConfig, string commandName)
+    {
+        if (guildConfig.Mode.AllowsWriteActions())
+        {
+            return false;
+        }
+
+        track.Info(
+            "当前运行模式拦截管理命令: Mode={Mode}, Command={Command}, GuildId={GuildId}, ActorId={ActorId}",
+            guildConfig.Mode, commandName, Context.Guild?.Id, Context.User.Id);
+        await FollowupAsync(
+            components: MessagePrefab.AnyNotifier(guildConfig.Mode.GetBlockedActionMessage(), "### 当前模式禁止执行"),
+            ephemeral: true);
+        return true;
     }
 
     private static bool TryParseRecordId(string raw, out int recordId)

@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Lunarium.Bot.AI;
 using Lunarium.Bot.AI.Interaction;
 using Lunarium.Bot.Framework.Configuration;
@@ -51,8 +52,59 @@ public sealed class ModerationConfig : BotConfig<GuildConfig>, IAiConfigHost
     }
 }
 
+/// <summary>
+/// 单个服务器的风控运行模式（支持通过 <c>/维护 编辑配置</c> 热切换）。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ModerationMode>))]
+public enum ModerationMode
+{
+    /// <summary>正常模式：规则检测、AI 预审、审计卡片推送与全部审单/手动处置均正常生效。</summary>
+    Active = 0,
+
+    /// <summary>仅观察模式：消息缓存、规则检测、AI 预审与审计卡片推送照常运行，但拦截全部写操作（审单按钮处置及 /风控 写命令），仅保留只读查证。</summary>
+    ObserveOnly = 1,
+
+    /// <summary>只读模式：仅静默维护 24h 消息滑窗缓存，关闭规则触发、幽灵顶帖检测与新审计卡片生成，同时拦截全部写操作，仅保留只读查证。</summary>
+    ReadOnly = 2,
+}
+
+/// <summary><see cref="ModerationMode"/> 的行为判定与界面提示文案辅助方法。</summary>
+public static class ModerationModeExtensions
+{
+    /// <summary>是否允许运行规则引擎、幽灵顶帖检测与 AI 预审出卡。</summary>
+    public static bool AllowsDetection(this ModerationMode mode) =>
+        mode is ModerationMode.Active or ModerationMode.ObserveOnly;
+
+    /// <summary>是否允许执行写操作（审单按钮执行/忽略/捞回/重试/接管及 /风控 处罚/撤销/清零）。</summary>
+    public static bool AllowsWriteActions(this ModerationMode mode) =>
+        mode == ModerationMode.Active;
+
+    /// <summary>用于配置面板与日志展示的简短中文标签。</summary>
+    public static string GetDisplayLabel(this ModerationMode mode) => mode switch
+    {
+        ModerationMode.Active => "正常（Active）",
+        ModerationMode.ObserveOnly => "仅观察（ObserveOnly）",
+        ModerationMode.ReadOnly => "只读（ReadOnly）",
+        _ => mode.ToString(),
+    };
+
+    /// <summary>用于交互写操作被拦截时的明确提示文案（注明未产生任何实际操作）。</summary>
+    public static string GetBlockedActionMessage(this ModerationMode mode) => mode switch
+    {
+        ModerationMode.ObserveOnly =>
+            "当前服务器处于「仅观察模式（ObserveOnly）」，本次操作已被拦截，未产生任何实际执行或状态变更（完整证据与 /风控 查询仍可正常使用）。",
+        ModerationMode.ReadOnly =>
+            "当前服务器处于「只读模式（ReadOnly）」，本次操作已被拦截，未产生任何实际执行或状态变更（完整证据与 /风控 查询仍可正常使用）。",
+        _ =>
+            "当前服务器处于受限运行模式，未产生任何实际操作。",
+    };
+}
+
 public sealed class GuildConfig : IValidatableObject
 {
+    /// <summary>当前服务器的风控运行模式（默认 <see cref="ModerationMode.Active"/>；支持通过 /维护 编辑配置 热切换）。</summary>
+    public ModerationMode Mode { get; set; } = ModerationMode.Active;
+
     /// <summary>监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
     public List<ulong> MonitorForumChannelIds { get; set; } = [];
 
@@ -79,6 +131,7 @@ public sealed class GuildConfig : IValidatableObject
 
     public GuildConfig GetDeepCopy() => new()
     {
+        Mode = Mode,
         MonitorForumChannelIds = [.. MonitorForumChannelIds],
         StaffRoleIds = [.. StaffRoleIds],
         ExemptRoleIds = [.. ExemptRoleIds],
@@ -91,6 +144,13 @@ public sealed class GuildConfig : IValidatableObject
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
+        if (!Enum.IsDefined(Mode))
+        {
+            yield return new ValidationResult(
+                $"必须是 Active / ObserveOnly / ReadOnly 之一，当前值为 '{Mode}'",
+                [nameof(Mode)]);
+        }
+
         foreach (var result in ConfigValidation.CheckIdList(MonitorForumChannelIds, nameof(MonitorForumChannelIds)))
         {
             yield return result;

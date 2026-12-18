@@ -31,6 +31,9 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
     /// <summary>自定义组件 ID 前缀（与审单按钮前缀 <c>mod</c> 隔离）。</summary>
     public const string ScopeName = "modcfg";
 
+    public const string ActionSetModeActive = "modeActive";
+    public const string ActionSetModeObserve = "modeObserve";
+    public const string ActionSetModeReadOnly = "modeReadOnly";
     public const string ActionEditRoles = "editRoles";
     public const string ActionEditForums = "editForums";
     public const string ActionEditChannels = "editChannels";
@@ -186,6 +189,19 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
         }
     }
 
+    public void SetMode(ModerationMode mode)
+    {
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "不支持的风控运行模式");
+        }
+
+        lock (_sync)
+        {
+            _guildConfig.Mode = mode;
+        }
+    }
+
     public void SetRoles(IReadOnlyList<ulong> staffRoleIds, IReadOnlyList<ulong> exemptRoleIds)
     {
         ArgumentNullException.ThrowIfNull(staffRoleIds);
@@ -310,7 +326,32 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             container.WithTextDisplay($"""
                 {title}
                 - 服务器: {context.GuildName} (`{context.GuildId}`)
+                - 运行模式: {FormatMode(config.Mode)}
                 """);
+            if (interactive)
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "正常",
+                        customId: customIdFactory!(ActionSetModeActive),
+                        style: config.Mode == ModerationMode.Active ? ButtonStyle.Primary : ButtonStyle.Secondary,
+                        emote: new Emoji("🟢"),
+                        disabled: disabled || config.Mode == ModerationMode.Active);
+                    row.WithButton(
+                        label: "仅观察",
+                        customId: customIdFactory!(ActionSetModeObserve),
+                        style: config.Mode == ModerationMode.ObserveOnly ? ButtonStyle.Primary : ButtonStyle.Secondary,
+                        emote: new Emoji("🟡"),
+                        disabled: disabled || config.Mode == ModerationMode.ObserveOnly);
+                    row.WithButton(
+                        label: "只读",
+                        customId: customIdFactory!(ActionSetModeReadOnly),
+                        style: config.Mode == ModerationMode.ReadOnly ? ButtonStyle.Primary : ButtonStyle.Secondary,
+                        emote: new Emoji("🔒"),
+                        disabled: disabled || config.Mode == ModerationMode.ReadOnly);
+                });
+            }
 
             // ==== 身份组 ====
             container.WithSeparator();
@@ -440,9 +481,17 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             }
         });
 
-        // 交互态总组件数 23（Discord Component V2 上限 40），为后续字段留出充足余量。
+        // 交互态总组件数 27（Discord Component V2 上限 40），为后续字段留出充足余量。
         return component.Build();
     }
+
+    private static string FormatMode(ModerationMode mode) => mode switch
+    {
+        ModerationMode.Active => "🟢 正常（`Active`）— 规则检测、AI 预审与审单执行均正常生效",
+        ModerationMode.ObserveOnly => "🟡 仅观察（`ObserveOnly`）— 规则与 AI 照常触发出卡，拦截全部执行/写操作",
+        ModerationMode.ReadOnly => "🔒 只读（`ReadOnly`）— 仅静默缓存消息，不触发新卡片，拦截全部写操作",
+        _ => mode.ToString(),
+    };
 
     private static List<ulong> NormalizeIds(IReadOnlyList<ulong> ids) =>
         ids.Where(id => id != 0).Distinct().ToList();

@@ -121,6 +121,27 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
             switch (action)
             {
+                case ModerationConfigEditorSession.ActionSetModeActive:
+                    session.SetMode(ModerationMode.Active);
+                    track.Info("切换风控运行模式草稿: Mode={Mode}, GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
+                        ModerationMode.Active, session.Context.GuildId, Context.User.Id, session.SessionId);
+                    await UpdatePanelAsync(component, session);
+                    return;
+
+                case ModerationConfigEditorSession.ActionSetModeObserve:
+                    session.SetMode(ModerationMode.ObserveOnly);
+                    track.Info("切换风控运行模式草稿: Mode={Mode}, GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
+                        ModerationMode.ObserveOnly, session.Context.GuildId, Context.User.Id, session.SessionId);
+                    await UpdatePanelAsync(component, session);
+                    return;
+
+                case ModerationConfigEditorSession.ActionSetModeReadOnly:
+                    session.SetMode(ModerationMode.ReadOnly);
+                    track.Info("切换风控运行模式草稿: Mode={Mode}, GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
+                        ModerationMode.ReadOnly, session.Context.GuildId, Context.User.Id, session.SessionId);
+                    await UpdatePanelAsync(component, session);
+                    return;
+
                 case ModerationConfigEditorSession.ActionEditRoles:
                     await RespondWithModalAsync(BuildRolesModal(customId, session.Snapshot));
                     return;
@@ -298,14 +319,14 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
         var applied = session.BuildConfig();
         track.Info(
-            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, session.SessionId,
+            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
 
         _audit.Info(
-            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
-            guildId, Context.User.Id, session.Context.IsNew,
+            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, applied.Mode,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
 

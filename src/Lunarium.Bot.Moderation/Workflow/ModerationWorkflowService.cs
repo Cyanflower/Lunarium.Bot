@@ -204,8 +204,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             var analyzed = MessageAnalyzer.Analyze(rawInput, guildConfig.Thresholds.MinSubstantiveChars);
             var recorded = _cache.RecordMessage(analyzed, threadMeta, guildConfig.Thresholds);
 
-            // 管理/豁免身份组发言仍写入缓存，以便正常打断他人连刷、提供 OP 对话豁免与 AI 上下文，但永不触发规则。
-            if (isExemptAuthor)
+            // 管理/豁免身份组发言与只读模式下的发言仍写入缓存，以便保留 24h 上下文、正常打断他人连刷与提供 OP 对话豁免，但永不触发规则。
+            if (isExemptAuthor || !guildConfig.Mode.AllowsDetection())
             {
                 return;
             }
@@ -229,11 +229,19 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     {
         try
         {
-            if (!TryResolveDeletedMessageTarget(cachedMessage.Id, cachedChannel.Id, out var guildId, out var thresholds))
+            if (!TryResolveDeletedMessageTarget(cachedMessage.Id, cachedChannel.Id, out var guildId, out var guildConfig))
             {
                 return Task.CompletedTask;
             }
 
+            if (!guildConfig.Mode.AllowsDetection())
+            {
+                // 只读模式下仅保留本地滑窗删除标记，不查 Discord Audit Log，也不登记幽灵顶帖观察。
+                _cache.MarkDeleted(guildId, cachedMessage.Id, DateTimeOffset.UtcNow, DeleteActorKind.Unknown);
+                return Task.CompletedTask;
+            }
+
+            var thresholds = guildConfig.Thresholds;
             var token = _runCts?.Token ?? CancellationToken.None;
             // 不阻塞 Gateway：后台异步执行 1.5s Audit Log 延迟校验与登记。
             _ = Task.Run(async () =>
@@ -269,10 +277,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         ulong messageId,
         ulong channelId,
         out ulong guildId,
-        out RuleThresholds thresholds)
+        out GuildConfig guildConfig)
     {
         guildId = 0;
-        thresholds = null!;
+        guildConfig = null!;
 
         // 直接从本地 24h 滑窗缓存按全局唯一消息 ID 反查：
         // 1) 即使老活跃帖或重连后尚未进入 Discord.Net Socket 线程缓存，依然可正常命中删帖与幽灵顶帖追踪；
@@ -283,14 +291,14 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return false;
         }
 
-        if (!_configLoader.Value.GuildConfigs.TryGetValue(cached.GuildId, out var guildConfig)
-            || !guildConfig.MonitorForumChannelIds.Contains(cached.ForumChannelId))
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(cached.GuildId, out var resolvedConfig)
+            || !resolvedConfig.MonitorForumChannelIds.Contains(cached.ForumChannelId))
         {
             return false;
         }
 
         guildId = cached.GuildId;
-        thresholds = guildConfig.Thresholds;
+        guildConfig = resolvedConfig;
         return true;
     }
 
@@ -300,12 +308,18 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         DateTimeOffset deletedAt,
         CancellationToken cancellationToken)
     {
-        if (!TryResolveDeletedMessageTarget(messageId, channelId, out var guildId, out var thresholds))
+        if (!TryResolveDeletedMessageTarget(messageId, channelId, out var guildId, out var guildConfig))
         {
             return false;
         }
 
-        await _ghostTracker.HandleMessageDeletedAsync(guildId, messageId, deletedAt, thresholds, cancellationToken);
+        if (!guildConfig.Mode.AllowsDetection())
+        {
+            _cache.MarkDeleted(guildId, messageId, deletedAt, DeleteActorKind.Unknown);
+            return false;
+        }
+
+        await _ghostTracker.HandleMessageDeletedAsync(guildId, messageId, deletedAt, guildConfig.Thresholds, cancellationToken);
         return true;
     }
 
@@ -328,6 +342,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         if (!_configLoader.Value.GuildConfigs.TryGetValue(modCase.GuildId, out var guildConfig))
         {
             return (false, "当前配置中已没有该服务器", modCase);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), modCase);
         }
 
         var status = _ledger.GetUserStatus(modCase.GuildId, modCase.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
@@ -379,6 +398,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return (false, "当前配置中已没有该服务器", modCase);
         }
 
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), modCase);
+        }
+
         var effectiveReason = string.IsNullOrWhiteSpace(customReason)
             ? BuildDefaultEffectiveReason(modCase)
             : customReason.Trim();
@@ -428,6 +452,16 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return (false, $"单据 {current} 当前状态为 {current.Status}，不可忽略", current);
         }
 
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(current.GuildId, out var guildConfig))
+        {
+            return (false, "当前配置中已没有该服务器", current);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), current);
+        }
+
         var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
         {
             c.Status = ModerationCaseStatus.DismissedByStaff;
@@ -440,10 +474,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             });
         }))!;
 
-        if (_configLoader.Value.GuildConfigs.TryGetValue(updated.GuildId, out var guildConfig))
-        {
-            await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
-        }
+        await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
 
         _audit.Info(
             "单据判定误报忽略: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}",
@@ -473,6 +504,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         if (!_configLoader.Value.GuildConfigs.TryGetValue(current.GuildId, out var guildConfig))
         {
             return (false, "当前配置中已没有该服务器", current);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), current);
         }
 
         var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
@@ -523,9 +559,24 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         ulong actorId,
         CancellationToken cancellationToken)
     {
+        var current = _caseStore.GetCase(caseId);
+        if (current is null)
+        {
+            return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
+        }
+
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(current.GuildId, out var guildConfig))
+        {
+            return (false, "当前配置中已没有该服务器", current);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), current);
+        }
+
         var result = await _executor.ExecuteCaseAsync(caseId, initialInput: null, actorId, cancellationToken);
-        if (result.Case is not null
-            && _configLoader.Value.GuildConfigs.TryGetValue(result.Case.GuildId, out var guildConfig))
+        if (result.Case is not null)
         {
             await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
         }
@@ -539,9 +590,24 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         ulong actorId,
         CancellationToken cancellationToken)
     {
+        var current = _caseStore.GetCase(caseId);
+        if (current is null)
+        {
+            return (false, $"未找到单据 {ModerationCase.FormatId(caseId)}", null);
+        }
+
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(current.GuildId, out var guildConfig))
+        {
+            return (false, "当前配置中已没有该服务器", current);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), current);
+        }
+
         var result = await _executor.MarkManuallyResolvedAsync(caseId, actorId, cancellationToken);
-        if (result.Case is not null
-            && _configLoader.Value.GuildConfigs.TryGetValue(result.Case.GuildId, out var guildConfig))
+        if (result.Case is not null)
         {
             await SyncCaseCardsAsync(result.Case, guildConfig, cancellationToken);
         }
@@ -569,6 +635,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
         {
             return (false, "当前服务器尚未配置风控服务", null);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), null);
         }
 
         var now = DateTimeOffset.UtcNow;
@@ -637,6 +708,16 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         bool removeTimeout,
         CancellationToken cancellationToken)
     {
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
+        {
+            return (false, "当前服务器尚未配置风控服务", null, null);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), null, null);
+        }
+
         var now = DateTimeOffset.UtcNow;
         var (success, error, record) = await _ledger.RevokeRecordAsync(guildId, recordId, actorId, reason.Trim(), now);
         if (!success || record is null)
@@ -671,8 +752,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 });
             });
 
-            if (updatedCase is not null
-                && _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
+            if (updatedCase is not null)
             {
                 await SyncCaseCardsAsync(updatedCase, guildConfig, cancellationToken);
             }
@@ -686,18 +766,28 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     }
 
     /// <summary><c>/风控 清零</c>：软清零用户活跃违规计数。</summary>
-    public async Task<UserLedgerReset> ResetUserLedgerAsync(
+    public async Task<(bool Accepted, string? Error, UserLedgerReset? Reset)> ResetUserLedgerAsync(
         ulong guildId,
         ulong userId,
         ulong actorId,
         string reason)
     {
+        if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildConfig))
+        {
+            return (false, "当前服务器尚未配置风控服务", null);
+        }
+
+        if (!guildConfig.Mode.AllowsWriteActions())
+        {
+            return (false, guildConfig.Mode.GetBlockedActionMessage(), null);
+        }
+
         var trimmed = reason.Trim();
         var reset = await _ledger.ResetUserStreakAsync(guildId, userId, actorId, trimmed, DateTimeOffset.UtcNow);
         _audit.Info(
             "手工清零违规计数: GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, Reason={Reason}",
             guildId, userId, actorId, trimmed);
-        return reset;
+        return (true, null, reset);
     }
 
     #endregion
@@ -716,8 +806,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return false;
         }
 
-        await ProcessSingleTriggerAsync(trigger, cancellationToken);
-        return true;
+        return await ProcessSingleTriggerAsync(trigger, cancellationToken);
     }
 
     private void EnqueueOrMergeTrigger(DetectionTrigger trigger)
@@ -775,23 +864,38 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    private async Task ProcessSingleTriggerAsync(DetectionTrigger trigger, CancellationToken cancellationToken)
+    private async Task<bool> ProcessSingleTriggerAsync(DetectionTrigger trigger, CancellationToken cancellationToken)
     {
         if (!_configLoader.Value.GuildConfigs.TryGetValue(trigger.GuildId, out var guildConfig))
         {
-            return;
+            return false;
+        }
+
+        if (!guildConfig.Mode.AllowsDetection())
+        {
+            _logger.Info(
+                "服务器处于 {Mode} 模式，丢弃风控触发: GuildId={GuildId}, UserId={UserId}, Rules={Rules}",
+                guildConfig.Mode, trigger.GuildId, trigger.UserId, string.Join(',', trigger.MatchedRules));
+            return false;
         }
 
         var userGate = _userGates.GetOrAdd((trigger.GuildId, trigger.UserId), static _ => new SemaphoreSlim(1, 1));
         await userGate.WaitAsync(cancellationToken);
         try
         {
+            // 若等待锁期间已切换为只读模式，立即丢弃不再调 AI 或刷新卡片。
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(trigger.GuildId, out guildConfig)
+                || !guildConfig.Mode.AllowsDetection())
+            {
+                return false;
+            }
+
             // 若该用户已有 PendingReview 待审单 -> 直接合并新证据并原地刷新卡片，不重复调 AI 也不刷屏！
             var existingPending = _caseStore.FindPendingCase(trigger.GuildId, trigger.UserId);
             if (existingPending is not null)
             {
                 await MergeIntoPendingCaseAsync(existingPending.CaseId, trigger, guildConfig, cancellationToken);
-                return;
+                return true;
             }
 
             // 走 AI 预审 Agent（内部已保证故障降级转人工，永不抛业务异常）
@@ -854,7 +958,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     "AI 预审自动放行: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Rules={Rules}, Confidence={Confidence}",
                     dismissedCase, trigger.GuildId, trigger.UserId, string.Join(',', trigger.MatchedRules), outcome.Snapshot.Confidence);
 
-                return;
+                return true;
             }
 
             // AI 判定上报（或降级 / Low 置信度强制升级）：创建 PendingReview 单据并推送审单卡片
@@ -928,6 +1032,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 outcome.Snapshot.AiFallback,
                 outcome.Snapshot.Confidence,
                 pendingCase.InvolvedThreadIds.Count);
+            return true;
         }
         finally
         {
@@ -1001,6 +1106,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         var triggers = _ghostTracker.ProcessDueChecks(
             now ?? DateTimeOffset.UtcNow,
             guildId => _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var cfg)
+                       && cfg.Mode.AllowsDetection()
                 ? cfg.Thresholds
                 : null);
 
