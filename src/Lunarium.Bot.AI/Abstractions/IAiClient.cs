@@ -58,25 +58,38 @@ public static class AiClientExtensions
         };
 
         var completion = await client.CompleteAsync(formatted, cancellationToken);
+        var responsePreview = AiPreview.Snippet(completion.Text);
 
         if (completion.FinishReason != AiFinishReason.Completed)
         {
             throw new AiResponseFormatException(
                 $"模型输出不完整（{completion.FinishReason}），无法解析为 {typeInfo.Type.Name}。",
-                completion.Text);
+                responsePreview);
         }
 
         if (completion.Structured is not { } structured)
         {
             throw new AiResponseFormatException(
-                $"模型未返回可解析为 {typeInfo.Type.Name} 的结构化输出。", completion.Text);
+                $"模型未返回可解析为 {typeInfo.Type.Name} 的结构化输出。", responsePreview);
         }
 
-        var value = JsonSerializer.Deserialize(structured, typeInfo);
+        T? value;
+        try
+        {
+            value = JsonSerializer.Deserialize(structured, typeInfo);
+        }
+        catch (JsonException ex)
+        {
+            throw new AiResponseFormatException(
+                $"结构化输出无法反序列化为 {typeInfo.Type.Name}: {ex.Message}",
+                responsePreview);
+        }
+
         if (value is null)
         {
             throw new AiResponseFormatException(
-                $"结构化输出反序列化为 {typeInfo.Type.Name} 的结果为 null。", completion.Text);
+                $"结构化输出反序列化为 {typeInfo.Type.Name} 的结果为 null。",
+                responsePreview);
         }
 
         return value;

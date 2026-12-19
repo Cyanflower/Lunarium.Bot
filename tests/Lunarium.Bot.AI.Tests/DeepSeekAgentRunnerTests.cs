@@ -370,6 +370,338 @@ public sealed class DeepSeekAgentRunnerTests
                 AgentTestJsonContext.Default.VerdictOutput));
     }
 
+    [Fact]
+    public async Task FormatRepair_InvalidJsonOnFinalTurn_RepairsOnceWithToolChoiceNoneAndPreservesContext()
+    {
+        var turn = 0;
+        var handler = new StubHttpHandler((_, _) =>
+        {
+            turn++;
+            if (turn == 1)
+            {
+                return OkJson("""
+                    {
+                      "id": "resp_r1",
+                      "model": "deepseek-flash",
+                      "status": "completed",
+                      "output": [
+                        { "type": "function_call", "call_id": "call_1", "name": "lookup_context", "arguments": "{\"Query\":\"t1\",\"Limit\":5}" }
+                      ],
+                      "usage": { "input_tokens": 100, "output_tokens": 20, "total_tokens": 120 }
+                    }
+                    """);
+            }
+
+            if (turn == 2)
+            {
+                // 模型收口轮吐出纯中文分析而漏掉 JSON
+                return OkJson("""
+                    {
+                      "id": "resp_r2",
+                      "model": "deepseek-flash",
+                      "status": "completed",
+                      "output": [
+                        {
+                          "type": "reasoning",
+                          "content": [{ "type": "reasoning_text", "text": "经查存在连续秒删。" }]
+                        },
+                        {
+                          "type": "message",
+                          "role": "assistant",
+                          "content": [{ "type": "output_text", "text": "调查完成：嫌疑人存在明显幽灵顶帖行为，建议上报管理员审批。" }]
+                        }
+                      ],
+                      "usage": { "input_tokens": 180, "output_tokens": 35, "total_tokens": 215 }
+                    }
+                    """);
+            }
+
+            return OkJson("""
+                {
+                  "id": "resp_r3",
+                  "model": "deepseek-flash",
+                  "status": "completed",
+                  "output": [
+                    {
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [{ "type": "output_text", "text": "{\"Decision\":\"Escalate\",\"Reason\":\"连续秒删幽灵顶帖\"}" }]
+                    }
+                  ],
+                  "usage": { "input_tokens": 220, "output_tokens": 25, "total_tokens": 245 }
+                }
+                """);
+        });
+
+        await using var provider = BuildProvider(handler, apiKey: "test-key");
+        var runner = provider.GetRequiredService<IAiAgentRunner>();
+        var tool = AiToolDefinition.Create(
+            "lookup_context",
+            "查询上下文",
+            AgentTestJsonContext.Default.LookupArgs,
+            (_, _) => Task.FromResult("{\"ok\":true}"));
+
+        var result = await runner.RunAsync(
+            new AiAgentRequest
+            {
+                Instructions = "sys",
+                Input = "check",
+                Tools = [tool],
+            },
+            AgentTestJsonContext.Default.VerdictOutput);
+
+        Assert.Equal("Escalate", result.Output.Decision);
+        Assert.Equal("连续秒删幽灵顶帖", result.Output.Reason);
+        Assert.Equal(3, result.TurnsUsed);
+        Assert.Equal(1, result.FormatRepairTurnsUsed);
+        Assert.False(result.ForcedFinalTurn);
+        Assert.Equal(500, result.TotalUsage.InputTokens);
+        Assert.Equal(80, result.TotalUsage.OutputTokens);
+
+        // 校验第 3 轮（修复轮）保持 tools 并在 tool_choice="none" 下回传失败轮的 reasoning、assistant message 及 user 纠错提示
+        Assert.Equal(3, handler.RecordedBodies.Count);
+        using var repairDoc = JsonDocument.Parse(handler.RecordedBodies[2]);
+        Assert.Equal("none", repairDoc.RootElement.GetProperty("tool_choice").GetString());
+        Assert.Equal(1, repairDoc.RootElement.GetProperty("tools").GetArrayLength());
+        var repairInput = repairDoc.RootElement.GetProperty("input");
+        // user(0) + function_call(1) + function_call_output(2) + reasoning(3) + assistant(4) + repair_user(5) = 6
+        Assert.Equal(6, repairInput.GetArrayLength());
+        Assert.Equal("reasoning", repairInput[3].GetProperty("type").GetString());
+        Assert.Equal("assistant", repairInput[4].GetProperty("role").GetString());
+        Assert.Equal("user", repairInput[5].GetProperty("role").GetString());
+        Assert.Contains("JSON Schema", repairInput[5].GetProperty("content")[0].GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task FormatRepair_RespectsDisabledLimit_Exhaustion_AndSkipsIncompleteOutputs()
+    {
+        // 1. MaxFormatRepairAttempts = 0 时不发修复轮，只调用 1 次即抛异常
+        var callsDisabled = 0;
+        var disabledHandler = new StubHttpHandler((_, _) =>
+        {
+            callsDisabled++;
+            return OkJson("""
+                {
+                  "id": "resp_d",
+                  "status": "completed",
+                  "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "不是JSON" }] }],
+                  "usage": { "input_tokens": 10, "output_tokens": 5 }
+                }
+                """);
+        });
+
+        await using (var p = BuildProvider(disabledHandler, apiKey: "test-key"))
+        {
+            var runner = p.GetRequiredService<IAiAgentRunner>();
+            await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+                runner.RunAsync(
+                    new AiAgentRequest { Instructions = "sys", Input = "test", MaxFormatRepairAttempts = 0 },
+                    AgentTestJsonContext.Default.VerdictOutput));
+            Assert.Equal(1, callsDisabled);
+        }
+
+        // 2. 修复轮仍输出非法 JSON：最多修复 1 次（总计 2 次请求），不死循环
+        var callsExhausted = 0;
+        var exhaustedHandler = new StubHttpHandler((_, _) =>
+        {
+            callsExhausted++;
+            return OkJson("""
+                {
+                  "id": "resp_e",
+                  "status": "completed",
+                  "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "依旧不是JSON" }] }],
+                  "usage": { "input_tokens": 10, "output_tokens": 5 }
+                }
+                """);
+        });
+
+        await using (var p = BuildProvider(exhaustedHandler, apiKey: "test-key"))
+        {
+            var runner = p.GetRequiredService<IAiAgentRunner>();
+            await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+                runner.RunAsync(
+                    new AiAgentRequest { Instructions = "sys", Input = "test", MaxFormatRepairAttempts = 1 },
+                    AgentTestJsonContext.Default.VerdictOutput));
+            Assert.Equal(2, callsExhausted);
+        }
+
+        // 3. status=incomplete (max_output_tokens) 截断时绝不触发格式修复轮
+        var callsTruncated = 0;
+        var truncatedHandler = new StubHttpHandler((_, _) =>
+        {
+            callsTruncated++;
+            return OkJson("""
+                {
+                  "id": "resp_t",
+                  "status": "incomplete",
+                  "incomplete_details": { "reason": "max_output_tokens" },
+                  "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "{\"Decision\":\"Esc" }] }],
+                  "usage": { "input_tokens": 10, "output_tokens": 5 }
+                }
+                """);
+        });
+
+        await using (var p = BuildProvider(truncatedHandler, apiKey: "test-key"))
+        {
+            var runner = p.GetRequiredService<IAiAgentRunner>();
+            await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+                runner.RunAsync(
+                    new AiAgentRequest { Instructions = "sys", Input = "test", MaxFormatRepairAttempts = 1 },
+                    AgentTestJsonContext.Default.VerdictOutput));
+            Assert.Equal(1, callsTruncated);
+        }
+
+        // 4. 非法 MaxFormatRepairAttempts 参数校验
+        await using (var p = BuildProvider(disabledHandler, apiKey: "test-key"))
+        {
+            var runner = p.GetRequiredService<IAiAgentRunner>();
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                runner.RunAsync(
+                    new AiAgentRequest { Instructions = "sys", Input = "test", MaxFormatRepairAttempts = -1 },
+                    AgentTestJsonContext.Default.VerdictOutput));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                runner.RunAsync(
+                    new AiAgentRequest { Instructions = "sys", Input = "test", MaxFormatRepairAttempts = 4 },
+                    AgentTestJsonContext.Default.VerdictOutput));
+        }
+    }
+
+    [Fact]
+    public async Task FormatRepair_RepairTurnStillReturnsFunctionCall_ThrowsWithTruncatedResponseBody()
+    {
+        var turn = 0;
+        var longProse = new string('文', 800);
+        var handler = new StubHttpHandler((_, _) =>
+        {
+            turn++;
+            if (turn == 1)
+            {
+                return OkJson("""
+                    {
+                      "id": "resp_rc1",
+                      "model": "deepseek-flash",
+                      "status": "completed",
+                      "output": [
+                        { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "格式不对，分析如下" }] }
+                      ],
+                      "usage": { "input_tokens": 50, "output_tokens": 10 }
+                    }
+                    """);
+            }
+
+            var escaped = JsonSerializer.Serialize(longProse);
+            return OkJson($$"""
+                {
+                  "id": "resp_rc2",
+                  "model": "deepseek-flash",
+                  "status": "completed",
+                  "output": [
+                    { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": {{escaped}} }] },
+                    { "type": "function_call", "call_id": "call_repair", "name": "lookup_context", "arguments": "{}" }
+                  ],
+                  "usage": { "input_tokens": 80, "output_tokens": 20 }
+                }
+                """);
+        });
+
+        await using var provider = BuildProvider(handler, apiKey: "test-key");
+        var runner = provider.GetRequiredService<IAiAgentRunner>();
+        var tool = AiToolDefinition.Create(
+            "lookup_context",
+            "查询上下文",
+            AgentTestJsonContext.Default.LookupArgs,
+            (_, _) => Task.FromResult("{\"ok\":true}"));
+
+        var ex = await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+            runner.RunAsync(
+                new AiAgentRequest
+                {
+                    Instructions = "sys",
+                    Input = "check",
+                    Tools = [tool],
+                    MaxFormatRepairAttempts = 1,
+                },
+                AgentTestJsonContext.Default.VerdictOutput));
+
+        Assert.Equal(2, turn);
+        Assert.NotNull(ex.ResponseBody);
+        Assert.Equal(500, ex.ResponseBody.Length);
+        Assert.Contains("工具调用", ex.Message);
+    }
+
+    [Fact]
+    public async Task FormatRepair_AfterForcedFinalTurn_RepairsAndTracksBothFlags()
+    {
+        var turn = 0;
+        var handler = new StubHttpHandler((_, _) =>
+        {
+            turn++;
+            if (turn == 1)
+            {
+                return OkJson("""
+                    {
+                      "id": "resp_fr1",
+                      "model": "deepseek-flash",
+                      "status": "completed",
+                      "output": [
+                        { "type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}" }
+                      ],
+                      "usage": { "input_tokens": 40, "output_tokens": 10 }
+                    }
+                    """);
+            }
+
+            if (turn == 2)
+            {
+                return OkJson("""
+                    {
+                      "id": "resp_fr2",
+                      "model": "deepseek-flash",
+                      "status": "completed",
+                      "output": [
+                        { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "收口轮忘记输出 JSON" }] }
+                      ],
+                      "usage": { "input_tokens": 60, "output_tokens": 15 }
+                    }
+                    """);
+            }
+
+            return OkJson("""
+                {
+                  "id": "resp_fr3",
+                  "model": "deepseek-flash",
+                  "status": "completed",
+                  "output": [
+                    { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "{\"Decision\":\"Dismiss\",\"Reason\":\"修复成功\"}" }] }
+                  ],
+                  "usage": { "input_tokens": 90, "output_tokens": 20 }
+                }
+                """);
+        });
+
+        await using var provider = BuildProvider(handler, apiKey: "test-key");
+        var runner = provider.GetRequiredService<IAiAgentRunner>();
+        var pingTool = AiToolDefinition.CreateParameterless("ping", "ping", _ => Task.FromResult("pong"));
+
+        var result = await runner.RunAsync(
+            new AiAgentRequest
+            {
+                Instructions = "sys",
+                Input = "check",
+                Tools = [pingTool],
+                MaxTurns = 1,
+            },
+            AgentTestJsonContext.Default.VerdictOutput);
+
+        Assert.Equal("Dismiss", result.Output.Decision);
+        Assert.Equal("修复成功", result.Output.Reason);
+        Assert.True(result.ForcedFinalTurn);
+        Assert.Equal(1, result.FormatRepairTurnsUsed);
+        Assert.Equal(3, result.TurnsUsed);
+        Assert.Equal(190, result.TotalUsage.InputTokens);
+        Assert.Equal(45, result.TotalUsage.OutputTokens);
+    }
+
     private static ServiceProvider BuildProvider(StubHttpHandler handler, string? apiKey)
     {
         var services = new ServiceCollection();

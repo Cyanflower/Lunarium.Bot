@@ -27,7 +27,7 @@ public sealed record AiAgentResult<T>
     /// <summary>所有轮次累加的 token 用量。</summary>
     public required AiUsage TotalUsage { get; init; }
 
-    /// <summary>实际发出的模型请求轮数（含强制收口轮）。</summary>
+    /// <summary>实际发出的模型请求轮数（含强制收口轮与格式修复轮）。</summary>
     public required int TurnsUsed { get; init; }
 
     /// <summary>本次运行期间发生的工具调用轨迹。</summary>
@@ -41,4 +41,7 @@ public sealed record AiAgentResult<T>
 
     /// <summary>是否因达到 <see cref="AiAgentRequest.MaxTurns" /> 而触发了 <c>tool_choice=none</c> 强制收口。</summary>
     public bool ForcedFinalTurn { get; init; }
+
+    /// <summary>因最终轮输出不符合 JSON Schema 而自动执行的格式修复轮数。</summary>
+    public int FormatRepairTurnsUsed { get; init; }
 }

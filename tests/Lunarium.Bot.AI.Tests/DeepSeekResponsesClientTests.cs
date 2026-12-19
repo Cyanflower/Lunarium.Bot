@@ -111,6 +111,77 @@ public sealed class DeepSeekResponsesClientTests
     }
 
     [Theory]
+    [InlineData("根据上述调查，最终裁决如下：\n```json\n{\"Decision\":\"Escalate\",\"Reason\":\"跨贴扫楼\"}\n```\n以上供参考。", "Escalate", "跨贴扫楼")]
+    [InlineData("分析完毕，结论对象如下：{\"Decision\":\"Dismiss\",\"Reason\":\"包含 {花括号} 与 \\\"引号\\\" 的正常对话\"} 结束。", "Dismiss", "包含 {花括号} 与 \"引号\" 的正常对话")]
+    [InlineData("前置草稿如 {未闭合示例\n真正输出：{\"Decision\":\"Escalate\",\"Reason\":\"尾逗号容忍\",}", "Escalate", "尾逗号容忍")]
+    [InlineData("旧草稿 {\"Decision\":\"Dismiss\",\"Reason\":\"草稿\"} 修正后最终结果：{\"Decision\":\"Escalate\",\"Reason\":\"最终版本\"}", "Escalate", "最终版本")]
+    public async Task CompleteAsAsync_ExtractsStructuredJsonFromProseCodeFenceAndTrailingCommas(
+        string modelText,
+        string expectedDecision,
+        string expectedReason)
+    {
+        var escaped = JsonSerializer.Serialize(modelText);
+        var handler = new CaptureHandler((_, _) => OkJson($$"""
+            {
+              "id": "resp_extract",
+              "model": "deepseek-flash",
+              "status": "completed",
+              "output": [
+                {
+                  "type": "message",
+                  "role": "assistant",
+                  "content": [{ "type": "output_text", "text": {{escaped}} }]
+                }
+              ],
+              "usage": { "input_tokens": 20, "output_tokens": 10 }
+            }
+            """));
+
+        await using var provider = BuildProvider(handler);
+        var client = provider.GetRequiredService<IAiClient>();
+
+        var verdict = await client.CompleteAsAsync(
+            new AiCompletionRequest { Input = "check" },
+            AgentTestJsonContext.Default.VerdictOutput);
+
+        Assert.Equal(expectedDecision, verdict.Decision);
+        Assert.Equal(expectedReason, verdict.Reason);
+    }
+
+    [Fact]
+    public async Task CompleteAsAsync_UnparseableLongText_ThrowsWithTruncatedResponseBody()
+    {
+        var longProse = new string('文', 800);
+        var escaped = JsonSerializer.Serialize(longProse);
+        var handler = new CaptureHandler((_, _) => OkJson($$"""
+            {
+              "id": "resp_bad",
+              "model": "deepseek-flash",
+              "status": "completed",
+              "output": [
+                {
+                  "type": "message",
+                  "role": "assistant",
+                  "content": [{ "type": "output_text", "text": {{escaped}} }]
+                }
+              ],
+              "usage": { "input_tokens": 20, "output_tokens": 10 }
+            }
+            """));
+
+        await using var provider = BuildProvider(handler);
+        var client = provider.GetRequiredService<IAiClient>();
+
+        var ex = await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+            client.CompleteAsAsync(
+                new AiCompletionRequest { Input = "check" },
+                AgentTestJsonContext.Default.VerdictOutput));
+
+        Assert.NotNull(ex.ResponseBody);
+        Assert.Equal(500, ex.ResponseBody.Length);
+    }
+
+    [Theory]
     [InlineData("max_output_tokens")]
     [InlineData("content_filter")]
     public async Task CompleteAsAsync_IncompleteOutput_ThrowsAiResponseFormatException(string incompleteReason)
@@ -138,6 +209,35 @@ public sealed class DeepSeekResponsesClientTests
             client.CompleteAsAsync(
                 new AiCompletionRequest { Input = "check" },
                 AgentTestJsonContext.Default.VerdictOutput));
+    }
+
+    [Fact]
+    public async Task CompleteAsAsync_IncompleteOutputWithLongText_TruncatesResponseBody()
+    {
+        var longText = new string('文', 800);
+        var escaped = JsonSerializer.Serialize(longText);
+        var handler = new CaptureHandler((_, _) => OkJson($$"""
+            {
+              "id": "resp_inc_long",
+              "status": "incomplete",
+              "incomplete_details": { "reason": "max_output_tokens" },
+              "output": [
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": {{escaped}} }] }
+              ],
+              "usage": { "input_tokens": 20, "output_tokens": 10 }
+            }
+            """));
+
+        await using var provider = BuildProvider(handler);
+        var client = provider.GetRequiredService<IAiClient>();
+
+        var ex = await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+            client.CompleteAsAsync(
+                new AiCompletionRequest { Input = "check" },
+                AgentTestJsonContext.Default.VerdictOutput));
+
+        Assert.NotNull(ex.ResponseBody);
+        Assert.Equal(500, ex.ResponseBody.Length);
     }
 
     [Fact]

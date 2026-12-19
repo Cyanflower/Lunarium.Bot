@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +12,11 @@ namespace Lunarium.Bot.AI.DeepSeek;
 /// </summary>
 internal sealed class DeepSeekResponsesTransport
 {
+    private static readonly JsonDocumentOptions LenientJsonOptions = new()
+    {
+        AllowTrailingCommas = true,
+    };
+
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IAiOptionsAccessor _options;
     private readonly IAiKeyProvider _keyProvider;
@@ -200,35 +206,50 @@ internal sealed class DeepSeekResponsesTransport
         if (finishReason == AiFinishReason.MaxOutputTokens)
         {
             throw new AiResponseFormatException(
-                "模型输出被 max_output_tokens 截断，结构化结果不完整。", text);
+                "模型输出被 max_output_tokens 截断，结构化结果不完整。", AiErrorMapper.Snippet(text));
         }
 
         if (finishReason == AiFinishReason.ContentFilter)
         {
-            throw new AiResponseFormatException("模型输出被内容过滤拦截。", text);
+            throw new AiResponseFormatException(
+                "模型输出被内容过滤拦截。", AiErrorMapper.Snippet(text));
         }
 
         if (finishReason != AiFinishReason.Completed)
         {
             throw new AiResponseFormatException(
-                $"模型输出不完整（{finishReason}），无法解析结构化结果。", text);
+                $"模型输出不完整（{finishReason}），无法解析结构化结果。", AiErrorMapper.Snippet(text));
         }
 
-        var json = StripCodeFence(text.Trim());
-        if (json.Length == 0)
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0)
         {
             throw new AiResponseFormatException("模型返回了空的 JSON 输出。");
         }
 
-        try
+        // 1. 直接解析完整输出（允许模型偶发的尾逗号）
+        if (TryParseJson(trimmed, out var direct))
         {
-            using var document = JsonDocument.Parse(json);
-            return document.RootElement.Clone();
+            return direct;
         }
-        catch (JsonException)
+
+        // 2. 倒序尝试提取文本中内嵌的 Markdown 代码块（容忍前后夹带解释文字）
+        var fenceBlocks = ExtractCodeFenceBlocks(trimmed);
+        for (var i = fenceBlocks.Count - 1; i >= 0; i--)
         {
-            throw new AiResponseFormatException("模型返回的内容不是合法 JSON。", json);
+            if (TryParseJson(fenceBlocks[i], out var fromFence))
+            {
+                return fromFence;
+            }
         }
+
+        // 3. 词法级平衡大括号提取最后一个合法顶层 JSON 对象（正确跳过字符串字面量与转义）
+        if (TryExtractLastBalancedJsonObject(trimmed, out var fromBalanced))
+        {
+            return fromBalanced;
+        }
+
+        throw new AiResponseFormatException("模型返回的内容不是合法 JSON。", AiErrorMapper.Snippet(trimmed));
     }
 
     private static ResponsesResponse DeserializeResponse(string body)
@@ -269,22 +290,180 @@ internal sealed class DeepSeekResponsesTransport
         return new Uri(new Uri(text), "responses");
     }
 
-    /// <summary>容忍模型把 JSON 包在 markdown 代码块里。</summary>
-    private static string StripCodeFence(string text)
+    private static bool TryParseJson(string candidate, out JsonElement element)
     {
-        if (!text.StartsWith("```", StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(candidate))
         {
-            return text;
+            element = default;
+            return false;
         }
 
-        var firstLineEnd = text.IndexOf('\n');
-        if (firstLineEnd < 0)
+        try
         {
-            return text;
+            using var document = JsonDocument.Parse(candidate);
+            element = document.RootElement.Clone();
+            return true;
+        }
+        catch (JsonException)
+        {
+            // 严格解析失败时回落到允许尾逗号解析，并重序列化为标准 JSON 字节，
+            // 防止未启用 AllowTrailingCommas 的下游 JsonTypeInfo 反序列化 JsonElement 时失败。
         }
 
-        var lastFence = text.LastIndexOf("```", StringComparison.Ordinal);
-        return lastFence <= firstLineEnd ? text : text[(firstLineEnd + 1)..lastFence].Trim();
+        try
+        {
+            using var lenient = JsonDocument.Parse(candidate, LenientJsonOptions);
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                lenient.RootElement.WriteTo(writer);
+            }
+
+            using var normalized = JsonDocument.Parse(buffer.WrittenMemory);
+            element = normalized.RootElement.Clone();
+            return true;
+        }
+        catch (JsonException)
+        {
+            element = default;
+            return false;
+        }
+    }
+
+    /// <summary>提取文本中全部成对的 Markdown 围栏代码块内容（忽略首行语言标识）。</summary>
+    private static List<string> ExtractCodeFenceBlocks(string text)
+    {
+        var blocks = new List<string>();
+        var pos = 0;
+
+        while (pos < text.Length)
+        {
+            var open = text.IndexOf("```", pos, StringComparison.Ordinal);
+            if (open < 0)
+            {
+                break;
+            }
+
+            var lineEnd = text.IndexOf('\n', open + 3);
+            if (lineEnd < 0)
+            {
+                break;
+            }
+
+            var close = text.IndexOf("```", lineEnd + 1, StringComparison.Ordinal);
+            if (close < 0)
+            {
+                break;
+            }
+
+            var content = text[(lineEnd + 1)..close].Trim();
+            if (content.Length > 0)
+            {
+                blocks.Add(content);
+            }
+
+            pos = close + 3;
+        }
+
+        return blocks;
+    }
+
+    /// <summary>
+    ///     按词法规则扫描文本中的平衡 <c>{ ... }</c> 区间（忽略字符串字面量内部的括号与转义引号），
+    ///     返回最后一个可成功解析为 JSON 对象的元素。
+    ///     若前置文本意外包含未闭合的孤立 <c>{</c>，会向后滑移起点以继续捞取末尾合法对象。
+    /// </summary>
+    private static bool TryExtractLastBalancedJsonObject(string text, out JsonElement element)
+    {
+        JsonElement? lastValid = null;
+        var scanFrom = 0;
+
+        while (scanFrom < text.Length)
+        {
+            var open = text.IndexOf('{', scanFrom);
+            if (open < 0)
+            {
+                break;
+            }
+
+            var matchedEnd = FindBalancedObjectEnd(text, open);
+            if (matchedEnd < 0)
+            {
+                // 当前 '{' 未闭合，越过它继续尝试后面的 '{'
+                scanFrom = open + 1;
+                continue;
+            }
+
+            var slice = text[open..(matchedEnd + 1)];
+            if (TryParseJson(slice, out var parsed))
+            {
+                lastValid = parsed;
+                scanFrom = matchedEnd + 1;
+            }
+            else
+            {
+                // 形如 "{前言 ... {\"k\":1}}" 的非合法外层括号：推进 1 格让内层合法对象仍有机会被提取
+                scanFrom = open + 1;
+            }
+        }
+
+        if (lastValid is { } found)
+        {
+            element = found;
+            return true;
+        }
+
+        element = default;
+        return false;
+    }
+
+    private static int FindBalancedObjectEnd(string text, int startIndex)
+    {
+        var depth = 0;
+        var inString = false;
+        var escape = false;
+
+        for (var i = startIndex; i < text.Length; i++)
+        {
+            var ch = text[i];
+
+            if (inString)
+            {
+                if (escape)
+                {
+                    escape = false;
+                }
+                else if (ch == '\\')
+                {
+                    escape = true;
+                }
+                else if (ch == '"')
+                {
+                    inString = false;
+                }
+
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                inString = true;
+            }
+            else if (ch == '{')
+            {
+                depth++;
+            }
+            else if (ch == '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return i;
+                }
+            }
+        }
+
+        return -1;
     }
 
     private static TimeSpan DelayFor(AiOptions options, int attempt)

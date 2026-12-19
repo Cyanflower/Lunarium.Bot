@@ -34,6 +34,12 @@ public sealed record AiAgentRequest
     /// <summary>单轮输出 token 上限。</summary>
     public int? MaxOutputTokens { get; init; } = 2048;
 
+    /// <summary>
+    ///     最终轮输出在 <c>status=completed</c> 下无法解析为合法结构化 JSON 时的最大自动修复轮数（0~3，默认 1；设为 0 关闭）。
+    ///     <para>修复轮使用 <c>tool_choice=none</c> 并保留前序上下文，仅要求模型按目标 Schema 重新输出纯 JSON。</para>
+    /// </summary>
+    public int MaxFormatRepairAttempts { get; init; } = 1;
+
     /// <summary>采样温度（仅非思考模式下生效）。</summary>
     public double? Temperature { get; init; }
 }

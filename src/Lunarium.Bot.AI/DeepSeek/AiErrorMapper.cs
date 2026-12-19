@@ -16,8 +16,6 @@ internal static class AiErrorMapper
         "too long",
     ];
 
-    private const int BodySnippetLength = 500;
-
     public static AiException Map(int statusCode, string? body)
     {
         var message = ExtractMessage(body) ?? $"AI 请求失败（HTTP {statusCode}）。";
@@ -68,10 +66,5 @@ internal static class AiErrorMapper
         return null;
     }
 
-    internal static string? Snippet(string? body) =>
-        string.IsNullOrEmpty(body)
-            ? null
-            : body.Length <= BodySnippetLength
-                ? body
-                : body[..BodySnippetLength];
+    internal static string? Snippet(string? body) => AiPreview.Snippet(body);
 }

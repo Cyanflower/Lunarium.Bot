@@ -92,7 +92,12 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
                 var toolCalls = ExtractFunctionCalls(response);
                 if (toolCalls.Count == 0)
                 {
-                    var result = FinalizeOutput(
+                    var result = await FinalizeWithRepairAsync(
+                        request,
+                        model,
+                        inputItems,
+                        wireTools,
+                        outputFormat,
                         response,
                         outputTypeInfo,
                         resolvedModel,
@@ -102,8 +107,9 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
                         totalCachedTokens,
                         totalOutputTokens,
                         totalReasoningTokens,
-                        stopwatch.Elapsed,
-                        forcedFinalTurn: false);
+                        stopwatch,
+                        forcedFinalTurn: false,
+                        runToken);
 
                     LogCompletion(result, request);
                     return result;
@@ -148,7 +154,12 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
                     "强制收口轮（tool_choice=none）仍返回了工具调用，无法得到最终结构化输出。");
             }
 
-            var forcedResult = FinalizeOutput(
+            var forcedResult = await FinalizeWithRepairAsync(
+                request,
+                model,
+                inputItems,
+                wireTools,
+                outputFormat,
                 finalResponse,
                 outputTypeInfo,
                 resolvedModel,
@@ -158,8 +169,9 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
                 totalCachedTokens,
                 totalOutputTokens,
                 totalReasoningTokens,
-                stopwatch.Elapsed,
-                forcedFinalTurn: true);
+                stopwatch,
+                forcedFinalTurn: true,
+                runToken);
 
             LogCompletion(forcedResult, request);
             return forcedResult;
@@ -206,6 +218,11 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
         if (request.MaxOutputTokens is <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(request), "MaxOutputTokens 必须大于 0。");
+        }
+
+        if (request.MaxFormatRepairAttempts is < 0 or > 3)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "MaxFormatRepairAttempts 必须在 0 到 3 之间。");
         }
 
         if (request.Temperature is < 0 or > 2)
@@ -494,6 +511,128 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
         totalReasoning += usage.ReasoningTokens;
     }
 
+    private async Task<AiAgentResult<T>> FinalizeWithRepairAsync<T>(
+        AiAgentRequest request,
+        string model,
+        List<ResponsesInputItem> inputItems,
+        List<ResponsesFunctionTool>? wireTools,
+        AiOutputFormat outputFormat,
+        ResponsesResponse initialResponse,
+        JsonTypeInfo<T> outputTypeInfo,
+        string resolvedModel,
+        int turnsUsed,
+        List<AiAgentToolTrace> traces,
+        int totalInput,
+        int totalCached,
+        int totalOutput,
+        int totalReasoning,
+        Stopwatch stopwatch,
+        bool forcedFinalTurn,
+        CancellationToken runToken)
+    {
+        var currentResponse = initialResponse;
+        var formatRepairTurnsUsed = 0;
+
+        while (true)
+        {
+            try
+            {
+                return FinalizeOutput(
+                    currentResponse,
+                    outputTypeInfo,
+                    resolvedModel,
+                    turnsUsed,
+                    traces,
+                    totalInput,
+                    totalCached,
+                    totalOutput,
+                    totalReasoning,
+                    stopwatch.Elapsed,
+                    forcedFinalTurn,
+                    formatRepairTurnsUsed);
+            }
+            catch (AiResponseFormatException ex)
+            {
+                var finishReason = DeepSeekResponsesTransport.ResolveFinishReason(currentResponse);
+                if (finishReason != AiFinishReason.Completed
+                    || formatRepairTurnsUsed >= request.MaxFormatRepairAttempts)
+                {
+                    if (formatRepairTurnsUsed > 0)
+                    {
+                        _logger.Warning(
+                            "AI Agent 格式修复失败，停止重试: turns={Turns} repairs={Repairs} finishReason={FinishReason} in={InputTokens} cached={CachedTokens} out={OutputTokens} reasoning={ReasoningTokens}",
+                            turnsUsed,
+                            formatRepairTurnsUsed,
+                            finishReason,
+                            totalInput,
+                            totalCached,
+                            totalOutput,
+                            totalReasoning);
+                    }
+
+                    throw;
+                }
+
+                _logger.Warning(
+                    "AI Agent 结构化输出解析失败，准备发起格式修复轮（{Attempt}/{MaxAttempts}）: turns={Turns} error={Error} responseLength={ResponseLength} responseHash={ResponseHash} in={InputTokens} cached={CachedTokens} out={OutputTokens} reasoning={ReasoningTokens}",
+                    formatRepairTurnsUsed + 1,
+                    request.MaxFormatRepairAttempts,
+                    turnsUsed,
+                    ex.Message,
+                    ex.ResponseBody?.Length ?? 0,
+                    ShortHash(ex.ResponseBody),
+                    totalInput,
+                    totalCached,
+                    totalOutput,
+                    totalReasoning);
+
+                // 保留本轮失败输出的 reasoning / message 上下文以维持前缀缓存，并要求模型仅按 Schema 重新输出纯 JSON。
+                AppendAssistantTurnItems(inputItems, currentResponse, [], turnsUsed);
+                inputItems.Add(ResponsesInputItem.UserMessage(
+                    $"你的上一条回复无法按目标 JSON Schema 解析（{ex.Message}）。" +
+                    "请仅重新输出一个严格符合目标 JSON Schema 的纯 JSON 对象，不要包含任何解释性文字、前后缀或 Markdown 代码块。"));
+
+                runToken.ThrowIfCancellationRequested();
+
+                var repairRequest = BuildWireRequest(
+                    request,
+                    model,
+                    inputItems,
+                    wireTools,
+                    toolChoice: wireTools is null ? null : "none",
+                    outputFormat);
+
+                var repairResponse = await _transport.SendAsync(repairRequest, runToken);
+                turnsUsed++;
+                formatRepairTurnsUsed++;
+                resolvedModel = repairResponse.Model ?? resolvedModel;
+                AccumulateUsage(
+                    repairResponse,
+                    ref totalInput,
+                    ref totalCached,
+                    ref totalOutput,
+                    ref totalReasoning);
+
+                if (ExtractFunctionCalls(repairResponse).Count > 0)
+                {
+                    _logger.Warning(
+                        "AI Agent 格式修复轮仍返回工具调用: turns={Turns} repairs={Repairs} in={InputTokens} cached={CachedTokens} out={OutputTokens} reasoning={ReasoningTokens}",
+                        turnsUsed,
+                        formatRepairTurnsUsed,
+                        totalInput,
+                        totalCached,
+                        totalOutput,
+                        totalReasoning);
+                    throw new AiResponseFormatException(
+                        "格式修复轮（tool_choice=none）仍返回了工具调用，无法得到最终结构化输出。",
+                        AiErrorMapper.Snippet(DeepSeekResponsesTransport.ExtractText(repairResponse)));
+                }
+
+                currentResponse = repairResponse;
+            }
+        }
+    }
+
     private static AiAgentResult<T> FinalizeOutput<T>(
         ResponsesResponse response,
         JsonTypeInfo<T> outputTypeInfo,
@@ -505,7 +644,8 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
         int totalOutput,
         int totalReasoning,
         TimeSpan elapsed,
-        bool forcedFinalTurn)
+        bool forcedFinalTurn,
+        int formatRepairTurnsUsed)
     {
         var text = DeepSeekResponsesTransport.ExtractText(response);
         var finishReason = DeepSeekResponsesTransport.ResolveFinishReason(response);
@@ -519,13 +659,13 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
         catch (JsonException ex)
         {
             throw new AiResponseFormatException(
-                $"结构化输出无法反序列化为 {outputTypeInfo.Type.Name}: {ex.Message}", text);
+                $"结构化输出无法反序列化为 {outputTypeInfo.Type.Name}: {ex.Message}", AiErrorMapper.Snippet(text));
         }
 
         if (output is null)
         {
             throw new AiResponseFormatException(
-                $"结构化输出反序列化为 {outputTypeInfo.Type.Name} 的结果为 null。", text);
+                $"结构化输出反序列化为 {outputTypeInfo.Type.Name} 的结果为 null。", AiErrorMapper.Snippet(text));
         }
 
         return new AiAgentResult<T>
@@ -544,20 +684,27 @@ internal sealed class DeepSeekAgentRunner : IAiAgentRunner
             Model = resolvedModel,
             Duration = elapsed,
             ForcedFinalTurn = forcedFinalTurn,
+            FormatRepairTurnsUsed = formatRepairTurnsUsed,
         };
     }
+
+    private static string ShortHash(string? value) =>
+        string.IsNullOrEmpty(value)
+            ? "none"
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..8];
 
     private void LogCompletion<T>(AiAgentResult<T> result, AiAgentRequest request)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(request.Input)))[..8];
 
         _logger.Info(
-            "AI Agent 完成: model={Model} effort={Effort} turns={Turns} tools={ToolCount} forcedFinal={ForcedFinal} in={InputTokens} cached={CachedTokens} out={OutputTokens} reasoning={ReasoningTokens} hash={Hash} took={Took}s",
+            "AI Agent 完成: model={Model} effort={Effort} turns={Turns} tools={ToolCount} forcedFinal={ForcedFinal} repairs={Repairs} in={InputTokens} cached={CachedTokens} out={OutputTokens} reasoning={ReasoningTokens} hash={Hash} took={Took}s",
             result.Model,
             request.Effort,
             result.TurnsUsed,
             result.Traces.Count,
             result.ForcedFinalTurn,
+            result.FormatRepairTurnsUsed,
             result.TotalUsage.InputTokens,
             result.TotalUsage.CachedInputTokens,
             result.TotalUsage.OutputTokens,

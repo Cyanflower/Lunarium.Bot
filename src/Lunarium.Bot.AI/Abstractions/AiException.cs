@@ -80,3 +80,22 @@ public sealed class AiRequestFailedException(string message, string? code, strin
 /// <summary>响应无法按预期解析（空输出、非法 JSON、结构化输出被截断等）。</summary>
 public sealed class AiResponseFormatException(string message, string? responseBody = null)
     : AiException(message, responseBody: responseBody);
+
+/// <summary>异常与日志用的响应文本预览截断工具（单行、最多 500 字符）。</summary>
+internal static class AiPreview
+{
+    public const int MaxLength = 500;
+
+    public static string? Snippet(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        var singleLine = text.ReplaceLineEndings(" ");
+        return singleLine.Length <= MaxLength
+            ? singleLine
+            : singleLine[..MaxLength];
+    }
+}
