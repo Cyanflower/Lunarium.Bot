@@ -50,6 +50,8 @@ public sealed record GetUserViolationHistoryArgs(
 public sealed record ToolMessageItem(
     ulong MessageId,
     ulong ThreadId,
+    ulong ThreadOwnerId,
+    string? ForumName,
     ulong AuthorId,
     string RoleTag,
     string CreatedAtUtc,
@@ -62,6 +64,54 @@ public sealed record ToolMessageItem(
     bool IsDeleted,
     int? LifeSeconds,
     string? DeleteActor);
+
+/// <summary>基于缓存的确定性活动计数汇总（供 AI 直接引用，避免手算偏差）。</summary>
+public sealed record ToolActivitySummary(
+    int OwnThreadMessages,
+    int OwnThreadLowInfoNonReply,
+    int OwnThreadDeleted,
+    int OtherThreadMessages,
+    int OtherThreadLowInfoNonReply,
+    int OtherThreadDeleted,
+    int ReplyExemptMessages,
+    IReadOnlyList<int> OwnDeleteLifeSeconds,
+    IReadOnlyList<int> OtherDeleteLifeSeconds);
+
+/// <summary>按目标帖子 OP 聚合的贴主集中度条目（识别定向批量帮顶单一作者）。</summary>
+public sealed record ToolOwnerConcentrationItem(
+    ulong OwnerId,
+    bool IsSelf,
+    int DistinctThreads,
+    int TotalMessages,
+    int LowInfoNonReplyCount,
+    int DeletedCount);
+
+/// <summary>检测到嫌疑人与另一位 OP 存在双向互顶信号（Strength=High 才可作为直接升级依据）。</summary>
+public sealed record ToolMutualBumpSignal(
+    ulong PartnerUserId,
+    int SuspectLowInfoThreadsInPartner,
+    int PartnerLowInfoThreadsInSuspect,
+    int PartnerTotalMessagesInSuspect,
+    int SuspectLowInfoMessagesInPartner,
+    int PartnerLowInfoMessagesInSuspect,
+    string Strength);
+
+/// <summary>同帖多次低信息量发言的等间隔周期节律信号（识别疑似自动化定时顶帖脚本）。</summary>
+public sealed record ToolPeriodicIntervalSignal(
+    ulong ThreadId,
+    ulong ThreadOwnerId,
+    int MessageCount,
+    IReadOnlyList<int> IntervalSeconds,
+    int SpreadSeconds,
+    bool HighlyRegular);
+
+/// <summary>
+/// 基于缓存计算的疑似自动化脚本/机械操作线索提示（仅供 AI 结合文案与上下文核实，不强制定罪）。
+/// </summary>
+public sealed record ToolScriptSignal(
+    string Kind,
+    string Strength,
+    string Hint);
 
 public sealed record GetThreadContextResult(
     ulong ThreadId,
@@ -77,6 +127,12 @@ public sealed record GetUserRecentMessagesResult(
     int TotalMessages,
     int DistinctThreads,
     int ConfirmedGhostBumps24h,
+    bool StatsTruncated,
+    ToolActivitySummary ActivitySummary,
+    IReadOnlyList<ToolOwnerConcentrationItem> OwnerBreakdown,
+    IReadOnlyList<ToolMutualBumpSignal> MutualBumpSignals,
+    IReadOnlyList<ToolPeriodicIntervalSignal> PeriodicIntervalSignals,
+    IReadOnlyList<ToolScriptSignal> ScriptSuspectSignals,
     IReadOnlyList<ToolMessageItem> Messages);
 
 public sealed record GetThreadMetaResult(

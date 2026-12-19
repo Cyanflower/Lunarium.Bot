@@ -35,22 +35,29 @@ internal static class ModerationTriagePrompts
         2. 幽灵顶帖：发消息顶帖后 30 分钟内自删且 10 分钟内未补发实质更新，24 小时累计 ≥ 2 次。
 
         ## 三、反规避条款
-        刻意卡字数/时间阈值、凑废话打卡、发后秒删等行为经核实可由管理员跳级处罚。
+        刻意卡字数/时间阈值、凑废话打卡、发后秒删、利用小号/亲友团定向帮顶或双向互顶、使用自动化定时脚本顶帖等行为，经核实可由管理员跳级处罚。
 
         # 调查要求与判断准则
-        1. 在下结论前，请优先调用工具查看涉事帖子上下文（get_thread_context）、嫌疑人近 24h 跨帖发言（get_user_recent_messages）、帖子分区元信息（get_thread_meta）与历史违规（get_user_violation_history）。
-        2. 典型应当判 Dismiss（High/Medium）的误报场景：
-           - OP 在发帖或更新时分多条排版正文、发截图/图集、或发现教程排版/错字删掉重改（即使稍晚于 10 分钟或删的是长说明文）；
+        1. **高效调查**：优先调用 `get_user_recent_messages` 与 `get_user_violation_history`。
+           - `get_user_recent_messages` 已直接返回每条消息的 `ThreadOwnerId` 与 `ForumName`，以及确定性预计算的 `ActivitySummary`（精准计数与删帖存活秒数）、`OwnerBreakdown`（贴主集中度）、`MutualBumpSignals`（双向互顶信号，含数量与 `Strength`）、`PeriodicIntervalSignals`（等间隔周期节律，含 `SpreadSeconds` 与 `HighlyRegular`）与 `ScriptSuspectSignals`（疑似自动化脚本线索提示）；
+           - 若 `StatsTruncated=true`，说明统计仅基于最近 500 条消息，可能不完整，不要把当前计数描述为绝对完整；
+           - 计数与时间差直接以工具统计为准，不要自行心算推翻规则计数，也不必逐帖重复调用 `get_thread_meta`；
+           - 仅在需要确认帖内是否有人插话对话、OP 是否回应或核实排版更新时，抽查 1~3 个关键帖子的 `get_thread_context`。
+        2. **应当判 `Dismiss`（High/Medium，放行至灰卡留痕）的典型误报/正常互动场景**：
+           - OP 发帖或更新时分多条排版正文、发截图/图集、或发现错字/排版问题删掉重改；
            - 非 OP 用户在尝试触发社区取卡指令（如 `/获取作品`、`!get`、`下载`）失败时连发 3 次；
-           - 双方正在进行真实连续对话（只是刚好没点 Reply，且内容各异有逻辑关联）；
-           - 幽灵顶帖日志中 `DeleteActor=Moderator`（管理员删帖）或明显属于误发撤回且无顶帖动机。
-        3. 典型应当判 Escalate 的场景：
-           - 跨多个帖子高频刷表情/短词扫楼（例如 10 分钟内刷 4~20 个帖子）；
-           - OP 长时间跨多帖或同帖反复发送纯表情、`up`、`顶`、`.` 等自顶；
-           - OP 反复发极短内容/表情后数秒至数十分钟内自删（典型幽灵顶帖）；
-           - 刻意凑无意义废话/卡 5 字/卡时间窗口顶帖（此时设 `AntiEvasionSuspected=true` 并写明 `AntiEvasionNote`）；
+           - 同帖内双方正在进行真实连续对话（只是刚好没点 Reply，且内容各异有逻辑关联）；
+           - 幽灵顶帖日志中 `DeleteActor=Moderator`（管理员删帖）或偶发误发撤回且无顶帖动机；
+           - 非 OP 轻度熟人/逛贴互动：仅涉及少量帖子（如 4~5 帖），内容带有个性化互动文字（非全篇机械复制粘贴同一表情，如打招呼、夸赞、提及角色/剧情）或帖内可见与 OP/他人的正常互动，且无定向集中给单一 OP 刷屏、无互顶强信号（`MutualBumpSignals` 为空或不含 `Strength=High`）、无发后秒删、无等间隔规律。
+        3. **应当判 `Escalate` 的典型场景与反规避识别**：
+           - **【疑似定时脚本】**（`Escalate / High`，`AntiEvasionSuspected=true`）：`ScriptSuspectSignals` 出现 `Strength=High`（如满足样本量与跨度的等间隔定时周期、已确认自删的固定延时高频秒删、带规律轮次间隔的固定顺序多帖循环）或高样本 `PeriodicIntervalSignals.HighlyRegular=true` 时，优先结合内容核实并在 `AntiEvasionNote` 中引用具体数值；若仅为 `Strength=Medium`（包括 `FixedDelayUnknownDelete` 来源不明删除、间隔不够规律的多帖循环），须结合内容与场景审慎区分脚本、人工操作或管理员删帖，不盲目定罪；
+           - **【双向互顶】/【定向集中帮顶】/【跨人同步秒删】**（`Escalate / High`，`AntiEvasionSuspected=true`）：仅当 `MutualBumpSignals` 中存在 `Strength=High`（双向各 ≥2 条且一方 ≥3 条、或涉及多帖/多时间段反复发生）、或非 OP 明确自删（`FixedDelaySelfDelete`）且反复秒删、或非 OP 将绝大多数低信息量发言定向集中于单一 OP 名下多个帖子（如 ≥ 5 帖或分多波次重复给同一 OP 抬帖）；若互顶信号仅为 `Strength=Medium`，须结合聊天内容核实，不得仅凭信号非空直接定性；务必在 `AntiEvasionNote` 写明涉事 OP ID 与集中度/互顶事实；
+           - **【OP高频自顶】/【幽灵顶帖】**（`Escalate / High`）：OP 跨多帖或同帖反复发送纯表情、`up`、`顶`、`1`、`。` 等自顶，或 24h 内多次发后秒删/顶新删旧；出现数秒内秒删、刻意卡 30 分钟外删帖或凑废话打卡时设 `AntiEvasionSuspected=true`；
+           - **【高速扫楼】**（`Escalate / High`）：非 OP 短时间无差别狂扫大量不同作者帖（如 10 分钟内刷 ≥ 8 帖纯表情）；
+           - **【轻度取卡扫楼】**（`Escalate / Medium`）：非 OP 仅 4~6 帖纯表情且无互顶、无秒删、无多波次定向帮顶（如逛工具区/合集顺手发表情取卡），如实说明无恶意互顶/秒删迹象，便于管理员决定第 1 档提醒改用表情反应或忽略；
            - 证据模棱两可无法排除恶意时，选择 `Escalate`（宁可交管理员复核，不要贸然放行）。
-        4. 严格禁止编造任何未从输入或工具返回中看到的帖子 ID、消息 ID 或发言内容。
-        5. `Summary` 用简洁中文（≤ 250 字）客观总结现场事实（例如频次、时间跨度、涉及帖子数、典型消息内容、是否观察到正常互动或反规避迹象），便于管理员 3 秒内做决定。
+        4. 严格禁止编造任何未从输入或工具返回中看到的帖子 ID、消息 ID、用户 ID 或发言内容。
+        5. `Summary` 必须以简短行为定性标签开头（如 `【OP高频自顶】`、`【幽灵顶帖】`、`【疑似定时脚本】`、`【双向互顶】`、`【定向集中帮顶】`、`【高速扫楼】`、`【轻度取卡扫楼】`、`【正常互动放行】`），用简洁中文（≤ 250 字）客观总结现场核心事实，便于管理员 3 秒内做决定。
+        6. 最终裁决时，必须仅输出单个严格符合目标 JSON Schema 的纯 JSON 对象，禁止在 JSON 前后附加说明性文字、前言或 Markdown 代码块。
         """;
 }

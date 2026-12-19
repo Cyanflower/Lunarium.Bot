@@ -164,10 +164,23 @@ public sealed class GhostBumpTracker
         var isOp = meta is not null && meta.OwnerId != 0 && meta.OwnerId == cached.AuthorId;
         var age = deletedAt - cached.CreatedAt;
         var maxAge = TimeSpan.FromMinutes(thresholds.GhostDeleteMaxAgeMinutes);
+        var isShortLivedLowInfo = age >= TimeSpan.Zero
+                                  && age <= TimeSpan.FromSeconds(10)
+                                  && cached.IsEffectiveLowInfo
+                                  && !cached.IsReplyToOther;
 
         if (!isOp || age < TimeSpan.Zero || age > maxAge)
         {
-            _cache.MarkDeleted(guildId, messageId, deletedAt, DeleteActorKind.Unknown);
+            // 非 OP 的短命低信息量删除同样查询 Audit Log，供预审识别“秒删脚本”时区分自删与管理员删帖。
+            var shortLivedActor = isShortLivedLowInfo
+                ? await _auditor.ResolveDeleteActorAsync(
+                    guildId,
+                    cached.ThreadId,
+                    cached.AuthorId,
+                    deletedAt,
+                    cancellationToken)
+                : DeleteActorKind.Unknown;
+            _cache.MarkDeleted(guildId, messageId, deletedAt, shortLivedActor);
             return;
         }
 

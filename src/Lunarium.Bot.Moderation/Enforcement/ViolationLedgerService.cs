@@ -235,9 +235,19 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         DateTimeOffset now)
     {
         var resetSpan = TimeSpan.FromDays(cleanResetDays);
-        var manualResetAt = bucket.LastManualReset?.ResetAt;
 
-        var validSorted = bucket.Records
+        // 以指定时刻为快照：future 的处罚、撤销和手工清零都不能提前生效。
+        var manualResetAsOf = bucket.LastManualReset is { } reset && reset.ResetAt <= now
+            ? reset
+            : null;
+        var manualResetAt = manualResetAsOf?.ResetAt;
+
+        var recordsAsOf = bucket.Records
+            .Where(r => r.ExecutedAt <= now)
+            .Select(r => CloneAsOf(r, now))
+            .ToList();
+
+        var validSorted = recordsAsOf
             .Where(r => !r.IsRevoked && (manualResetAt is null || r.ExecutedAt > manualResetAt.Value))
             .OrderBy(r => r.ExecutedAt)
             .ThenBy(r => r.RecordId)
@@ -262,11 +272,10 @@ public sealed class ViolationLedgerService : IAsyncDisposable
 
         var lastActive = activeChain.Count > 0 ? activeChain[^1] : null;
         var activeCount = activeChain.Count;
-        var recent = bucket.Records
+        var recent = recordsAsOf
             .OrderByDescending(r => r.ExecutedAt)
             .ThenByDescending(r => r.RecordId)
             .Take(10)
-            .Select(r => r.Clone())
             .ToList();
 
         return new UserViolationStatus
@@ -276,10 +285,24 @@ public sealed class ViolationLedgerService : IAsyncDisposable
             LastEffectiveTier = lastActive?.EffectiveTier,
             LastViolationAt = lastActive?.ExecutedAt,
             ResetsAt = lastActive is null ? null : lastActive.ExecutedAt + resetSpan,
-            LastManualReset = bucket.LastManualReset?.Clone(),
-            ActiveRecords = activeChain.Select(r => r.Clone()).ToList(),
+            LastManualReset = manualResetAsOf?.Clone(),
+            ActiveRecords = activeChain,
             RecentRecords = recent,
         };
+    }
+
+    private static ViolationRecord CloneAsOf(ViolationRecord record, DateTimeOffset now)
+    {
+        var clone = record.Clone();
+        if (clone.IsRevoked && clone.RevokedAt is { } revokedAt && revokedAt > now)
+        {
+            clone.IsRevoked = false;
+            clone.RevokedBy = null;
+            clone.RevokedAt = null;
+            clone.RevokeReason = null;
+        }
+
+        return clone;
     }
 
     private void LoadFromStore()

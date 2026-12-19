@@ -37,7 +37,8 @@ public sealed class ForumMessageCache : IAsyncDisposable
     internal ForumMessageCache(
         ILogger logger,
         DocumentStore<MessageWindowDocument> store,
-        TimeSpan persistInterval)
+        TimeSpan persistInterval,
+        bool pruneOnLoad = true)
     {
         _logger = logger.ForContext("Detection.ForumMessageCache");
         _store = store;
@@ -49,7 +50,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
                 OnError = ex => _logger.Error(ex, "论坛消息滑窗缓存防抖落盘失败"),
             });
 
-        LoadFromStore();
+        LoadFromStore(pruneOnLoad);
     }
 
     /// <summary>
@@ -265,11 +266,12 @@ public sealed class ForumMessageCache : IAsyncDisposable
         }
     }
 
-    /// <summary>获取某用户指定时间窗内的已确认幽灵顶帖列表。</summary>
+    /// <summary>获取某用户指定时间窗内的已确认幽灵顶帖列表（可选截止时间用于历史切片回放）。</summary>
     public IReadOnlyList<ConfirmedGhostBump> GetRecentGhostBumps(
         ulong guildId,
         ulong authorId,
-        DateTimeOffset since)
+        DateTimeOffset since,
+        DateTimeOffset? until = null)
     {
         lock (_gate)
         {
@@ -279,7 +281,9 @@ public sealed class ForumMessageCache : IAsyncDisposable
             }
 
             return guildState.ConfirmedGhostBumps
-                .Where(g => g.AuthorId == authorId && g.DeletedAt >= since)
+                .Where(g => g.AuthorId == authorId
+                            && g.DeletedAt >= since
+                            && (until is null || g.ConfirmedAt <= until.Value))
                 .OrderBy(g => g.DeletedAt)
                 .Select(g => g.Clone())
                 .ToList();
@@ -310,20 +314,30 @@ public sealed class ForumMessageCache : IAsyncDisposable
         }
     }
 
-    /// <summary>为 AI 调查工具取帖子前后文切片（支持围绕指定消息或取最新 N 条）。</summary>
+    /// <summary>为 AI 调查工具取帖子前后文切片（支持围绕指定消息或取最新 N 条；可选 <paramref name="until"/> 用于历史快照回放）。</summary>
     public IReadOnlyList<CachedForumMessage> GetThreadContextAround(
         ulong guildId,
         ulong threadId,
         ulong? aroundMessageId,
-        int limit)
+        int limit,
+        DateTimeOffset? until = null)
     {
         var clamped = Math.Clamp(limit, 1, 50);
 
         lock (_gate)
         {
             if (!_guilds.TryGetValue(guildId, out var guildState)
-                || !guildState.MessagesByThread.TryGetValue(threadId, out var list)
-                || list.Count == 0)
+                || !guildState.MessagesByThread.TryGetValue(threadId, out var rawList)
+                || rawList.Count == 0)
+            {
+                return [];
+            }
+
+            var list = until is { } cutoff
+                ? rawList.Where(m => m.CreatedAt <= cutoff).ToList()
+                : rawList;
+
+            if (list.Count == 0)
             {
                 return [];
             }
@@ -337,22 +351,23 @@ public sealed class ForumMessageCache : IAsyncDisposable
                     var start = Math.Max(0, idx - half);
                     var end = Math.Min(list.Count, start + clamped);
                     start = Math.Max(0, end - clamped);
-                    return list.GetRange(start, end - start).Select(m => m.Clone()).ToList();
+                    return list.GetRange(start, end - start).Select(m => CloneAtCutoff(m, until)).ToList();
                 }
             }
 
             var tailStart = Math.Max(0, list.Count - clamped);
-            return list.GetRange(tailStart, list.Count - tailStart).Select(m => m.Clone()).ToList();
+            return list.GetRange(tailStart, list.Count - tailStart).Select(m => CloneAtCutoff(m, until)).ToList();
         }
     }
 
-    /// <summary>为规则引擎与 AI 工具查询用户在指定时间窗内的全部消息（按时间升序，最多取最新 limit 条）。</summary>
+    /// <summary>为规则引擎与 AI 工具查询用户在指定时间窗内的全部消息（按时间升序，最多取最新 limit 条；可选 <paramref name="until"/> 用于历史快照回放）。</summary>
     public IReadOnlyList<CachedForumMessage> GetUserRecentMessages(
         ulong guildId,
         ulong userId,
         DateTimeOffset since,
         ulong? threadId = null,
-        int limit = 200)
+        int limit = 200,
+        DateTimeOffset? until = null)
     {
         var clamped = Math.Clamp(limit, 1, 500);
 
@@ -365,12 +380,26 @@ public sealed class ForumMessageCache : IAsyncDisposable
             }
 
             var filtered = list
-                .Where(m => m.CreatedAt >= since && (threadId is null || m.ThreadId == threadId.Value))
+                .Where(m => m.CreatedAt >= since
+                            && (until is null || m.CreatedAt <= until.Value)
+                            && (threadId is null || m.ThreadId == threadId.Value))
                 .ToList();
 
             var start = Math.Max(0, filtered.Count - clamped);
-            return filtered.GetRange(start, filtered.Count - start).Select(m => m.Clone()).ToList();
+            return filtered.GetRange(start, filtered.Count - start).Select(m => CloneAtCutoff(m, until)).ToList();
         }
+    }
+
+    private static CachedForumMessage CloneAtCutoff(CachedForumMessage message, DateTimeOffset? until)
+    {
+        var clone = message.Clone();
+        if (until is { } cutoff && clone.DeletedAt is { } delAt && delAt > cutoff)
+        {
+            clone.DeletedAt = null;
+            clone.DeleteActorKind = DeleteActorKind.Unknown;
+        }
+
+        return clone;
     }
 
     /// <summary>读取帖子元数据快照。</summary>
@@ -505,7 +534,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
         }
     }
 
-    private void LoadFromStore()
+    private void LoadFromStore(bool pruneOnLoad)
     {
         var doc = _store.Read();
         var loadedMessages = 0;
@@ -545,7 +574,11 @@ public sealed class ForumMessageCache : IAsyncDisposable
             }
         }
 
-        Prune(DateTimeOffset.UtcNow);
+        if (pruneOnLoad)
+        {
+            Prune(DateTimeOffset.UtcNow);
+        }
+
         _logger.Info(
             "论坛消息滑窗缓存已加载: {GuildCount} 个服务器, {MessageCount} 条消息, {PendingGhosts} 个待观察幽灵顶帖",
             _guilds.Count, loadedMessages, loadedPendingGhosts);

@@ -454,6 +454,44 @@ public sealed class DetectionAndCacheTests
     }
 
     [Fact]
+    public async Task NonOpShortLivedLowInfoDelete_ResolvesAuditActor_SoModeratorDeletesCanBeExcluded()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var thresholds = new RuleThresholds();
+            var t0 = DateTimeOffset.UtcNow;
+            var meta = MakeMeta(960, ownerId: 55);
+            var auditor = new StubDeleteAuditor();
+            await using var harness = CreateCacheHarness(dir, auditor);
+
+            // 非 OP、10 秒内删除的低信息量消息 -> 应查 Audit Log 并记录 Self
+            RecordAndEvaluate(harness, meta, thresholds, 9601, 66, "😋", t0);
+            auditor.NextResult = DeleteActorKind.Self;
+            await harness.GhostTracker.HandleMessageDeletedAsync(GuildId, 9601, t0.AddSeconds(4), thresholds, CancellationToken.None);
+            Assert.Equal(DeleteActorKind.Self, harness.Cache.GetMessage(GuildId, 9601)!.DeleteActorKind);
+            Assert.Equal(1, auditor.CallCount);
+
+            // 同样条件下 Audit Log 命中管理员删除 -> 记录 Moderator
+            RecordAndEvaluate(harness, meta, thresholds, 9602, 66, "😋", t0.AddMinutes(1));
+            auditor.NextResult = DeleteActorKind.Moderator;
+            await harness.GhostTracker.HandleMessageDeletedAsync(GuildId, 9602, t0.AddMinutes(1).AddSeconds(4), thresholds, CancellationToken.None);
+            Assert.Equal(DeleteActorKind.Moderator, harness.Cache.GetMessage(GuildId, 9602)!.DeleteActorKind);
+            Assert.Equal(2, auditor.CallCount);
+
+            // 超过 10 秒才删除的非 OP 消息不额外查 Audit Log，继续 Unknown
+            RecordAndEvaluate(harness, meta, thresholds, 9603, 66, "😋", t0.AddMinutes(2));
+            await harness.GhostTracker.HandleMessageDeletedAsync(GuildId, 9603, t0.AddMinutes(2).AddSeconds(20), thresholds, CancellationToken.None);
+            Assert.Equal(DeleteActorKind.Unknown, harness.Cache.GetMessage(GuildId, 9603)!.DeleteActorKind);
+            Assert.Equal(2, auditor.CallCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task ExemptAuthor_RecordedInCacheForConversationAndAiContext_NeverTriggersRulesOrGhostBump()
     {
         var dir = CreateTempDir();

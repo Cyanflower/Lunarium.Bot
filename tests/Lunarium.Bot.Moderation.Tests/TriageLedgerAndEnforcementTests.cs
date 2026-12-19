@@ -88,6 +88,64 @@ public sealed class TriageLedgerAndEnforcementTests
     }
 
     [Fact]
+    public async Task ViolationLedger_AsOfQuery_IgnoresFutureRecordsRevocationsAndManualResets()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var t0 = new DateTimeOffset(2026, 1, 1, 10, 0, 0, TimeSpan.Zero);
+            var logger = CreateLogger();
+            await using var store = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, store);
+
+            var r1 = await ledger.RecordViolationAsync(GuildId, 60, 1, 1, ModerationRuleKind.NonOpCrossThreadSweep, false, "r1", 999, null, null, t0);
+            var r2 = await ledger.RecordViolationAsync(GuildId, 60, 2, 2, ModerationRuleKind.NonOpCrossThreadSweep, false, "r2", 999, null, null, t0.AddDays(2));
+            var r3 = await ledger.RecordViolationAsync(GuildId, 60, 3, 1, ModerationRuleKind.NonOpSameThreadRepeat, false, "r3", 999, null, null, t0.AddDays(20));
+            await ledger.RevokeRecordAsync(GuildId, r2.RecordId, 888, "后来撤销", t0.AddDays(4));
+            await ledger.ResetUserStreakAsync(GuildId, 60, 888, "后来清零", t0.AddDays(25));
+
+            // 第 1 天：只能看到 r1；未来记录、未来撤销/清零全部不可见
+            var s1 = ledger.GetUserStatus(GuildId, 60, cleanResetDays: 7, t0.AddDays(1));
+            Assert.Equal(1, s1.ActiveStreakCount);
+            Assert.Single(s1.RecentRecords);
+            Assert.Equal(r1.RecordId, s1.RecentRecords[0].RecordId);
+            Assert.Null(s1.LastManualReset);
+
+            // 第 3 天：r1+r2 有效，r2 尚未被撤销，r3 仍不可见
+            var s3 = ledger.GetUserStatus(GuildId, 60, cleanResetDays: 7, t0.AddDays(3));
+            Assert.Equal(2, s3.ActiveStreakCount);
+            Assert.Equal(2, s3.RecentRecords.Count);
+            Assert.DoesNotContain(s3.RecentRecords, r => r.RecordId == r3.RecordId);
+            Assert.All(s3.RecentRecords, r => Assert.False(r.IsRevoked));
+
+            // 第 5 天：r2 的撤销已生效 -> 活跃计数回到 1，但近期记录仍可见且标记已撤销
+            var s5 = ledger.GetUserStatus(GuildId, 60, cleanResetDays: 7, t0.AddDays(5));
+            Assert.Equal(1, s5.ActiveStreakCount);
+            Assert.Equal(2, s5.RecentRecords.Count);
+            Assert.True(s5.RecentRecords.Single(r => r.RecordId == r2.RecordId).IsRevoked);
+
+            // 第 21 天：r3 可见，r1 因跨 7 天断链被清掉；未来清零仍未生效
+            var s21 = ledger.GetUserStatus(GuildId, 60, cleanResetDays: 7, t0.AddDays(21));
+            Assert.Equal(1, s21.ActiveStreakCount);
+            Assert.Equal(r3.RecordId, s21.ActiveRecords[0].RecordId);
+            Assert.Equal(3, s21.RecentRecords.Count);
+            Assert.Null(s21.LastManualReset);
+
+            // 第 26 天：清零生效，活跃计数归 0，历史记录保留
+            var s26 = ledger.GetUserStatus(GuildId, 60, cleanResetDays: 7, t0.AddDays(26));
+            Assert.Equal(0, s26.ActiveStreakCount);
+            Assert.Equal(3, s26.RecentRecords.Count);
+            Assert.NotNull(s26.LastManualReset);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public void PunishmentTierTable_CoversAll6Tiers_Clamping_Overrides_AndErrorPaths()
     {
         // 全 6 档默认值 + 越界钳位
@@ -270,6 +328,404 @@ public sealed class TriageLedgerAndEnforcementTests
             var disabledOutcome = await disabledService.EvaluateAsync(trigger, 7, CancellationToken.None);
             Assert.True(disabledOutcome.ShouldEscalate);
             Assert.True(disabledOutcome.Snapshot.AiFallback);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task TriageTools_ComputesOwnerConcentration_MutualBump_PeriodicInterval_AndRespectsHistoricalCutoff()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var logger = CreateLogger();
+            await using var msgStore = CreateMessageStore(logger, dir);
+            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var ledgerStore = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, ledgerStore);
+
+            // 使用历史日期（远离 UtcNow）验证 referenceTime + snapshotCutoff 离线回放能力
+            var t0 = new DateTimeOffset(2025, 6, 1, 10, 0, 0, TimeSpan.Zero);
+            var thresholds = new RuleThresholds();
+
+            const ulong suspectId = 1001;
+            const ulong partnerId = 2002;
+            var suspectThread = new CachedThreadMeta
+            {
+                ThreadId = 7001, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "深渊区",
+                Title = "嫌疑人自帖", OwnerId = suspectId, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+            var partnerThread1 = new CachedThreadMeta
+            {
+                ThreadId = 7002, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "女性向",
+                Title = "互顶伙伴帖1", OwnerId = partnerId, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+            var partnerThread2 = new CachedThreadMeta
+            {
+                ThreadId = 7003, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "女性向",
+                Title = "互顶伙伴帖2", OwnerId = partnerId, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+
+            // 1. 嫌疑人在伙伴 2 个帖里发低信息量表情，并在帖 7002 上呈现精确 600s 周期节律（5 条）
+            for (var i = 0; i < 5; i++)
+            {
+                var at = t0.AddSeconds(i * 600);
+                cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                {
+                    MessageId = 8001UL + (ulong)i, GuildId = GuildId, ForumChannelId = ForumId,
+                    ThreadId = 7002, AuthorId = suspectId, AuthorDisplayName = "Suspect",
+                    CreatedAt = at, Content = "😋",
+                }), partnerThread1, thresholds);
+            }
+
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 8010, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7003, AuthorId = suspectId, AuthorDisplayName = "Suspect",
+                CreatedAt = t0.AddSeconds(30), Content = "😋",
+            }), partnerThread2, thresholds);
+
+            // 2. 伙伴反过来在嫌疑人自帖 7001 发 2 条低信息量消息（构成双向互顶）
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 8020, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7001, AuthorId = partnerId, AuthorDisplayName = "Partner",
+                CreatedAt = t0.AddMinutes(5), Content = "顶",
+            }), suspectThread, thresholds);
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 8021, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7001, AuthorId = partnerId, AuthorDisplayName = "Partner",
+                CreatedAt = t0.AddMinutes(35), Content = "顶",
+            }), suspectThread, thresholds);
+
+            // 3. 嫌疑人自帖有一条消息在 cutoff 之后才被删，以及一条 cutoff 之后的新消息（不能穿越剧透）
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 8030, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7001, AuthorId = suspectId, AuthorDisplayName = "Suspect",
+                CreatedAt = t0.AddMinutes(10), Content = "1",
+            }), suspectThread, thresholds);
+            cache.MarkDeleted(GuildId, 8030, t0.AddHours(2), DeleteActorKind.Self);
+
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 8031, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7001, AuthorId = suspectId, AuthorDisplayName = "Suspect",
+                CreatedAt = t0.AddHours(3), Content = "未来消息不应出现",
+            }), suspectThread, thresholds);
+
+            var cutoff = t0.AddMinutes(45);
+            var tools = ModerationTriageTools.BuildForGuild(
+                GuildId, suspectId, cleanResetDays: 7, cache, ledger,
+                referenceTime: cutoff, snapshotCutoff: cutoff);
+
+            var recentTool = tools.Single(t => t.Name == "get_user_recent_messages");
+            var rawJson = await recentTool.ExecuteAsync(
+                JsonDocument.Parse($$"""{"user_id":{{suspectId}},"window_hours":24}""").RootElement,
+                CancellationToken.None);
+            var parsed = JsonSerializer.Deserialize(rawJson, ModerationJsonContext.Relaxed.GetUserRecentMessagesResult)!;
+
+            // 应仅含 cutoff 前的 7 条消息，不含未来消息 8031；且 8030 在 cutoff 时刻尚未被删
+            Assert.Equal(7, parsed.TotalMessages);
+            Assert.DoesNotContain(parsed.Messages, m => m.MessageId == 8031);
+            var msg8030 = Assert.Single(parsed.Messages, m => m.MessageId == 8030);
+            Assert.False(msg8030.IsDeleted);
+            Assert.Equal(suspectId, msg8030.ThreadOwnerId);
+            Assert.Equal("深渊区", msg8030.ForumName);
+
+            // 精准计数
+            Assert.Equal(1, parsed.ActivitySummary.OwnThreadLowInfoNonReply);
+            Assert.Equal(6, parsed.ActivitySummary.OtherThreadLowInfoNonReply);
+            Assert.Equal(0, parsed.ActivitySummary.OwnThreadDeleted);
+
+            // 贴主集中度：partnerId 排第一（2 帖 6 条）
+            var topOwner = parsed.OwnerBreakdown[0];
+            Assert.Equal(partnerId, topOwner.OwnerId);
+            Assert.False(topOwner.IsSelf);
+            Assert.Equal(2, topOwner.DistinctThreads);
+            Assert.Equal(6, topOwner.LowInfoNonReplyCount);
+
+            // 双向互顶信号命中 partnerId（双向均 ≥2 条且嫌疑人 ≥3 条 -> High）
+            var mutual = Assert.Single(parsed.MutualBumpSignals);
+            Assert.Equal(partnerId, mutual.PartnerUserId);
+            Assert.Equal(2, mutual.SuspectLowInfoThreadsInPartner);
+            Assert.Equal(1, mutual.PartnerLowInfoThreadsInSuspect);
+            Assert.Equal(6, mutual.SuspectLowInfoMessagesInPartner);
+            Assert.Equal(2, mutual.PartnerLowInfoMessagesInSuspect);
+            Assert.Equal("High", mutual.Strength);
+
+            // 周期节律信号命中帖 7002（[600,600,600,600] HighlyRegular = true）且同步产出 High 脚本线索提示
+            var periodic = Assert.Single(parsed.PeriodicIntervalSignals);
+            Assert.Equal(7002UL, periodic.ThreadId);
+            Assert.True(periodic.HighlyRegular);
+            Assert.Equal(5, periodic.MessageCount);
+            Assert.Equal(0, periodic.SpreadSeconds);
+            Assert.Equal([600, 600, 600, 600], periodic.IntervalSeconds);
+
+            var periodicHint = Assert.Single(parsed.ScriptSuspectSignals, s => s.Kind == "PeriodicSameThread");
+            Assert.Equal("High", periodicHint.Strength);
+            Assert.Contains("600s", periodicHint.Hint);
+
+            // 4. 追加验证 FixedDelaySelfDelete（固定秒数自删）与 FixedOrderThreadCycle（固定顺序多帖连续循环）
+            const ulong botUserId = 3003;
+            var cycleThreads = new[] { suspectThread, partnerThread1, partnerThread2 };
+            ulong msgSeq = 9001;
+            for (var round = 0; round < 3; round++)
+            {
+                for (var idx = 0; idx < cycleThreads.Length; idx++)
+                {
+                    var at = t0.AddMinutes(round * 20).AddSeconds(idx * 10);
+                    var mid = msgSeq++;
+                    cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                    {
+                        MessageId = mid, GuildId = GuildId, ForumChannelId = ForumId,
+                        ThreadId = cycleThreads[idx].ThreadId, AuthorId = botUserId, AuthorDisplayName = "CycleBot",
+                        CreatedAt = at, Content = "😋",
+                    }), cycleThreads[idx], thresholds);
+
+                    if (idx == 0 || idx == 1)
+                    {
+                        cache.MarkDeleted(GuildId, mid, at.AddSeconds(4), DeleteActorKind.Self);
+                    }
+                }
+            }
+
+            var botCutoff = t0.AddHours(2);
+            var botTools = ModerationTriageTools.BuildForGuild(
+                GuildId, botUserId, cleanResetDays: 7, cache, ledger,
+                referenceTime: botCutoff, snapshotCutoff: botCutoff);
+            var botRecentJson = await botTools.Single(t => t.Name == "get_user_recent_messages")
+                .ExecuteAsync(JsonDocument.Parse($$"""{"user_id":{{botUserId}},"window_hours":24}""").RootElement, CancellationToken.None);
+            var botParsed = JsonSerializer.Deserialize(botRecentJson, ModerationJsonContext.Relaxed.GetUserRecentMessagesResult)!;
+
+            var fixedDelSignal = Assert.Single(botParsed.ScriptSuspectSignals, s => s.Kind == "FixedDelaySelfDelete");
+            Assert.Equal("High", fixedDelSignal.Strength);
+            Assert.Contains("4s", fixedDelSignal.Hint);
+
+            var cycleSignal = Assert.Single(botParsed.ScriptSuspectSignals, s => s.Kind == "FixedOrderThreadCycle");
+            Assert.Equal("High", cycleSignal.Strength);
+            Assert.Contains("3 轮", cycleSignal.Hint);
+
+            // 5. 正常用户偶尔删 2 条不应误报 ScriptSuspectSignals
+            const ulong normalUserId = 4004;
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 9501, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7001, AuthorId = normalUserId, AuthorDisplayName = "NormalUser",
+                CreatedAt = t0, Content = "😋",
+            }), suspectThread, thresholds);
+            cache.MarkDeleted(GuildId, 9501, t0.AddSeconds(4), DeleteActorKind.Self);
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 9502, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 7002, AuthorId = normalUserId, AuthorDisplayName = "NormalUser",
+                CreatedAt = t0.AddMinutes(5), Content = "😋",
+            }), partnerThread1, thresholds);
+            cache.MarkDeleted(GuildId, 9502, t0.AddMinutes(5).AddSeconds(4), DeleteActorKind.Self);
+
+            var normalJson = await botTools.Single(t => t.Name == "get_user_recent_messages")
+                .ExecuteAsync(JsonDocument.Parse($$"""{"user_id":{{normalUserId}},"window_hours":24}""").RootElement, CancellationToken.None);
+            var normalParsed = JsonSerializer.Deserialize(normalJson, ModerationJsonContext.Relaxed.GetUserRecentMessagesResult)!;
+            Assert.Empty(normalParsed.ScriptSuspectSignals);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task TriageTools_TightenedHeuristics_RequireSamplesAndExcludeModeratorDeletes()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var logger = CreateLogger();
+            await using var msgStore = CreateMessageStore(logger, dir);
+            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var ledgerStore = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, ledgerStore);
+
+            var t0 = new DateTimeOffset(2025, 6, 1, 10, 0, 0, TimeSpan.Zero);
+            var thresholds = new RuleThresholds();
+            const ulong suspectId = 1101;
+            const ulong partnerId = 2101;
+            var partnerMeta = new CachedThreadMeta
+            {
+                ThreadId = 9001, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "测试区",
+                Title = "伙伴帖", OwnerId = partnerId, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+            var suspectMeta = new CachedThreadMeta
+            {
+                ThreadId = 9002, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "测试区",
+                Title = "嫌疑人帖", OwnerId = suspectId, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+            var cycleMetaA = new CachedThreadMeta
+            {
+                ThreadId = 9003, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "测试区",
+                Title = "循环A", OwnerId = 3101, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+            var cycleMetaB = new CachedThreadMeta
+            {
+                ThreadId = 9004, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "测试区",
+                Title = "循环B", OwnerId = 3102, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+
+            // 1. 3 条消息 / 2 个间隔即使间隔完全一致，也不再判周期节律
+            for (var i = 0; i < 3; i++)
+            {
+                cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                {
+                    MessageId = 10001UL + (ulong)i, GuildId = GuildId, ForumChannelId = ForumId,
+                    ThreadId = 9001, AuthorId = suspectId, AuthorDisplayName = "Suspect",
+                    CreatedAt = t0.AddSeconds(i * 1200), Content = "😋",
+                }), partnerMeta, thresholds);
+            }
+
+            // 2. 伙伴只回 1 条 -> 不构成双向互顶（要求双方都 >=2 条）
+            cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+            {
+                MessageId = 10010, GuildId = GuildId, ForumChannelId = ForumId,
+                ThreadId = 9002, AuthorId = partnerId, AuthorDisplayName = "Partner",
+                CreatedAt = t0.AddMinutes(5), Content = "顶",
+            }), suspectMeta, thresholds);
+
+            var cutoff = t0.AddHours(6);
+
+            // 3. 管理员删除的短命低信息量消息完全不计入秒删
+            const ulong moderatorDeletedUser = 1103;
+            for (var i = 0; i < 4; i++)
+            {
+                var mid = 11030UL + (ulong)i;
+                var at = t0.AddSeconds(i * 100);
+                cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                {
+                    MessageId = mid, GuildId = GuildId, ForumChannelId = ForumId,
+                    ThreadId = 9001, AuthorId = moderatorDeletedUser, AuthorDisplayName = "Moderated",
+                    CreatedAt = at, Content = "😋",
+                }), partnerMeta, thresholds);
+                cache.MarkDeleted(GuildId, mid, at.AddSeconds(4), DeleteActorKind.Moderator);
+            }
+
+            // 4. 删除者来源不明的短删最多只给 Medium，且不是 FixedDelaySelfDelete
+            const ulong unknownDeletedUser = 1104;
+            for (var i = 0; i < 4; i++)
+            {
+                var mid = 11040UL + (ulong)i;
+                var at = t0.AddSeconds(i * 100);
+                cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                {
+                    MessageId = mid, GuildId = GuildId, ForumChannelId = ForumId,
+                    ThreadId = 9001, AuthorId = unknownDeletedUser, AuthorDisplayName = "UnknownDelete",
+                    CreatedAt = at, Content = "😋",
+                }), partnerMeta, thresholds);
+                cache.MarkDeleted(GuildId, mid, at.AddSeconds(4), DeleteActorKind.Unknown);
+            }
+
+            // 5. 2 帖交替 4 轮但轮次间隔不规律 -> 仅 Medium 而非 High
+            const ulong cycleUser = 1105;
+            var roundStarts = new[] { 0, 3600, 10800, 14400 };
+            for (var round = 0; round < roundStarts.Length; round++)
+            {
+                for (var idx = 0; idx < 2; idx++)
+                {
+                    var meta = idx == 0 ? cycleMetaA : cycleMetaB;
+                    var at = t0.AddSeconds(roundStarts[round] + idx * 10);
+                    cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                    {
+                        MessageId = 12000UL + (ulong)(round * 2 + idx), GuildId = GuildId, ForumChannelId = ForumId,
+                        ThreadId = meta.ThreadId, AuthorId = cycleUser, AuthorDisplayName = "ManualCycler",
+                        CreatedAt = at, Content = "😋",
+                    }), meta, thresholds);
+                }
+            }
+
+            async Task<GetUserRecentMessagesResult> QueryAsync(ulong userId)
+            {
+                var tools = ModerationTriageTools.BuildForGuild(
+                    GuildId, userId, cleanResetDays: 7, cache, ledger,
+                    referenceTime: cutoff, snapshotCutoff: cutoff);
+                var json = await tools.Single(t => t.Name == "get_user_recent_messages")
+                    .ExecuteAsync(JsonDocument.Parse($$"""{"user_id":{{userId}},"window_hours":24}""").RootElement, CancellationToken.None);
+                return JsonSerializer.Deserialize(json, ModerationJsonContext.Relaxed.GetUserRecentMessagesResult)!;
+            }
+
+            var suspectResult = await QueryAsync(suspectId);
+            Assert.Empty(suspectResult.PeriodicIntervalSignals);
+            Assert.Empty(suspectResult.MutualBumpSignals);
+            Assert.DoesNotContain(suspectResult.ScriptSuspectSignals, s => s.Kind == "PeriodicSameThread");
+
+            var moderatorResult = await QueryAsync(moderatorDeletedUser);
+            Assert.DoesNotContain(moderatorResult.ScriptSuspectSignals, s => s.Kind is "FixedDelaySelfDelete" or "FixedDelayUnknownDelete");
+
+            var unknownResult = await QueryAsync(unknownDeletedUser);
+            var unknownSignal = Assert.Single(unknownResult.ScriptSuspectSignals, s => s.Kind == "FixedDelayUnknownDelete");
+            Assert.Equal("Medium", unknownSignal.Strength);
+            Assert.DoesNotContain(unknownResult.ScriptSuspectSignals, s => s.Kind == "FixedDelaySelfDelete");
+            Assert.DoesNotContain(unknownResult.ScriptSuspectSignals, s => s.Strength == "High");
+
+            var cycleResult = await QueryAsync(cycleUser);
+            var cycleSignal = Assert.Single(cycleResult.ScriptSuspectSignals, s => s.Kind == "FixedOrderThreadCycle");
+            Assert.Equal("Medium", cycleSignal.Strength);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task TriageTools_StatisticsAt500Messages_FlagsTruncation()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var logger = CreateLogger();
+            await using var msgStore = CreateMessageStore(logger, dir);
+            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var ledgerStore = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, ledgerStore);
+
+            var t0 = new DateTimeOffset(2025, 6, 1, 0, 0, 0, TimeSpan.Zero);
+            var thresholds = new RuleThresholds();
+            var meta = new CachedThreadMeta
+            {
+                ThreadId = 9100, GuildId = GuildId, ForumChannelId = ForumId, ForumName = "测试区",
+                Title = "高频帖", OwnerId = 9000, CreatedAt = t0.AddDays(-1), UpdatedAt = t0,
+            };
+            const ulong userId = 5001;
+            for (var i = 0; i < 500; i++)
+            {
+                cache.RecordMessage(MessageAnalyzer.Analyze(new RawMessageInput
+                {
+                    MessageId = 20000UL + (ulong)i, GuildId = GuildId, ForumChannelId = ForumId,
+                    ThreadId = 9100, AuthorId = userId, AuthorDisplayName = "Spammer",
+                    CreatedAt = t0.AddSeconds(i * 15), Content = "😋",
+                }), meta, thresholds);
+            }
+
+            var cutoff = t0.AddHours(3);
+            var tools = ModerationTriageTools.BuildForGuild(
+                GuildId, userId, cleanResetDays: 7, cache, ledger,
+                referenceTime: cutoff, snapshotCutoff: cutoff);
+            var json = await tools.Single(t => t.Name == "get_user_recent_messages")
+                .ExecuteAsync(JsonDocument.Parse($$"""{"user_id":{{userId}},"window_hours":24}""").RootElement, CancellationToken.None);
+            var parsed = JsonSerializer.Deserialize(json, ModerationJsonContext.Relaxed.GetUserRecentMessagesResult)!;
+
+            Assert.True(parsed.StatsTruncated);
+            Assert.Equal(500, parsed.TotalMessages);
+            Assert.Equal(1, parsed.DistinctThreads);
+            Assert.Equal(40, parsed.Messages.Count);
 
             await DisposeLoggerAsync(logger);
         }

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Lunarium.Bot.AI;
 using Lunarium.Bot.Framework.Configuration;
@@ -46,9 +47,19 @@ public sealed class ModerationTriageService
     }
 
     /// <summary>执行 AI 预审；永不抛出业务异常，故障时自动降级为转交人工审批。</summary>
-    public async Task<TriageOutcome> EvaluateAsync(
+    public Task<TriageOutcome> EvaluateAsync(
         DetectionTrigger trigger,
         int cleanResetDays,
+        CancellationToken cancellationToken) =>
+        EvaluateAsync(trigger, cleanResetDays, snapshotCutoff: null, cancellationToken);
+
+    /// <summary>
+    /// 执行 AI 预审（支持传入 <paramref name="snapshotCutoff"/> 用于按历史触发时刻做离线回放评测）。
+    /// </summary>
+    internal async Task<TriageOutcome> EvaluateAsync(
+        DetectionTrigger trigger,
+        int cleanResetDays,
+        DateTimeOffset? snapshotCutoff,
         CancellationToken cancellationToken)
     {
         var aiConfig = _configLoader.Value.AiConfig;
@@ -69,7 +80,9 @@ public sealed class ModerationTriageService
             trigger.UserId,
             cleanResetDays,
             _cache,
-            _ledger);
+            _ledger,
+            referenceTime: trigger.DetectedAt,
+            snapshotCutoff: snapshotCutoff);
 
         var totalTimeout = TimeSpan.FromSeconds(Math.Max((int)TriageTotalTimeout.TotalSeconds, aiConfig.RequestTimeoutSeconds));
 
@@ -100,7 +113,7 @@ public sealed class ModerationTriageService
 
             var verifiedThreads = VerifyThreadIds(trigger, verdict.InvolvedThreadIds);
             var verifiedMessages = VerifyMessageIds(trigger, verdict.KeyEvidenceMessageIds);
-            var toolTraceSummary = FormatToolTraces(agentResult.Traces, agentResult.ForcedFinalTurn);
+            var toolTraceSummary = FormatToolTraces(agentResult.Traces, agentResult.ForcedFinalTurn, agentResult.FormatRepairTurnsUsed);
             var tokenSummary = $"in={agentResult.TotalUsage.InputTokens}(cache={agentResult.TotalUsage.CachedInputTokens}), out={agentResult.TotalUsage.OutputTokens}, think={agentResult.TotalUsage.ReasoningTokens}";
 
             var snapshot = new TriageSnapshot
@@ -109,7 +122,9 @@ public sealed class ModerationTriageService
                 Confidence = verdict.Confidence,
                 Summary = string.IsNullOrWhiteSpace(verdict.Summary) ? trigger.Summary : verdict.Summary.Trim(),
                 AntiEvasionSuspected = verdict.AntiEvasionSuspected,
-                AntiEvasionNote = string.IsNullOrWhiteSpace(verdict.AntiEvasionNote) ? null : verdict.AntiEvasionNote.Trim(),
+                AntiEvasionNote = verdict.AntiEvasionSuspected && !string.IsNullOrWhiteSpace(verdict.AntiEvasionNote)
+                    ? verdict.AntiEvasionNote.Trim()
+                    : null,
                 AiFallback = false,
                 EscalatedDueToLowConfidence = escalatedByLowConfidence,
                 TurnsUsed = agentResult.TurnsUsed,
@@ -133,6 +148,17 @@ public sealed class ModerationTriageService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (AiResponseFormatException ex)
+        {
+            _logger.Warning(
+                ex,
+                "AI 预审输出格式异常，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}, ResponseLength={Length}, ResponseHash={Hash}",
+                trigger.GuildId,
+                trigger.UserId,
+                ex.ResponseBody?.Length ?? 0,
+                ShortResponseHash(ex.ResponseBody));
+            return BuildFallback(trigger, "AI 预审异常（AiResponseFormatException），已自动转交人工审批");
         }
         catch (Exception ex)
         {
@@ -276,28 +302,43 @@ public sealed class ModerationTriageService
             """;
     }
 
-    private static string FormatToolTraces(IReadOnlyList<AiAgentToolTrace> traces, bool forcedFinalTurn)
+    private static string ShortResponseHash(string? body) =>
+        string.IsNullOrEmpty(body)
+            ? "none"
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(body)))[..8];
+
+    private static string FormatToolTraces(
+        IReadOnlyList<AiAgentToolTrace> traces,
+        bool forcedFinalTurn,
+        int formatRepairTurnsUsed)
     {
+        var sb = new StringBuilder();
         if (traces.Count == 0)
         {
-            return forcedFinalTurn ? "未调用工具（强制收口）" : "未调用工具";
+            sb.Append("未调用工具");
         }
-
-        var sb = new StringBuilder();
-        for (var i = 0; i < traces.Count; i++)
+        else
         {
-            var trace = traces[i];
-            if (i > 0)
+            for (var i = 0; i < traces.Count; i++)
             {
-                sb.Append(" → ");
-            }
+                var trace = traces[i];
+                if (i > 0)
+                {
+                    sb.Append(" → ");
+                }
 
-            sb.Append($"T{trace.Turn}:{trace.ToolName}({(trace.Succeeded ? "ok" : "err")})");
+                sb.Append($"T{trace.Turn}:{trace.ToolName}({(trace.Succeeded ? "ok" : "err")})");
+            }
         }
 
         if (forcedFinalTurn)
         {
             sb.Append(" [强制收口]");
+        }
+
+        if (formatRepairTurnsUsed > 0)
+        {
+            sb.Append($" [格式修复×{formatRepairTurnsUsed}]");
         }
 
         return sb.ToString();
