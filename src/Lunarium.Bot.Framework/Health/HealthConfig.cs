@@ -3,7 +3,7 @@ using System.ComponentModel.DataAnnotations;
 namespace Lunarium.Bot.Framework.Health;
 
 /// <summary>
-/// 统一健康上报目标配置（指向 <c>Lunarium.Bot.Monitor</c> 服务端地址与端口，各 Bot 共享）。
+/// 统一健康上报目标配置（指向 <c>Lunarium.Bot.HealthMonitor</c> 服务端地址与端口，各 Bot 共享）。
 /// <para>
 /// 本配置嵌入各 Bot 主配置文件的 <c>HealthConfig</c> 节；Monitor 自身监听端口由 Monitor 独立配置。
 /// </para>
