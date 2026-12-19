@@ -181,11 +181,15 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                               ?? userMessage.Author.GlobalName
                               ?? userMessage.Author.Username;
 
+            var categoryId = thread.ParentChannel is INestedChannel nestedParent
+                ? nestedParent.CategoryId ?? 0
+                : 0;
             var threadMeta = new CachedThreadMeta
             {
                 ThreadId = thread.Id,
                 GuildId = guild.Id,
                 ForumChannelId = forumId,
+                CategoryId = categoryId,
                 ForumName = thread.ParentChannel?.Name ?? string.Empty,
                 Title = thread.Name ?? string.Empty,
                 OwnerId = ownerId,

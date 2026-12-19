@@ -24,7 +24,7 @@ public sealed record DetectionTrigger
 /// 覆盖 4 条规则：
 /// 1) 非 OP 同贴 1h 连续相同 strict_key ≥ 3；
 /// 2) 非 OP 跨贴 10m 低信息量 ≥ 4 帖；
-/// 3) OP 24h 无他人插话名下多帖合并低信息量自顶 ≥ 5 次（2m 连发合并）；
+/// 3) OP 24h 同一大分区（Category）内名下多帖合并低信息量自顶 ≥ 5 次（2m 连发合并）；
 /// 4) OP 24h 幽灵顶帖（30m 内自删且 10m 内未补发实质更新）≥ 2 次。
 /// </para>
 /// </summary>
@@ -59,7 +59,7 @@ public sealed class RuleDetectionEngine
 
         if (isOp)
         {
-            return EvaluateOpHighFreqSelfBump(current, thresholds);
+            return EvaluateOpHighFreqSelfBump(current, threadMeta, thresholds);
         }
 
         return EvaluateNonOpRules(current, thresholds);
@@ -225,7 +225,10 @@ public sealed class RuleDetectionEngine
         };
     }
 
-    private DetectionTrigger? EvaluateOpHighFreqSelfBump(CachedForumMessage current, RuleThresholds thresholds)
+    private DetectionTrigger? EvaluateOpHighFreqSelfBump(
+        CachedForumMessage current,
+        CachedThreadMeta currentThreadMeta,
+        RuleThresholds thresholds)
     {
         if (!current.IsEffectiveLowInfo)
         {
@@ -237,14 +240,33 @@ public sealed class RuleDetectionEngine
         var burstGap = TimeSpan.FromMinutes(thresholds.BurstMergeMinutes);
 
         var recentUserMsgs = _cache.GetUserRecentMessages(current.GuildId, current.AuthorId, windowCutoff, limit: 500);
-        var ownedThreadIds = recentUserMsgs
-            .Select(m => m.ThreadId)
-            .Distinct()
-            .Where(tid =>
+        var ownedMetas = new List<(ulong ThreadId, CachedThreadMeta Meta)>();
+        var forumCategoryMap = new Dictionary<ulong, ulong>();
+
+        foreach (var threadId in recentUserMsgs.Select(m => m.ThreadId).Distinct())
+        {
+            var meta = _cache.GetThreadMeta(current.GuildId, threadId);
+            if (meta is null || meta.OwnerId != current.AuthorId)
             {
-                var meta = _cache.GetThreadMeta(current.GuildId, tid);
-                return meta is not null && meta.OwnerId == current.AuthorId;
-            })
+                continue;
+            }
+
+            ownedMetas.Add((threadId, meta));
+            if (meta.CategoryId != 0)
+            {
+                forumCategoryMap.TryAdd(meta.ForumChannelId, meta.CategoryId);
+            }
+        }
+
+        if (currentThreadMeta.CategoryId != 0)
+        {
+            forumCategoryMap[currentThreadMeta.ForumChannelId] = currentThreadMeta.CategoryId;
+        }
+
+        var currentCategoryId = ResolveCategoryId(currentThreadMeta, forumCategoryMap);
+        var ownedThreadIds = ownedMetas
+            .Where(x => IsSameBumpCategory(x.Meta, currentThreadMeta, currentCategoryId, forumCategoryMap))
+            .Select(x => x.ThreadId)
             .ToList();
 
         var totalBursts = 0;
@@ -336,7 +358,36 @@ public sealed class RuleDetectionEngine
             TriggerThreadId = current.ThreadId,
             TriggerMessageId = current.MessageId,
             DetectedAt = current.CreatedAt,
-            Summary = $"OP 在 {thresholds.OpSelfBumpWindowHours} 小时内名下 {involvedThreads.Count} 个帖子累计无他人插话自顶 {totalBursts} 次",
+            Summary = $"OP 在 {thresholds.OpSelfBumpWindowHours} 小时内同一大分区名下 {involvedThreads.Count} 个帖子累计无他人插话自顶 {totalBursts} 次",
         };
+    }
+
+    private static ulong ResolveCategoryId(
+        CachedThreadMeta meta,
+        IReadOnlyDictionary<ulong, ulong> forumCategoryMap)
+    {
+        if (meta.CategoryId != 0)
+        {
+            return meta.CategoryId;
+        }
+
+        return forumCategoryMap.TryGetValue(meta.ForumChannelId, out var mapped) ? mapped : 0;
+    }
+
+    private static bool IsSameBumpCategory(
+        CachedThreadMeta meta,
+        CachedThreadMeta currentMeta,
+        ulong currentCategoryId,
+        IReadOnlyDictionary<ulong, ulong> forumCategoryMap)
+    {
+        var metaCategoryId = ResolveCategoryId(meta, forumCategoryMap);
+        if (currentCategoryId != 0)
+        {
+            // 有 Category 的论坛：同 Category 下的所有论坛帖子合并统计，不同 Category 互不累计。
+            return metaCategoryId == currentCategoryId;
+        }
+
+        // 未归属分类的旧数据：退化为仅合并同一论坛分区的帖子，避免把不同未分类论坛混在一起。
+        return metaCategoryId == 0 && meta.ForumChannelId == currentMeta.ForumChannelId;
     }
 }

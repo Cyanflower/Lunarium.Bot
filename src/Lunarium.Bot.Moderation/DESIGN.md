@@ -274,7 +274,7 @@ public sealed class RuleThresholds : IValidatableObject
 #### 3.2.2 24 小时滑动缓存（`Detection/ForumMessageCache.cs`）
 
 - 内存按 `GuildId` 维护双索引：
-  - `ThreadTimeline`（`Dictionary<ulong, ThreadWindow>`）：每帖最近 24h 消息有序列表（含已删消息原文快照、`DeletedAt`、`LifeSeconds`、`DeleteActorKind`）及 `ThreadMeta`（`ForumChannelId`、`ForumName`、`Title`、`OwnerId`、`CreatedAt`）。
+  - `ThreadTimeline`（`Dictionary<ulong, ThreadWindow>`）：每帖最近 24h 消息有序列表（含已删消息原文快照、`DeletedAt`、`LifeSeconds`、`DeleteActorKind`）及 `ThreadMeta`（`ForumChannelId`、`CategoryId`、`ForumName`、`Title`、`OwnerId`、`CreatedAt`）。
   - `UserTimeline`（`Dictionary<ulong, List<CachedForumMessage>>`）：每用户最近 24h 跨帖发言记录。
 - `OwnerId` 获取：优先取 `SocketThreadChannel.OwnerId`；若为 0 则走 `RateLimitedExecutor` + `DiscordRetryPolicy` 调一次 REST 补齐并缓存到 `ThreadMeta`。
 - 维护与落盘：
@@ -289,7 +289,7 @@ public sealed class RuleThresholds : IValidatableObject
 |---|---|---|---|
 | `NonOpSameThreadRepeat` | 非 OP | 同帖 1h 内，连续（中间无他人发言）、非 Reply 他人、非实质附件，同一 `StrictKey` 累计 **≥ 3 条** | 只要帖内出现其他作者消息，游程立即断开重新起算 |
 | `NonOpCrossThreadSweep` | 非 OP | 10 分钟内，在 **≥ 4 个不同帖子**发送低信息量消息（非 Reply 他人） | 同贴连发只记 1 个帖子；触发时收集窗口内全部涉事帖与消息 |
-| `OpHighFreqSelfBump` | OP | 名下所有帖子合并，24h 内在无他人回复插入的情况下，累计 **≥ 5 次**低信息量顶帖 | ① 同帖内前一条是他人发言且距今 ≤ 10 分钟时该条豁免，超过 10 分钟冷场后再自顶计入；② 同帖 2 分钟内连续发言合并为 1 个 burst，若合并后有效字数 ≥ 5（或含实质附件）则**撤销**该 burst 的低信息量计数；③ 触发前对同帖 2 分钟活跃 burst 可设短等待或直接把最新完整上下文交给 LLM 复核 |
+| `OpHighFreqSelfBump` | OP | 名下相同大分区（Category）内多帖合并，24h 内在无他人回复插入的情况下，累计 **≥ 5 次**低信息量顶帖（不同大分区独立统计） | ① 同帖内前一条是他人发言且距今 ≤ 10 分钟时该条豁免，超过 10 分钟冷场后再自顶计入；② 同帖 2 分钟内连续发言合并为 1 个 burst，若合并后有效字数 ≥ 5（或含实质附件）则**撤销**该 burst 的低信息量计数；③ 触发前对同帖 2 分钟活跃 burst 可设短等待或直接把最新完整上下文交给 LLM 复核 |
 | `OpGhostBump` | OP | 在名下帖子发消息后 **≤ 30 分钟内**删除，且删除后 **10 分钟内**未在同帖补发实质更新（有效字数 ≥ 5 或非 GIF 附件且未被删），24h 内累计 **≥ 2 次** | ① `MessageDeleted` 命中缓存中的 30m 内 OP 消息后，延迟 1.5s 查 Discord Audit Log（`ActionType.MessageDeleted`）确认非管理员删帖（无 `ViewAuditLog` 权限则记为 `DeleteActor = Unknown`）；② 注册持久化 `PendingGhostCheck(Deadline = DeletedAt + 10m)`；③ 期间同帖收到 OP 实质内容立即取消；④ 到期后确认记 1 次幽灵顶帖，窗口达 2 次即触发 |
 
 **防抖与去重（防止扫楼/连刷轰炸 LLM 与管理频道）**：

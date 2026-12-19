@@ -659,11 +659,29 @@ public sealed class ForumMessageCache : IAsyncDisposable
                 existing.OwnerId = incoming.OwnerId;
             }
 
+            if (incoming.CategoryId != 0)
+            {
+                existing.CategoryId = incoming.CategoryId;
+            }
+
             existing.UpdatedAt = incoming.UpdatedAt;
-            return;
+        }
+        else
+        {
+            state.Threads[incoming.ThreadId] = incoming.Clone();
         }
 
-        state.Threads[incoming.ThreadId] = incoming.Clone();
+        // 同一论坛分区内的旧缓存帖子共享大分区 ID；任一帖收到新消息时顺带补齐，便于旧数据平滑过渡。
+        if (incoming.CategoryId != 0)
+        {
+            foreach (var meta in state.Threads.Values)
+            {
+                if (meta.ForumChannelId == incoming.ForumChannelId && meta.CategoryId != incoming.CategoryId)
+                {
+                    meta.CategoryId = incoming.CategoryId;
+                }
+            }
+        }
     }
 
     private static List<CachedForumMessage> GetOrCreateThreadMessagesLocked(GuildCacheState state, ulong threadId)

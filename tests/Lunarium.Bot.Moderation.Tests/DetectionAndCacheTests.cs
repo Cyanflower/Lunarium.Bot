@@ -398,6 +398,61 @@ public sealed class DetectionAndCacheTests
     }
 
     [Fact]
+    public async Task OpSelfBump_MergesForumsInSameCategory_ButCountsCategoriesIndependently()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            await using var harness = CreateCacheHarness(dir);
+            var thresholds = new RuleThresholds();
+            var t0 = DateTimeOffset.UtcNow;
+
+            const ulong categoryA = 30001UL;
+            const ulong categoryB = 30002UL;
+            const ulong forumA1 = 40001UL;
+            const ulong forumA2 = 40002UL;
+            const ulong forumB1 = 40003UL;
+
+            var metaA1 = MakeMeta(1101, ownerId: 42, categoryId: categoryA, forumChannelId: forumA1);
+            var metaA2 = MakeMeta(1102, ownerId: 42, categoryId: categoryA, forumChannelId: forumA2);
+            var metaB = MakeMeta(1103, ownerId: 42, categoryId: categoryB, forumChannelId: forumB1);
+
+            // 大分区 A 下跨 2 个论坛累计 4 次（同分类内应合并）
+            Assert.Null(RecordAndEvaluate(harness, metaA1, thresholds, 2101, 42, "up", t0.AddMinutes(30)));
+            Assert.Null(RecordAndEvaluate(harness, metaA2, thresholds, 2102, 42, "up", t0.AddMinutes(40)));
+            Assert.Null(RecordAndEvaluate(harness, metaA1, thresholds, 2103, 42, "up", t0.AddMinutes(50)));
+            Assert.Null(RecordAndEvaluate(harness, metaA2, thresholds, 2104, 42, "up", t0.AddMinutes(60)));
+
+            // 大分区 B 第 1 次：即使所有分类合计已达 5，也不能跨分类触发
+            Assert.Null(RecordAndEvaluate(harness, metaB, thresholds, 2105, 42, "up", t0.AddMinutes(70)));
+
+            // 大分区 A 第 5 次：仅统计分类 A 名下帖子
+            var triggerA = RecordAndEvaluate(harness, metaA1, thresholds, 2106, 42, "up", t0.AddMinutes(80));
+            Assert.NotNull(triggerA);
+            Assert.Contains(ModerationRuleKind.OpHighFreqSelfBump, triggerA.MatchedRules);
+            Assert.Equal(2, triggerA.InvolvedThreadIds.Count);
+            Assert.Contains(1101UL, triggerA.InvolvedThreadIds);
+            Assert.Contains(1102UL, triggerA.InvolvedThreadIds);
+            Assert.DoesNotContain(1103UL, triggerA.InvolvedThreadIds);
+            Assert.DoesNotContain(2105UL, triggerA.EvidenceMessageIds);
+            Assert.Contains("同一大分区", triggerA.Summary);
+
+            // 大分区 B 继续累计到 5 次：只含 B 分类下的帖子，不受 A 分类影响
+            Assert.Null(RecordAndEvaluate(harness, metaB, thresholds, 2107, 42, "up", t0.AddMinutes(90)));
+            Assert.Null(RecordAndEvaluate(harness, metaB, thresholds, 2108, 42, "up", t0.AddMinutes(100)));
+            Assert.Null(RecordAndEvaluate(harness, metaB, thresholds, 2109, 42, "up", t0.AddMinutes(110)));
+            var triggerB = RecordAndEvaluate(harness, metaB, thresholds, 2110, 42, "up", t0.AddMinutes(120));
+            Assert.NotNull(triggerB);
+            Assert.Equal([1103UL], triggerB.InvolvedThreadIds);
+            Assert.DoesNotContain(2106UL, triggerB.EvidenceMessageIds);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task OpGhostBump_ExcludesModeratorOldDeleteAndRecovered_AcceptsUnknownActor_AndSurvivesRestart()
     {
         var dir = CreateTempDir();
@@ -667,11 +722,16 @@ public sealed class DetectionAndCacheTests
         return harness.Engine.EvaluateOnMessage(recorded, meta, thresholds);
     }
 
-    private static CachedThreadMeta MakeMeta(ulong threadId, ulong ownerId) => new()
+    private static CachedThreadMeta MakeMeta(
+        ulong threadId,
+        ulong ownerId,
+        ulong? categoryId = null,
+        ulong? forumChannelId = null) => new()
     {
         ThreadId = threadId,
         GuildId = GuildId,
-        ForumChannelId = ForumId,
+        ForumChannelId = forumChannelId ?? ForumId,
+        CategoryId = categoryId ?? 0,
         ForumName = "测试论坛",
         Title = $"帖子-{threadId}",
         OwnerId = ownerId,

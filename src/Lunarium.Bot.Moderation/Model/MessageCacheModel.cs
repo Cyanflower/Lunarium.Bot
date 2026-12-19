@@ -80,6 +80,10 @@ public sealed class CachedThreadMeta
     public ulong ThreadId { get; init; }
     public ulong GuildId { get; init; }
     public ulong ForumChannelId { get; init; }
+
+    /// <summary>所属大分区（Discord Category）ID；0 表示未分类或旧缓存尚未补齐。</summary>
+    public ulong CategoryId { get; set; }
+
     public string ForumName { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public ulong OwnerId { get; set; }
@@ -91,6 +95,7 @@ public sealed class CachedThreadMeta
         ThreadId = ThreadId,
         GuildId = GuildId,
         ForumChannelId = ForumChannelId,
+        CategoryId = CategoryId,
         ForumName = ForumName,
         Title = Title,
         OwnerId = OwnerId,
