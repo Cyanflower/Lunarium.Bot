@@ -212,7 +212,7 @@ public sealed class ModerationBotService : IHostedService
                 _scheduler
                     .ScheduleInterval<GhostBumpScanJob>(intervalMinutes: 1, name: "幽灵顶帖巡检", timeZone: timeZone)
                     .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: timeZone)
-                    .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 60, name: "历史单据归档", timeZone: timeZone);
+                    .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 30, name: "历史单据归档", timeZone: timeZone);
                 _scheduler.Start();
                 _logger.Info("定时任务调度器已启动:\n{Jobs}", _scheduler.GetAllJobsInfo());
 

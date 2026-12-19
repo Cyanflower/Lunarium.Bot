@@ -203,12 +203,29 @@ public sealed class CaseOperationLog
     public string Action { get; init; } = string.Empty;
     public string Detail { get; init; } = string.Empty;
 
+    /// <summary>连续同类操作在落盘时折叠后的重复次数（1 表示单次未折叠）。</summary>
+    public int RepeatCount { get; init; } = 1;
+
     public CaseOperationLog Clone() => new()
     {
         Timestamp = Timestamp,
         ActorId = ActorId,
         Action = Action,
         Detail = Detail,
+        RepeatCount = RepeatCount,
+    };
+}
+
+/// <summary>按规则拆分存储的触发摘要，避免合并新触发时重复拼接同一规则的文案。</summary>
+public sealed class RuleTriggerSummary
+{
+    public ModerationRuleKind Rule { get; init; }
+    public string Summary { get; set; } = string.Empty;
+
+    public RuleTriggerSummary Clone() => new()
+    {
+        Rule = Rule,
+        Summary = Summary,
     };
 }
 
@@ -228,6 +245,8 @@ public sealed class ModerationCase
 
     public List<ModerationRuleKind> TriggeredRules { get; set; } = [];
     public string TriggerSummary { get; set; } = string.Empty;
+    /// <summary>按规则维护的最新触发摘要，用于合并触发时去重与重建 <see cref="TriggerSummary"/>。</summary>
+    public List<RuleTriggerSummary> TriggerSummaries { get; set; } = [];
     public List<ulong> InvolvedThreadIds { get; set; } = [];
     public List<EvidenceSnapshot> EvidenceSnapshots { get; set; } = [];
 
@@ -261,6 +280,7 @@ public sealed class ModerationCase
         LastUpdatedAt = LastUpdatedAt,
         TriggeredRules = [.. TriggeredRules],
         TriggerSummary = TriggerSummary,
+        TriggerSummaries = TriggerSummaries.Select(s => s.Clone()).ToList(),
         InvolvedThreadIds = [.. InvolvedThreadIds],
         EvidenceSnapshots = EvidenceSnapshots.Select(e => e.Clone()).ToList(),
         Triage = Triage?.Clone(),

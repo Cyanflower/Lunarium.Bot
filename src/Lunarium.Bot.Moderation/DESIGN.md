@@ -354,7 +354,7 @@ storage/ModerationCases/
 
 - 每张单据独立文件，更新只原子重写该单据（`.tmp` + `File.Move`），不重写全量单据；
 - 单个文件损坏只跳过该单据，不阻断其余单据加载；
-- 活跃单据常驻内存；终态单据（`Executed` / `DismissedByAi` / `DismissedByStaff` / `Revoked`）超过 7 天后由 `ModerationCaseArchiveJob` 移入归档目录；
+- 活跃单据常驻内存；终态单据（`Executed` / `DismissedByAi` / `DismissedByStaff` / `Revoked`）超过 7 天后由 `ModerationCaseArchiveJob` 移入归档目录（每 30 分钟扫描一次）；
 - 归档单据仍可按 CaseId 按需读取，必要时可原子更新；归档 AI 放行单据被捞回转 `PendingReview` 时会移回活跃目录；
 - 离线分析/评测使用的 `ModerationCases.json`（`ModerationCaseDocument`）仅是快照格式，不参与运行时读写。
 
@@ -538,7 +538,7 @@ src/
     ├── Jobs/
     │   ├── CacheMaintenanceJob.cs          # Lunarium.Scheduler：每 10 分钟清理滑窗缓存
     │   ├── GhostBumpScanJob.cs             # Lunarium.Scheduler：每 1 分钟扫描到期幽灵观察
-    │   └── ModerationCaseArchiveJob.cs     # Lunarium.Scheduler：每小时归档超 7 天终态单据
+    │   └── ModerationCaseArchiveJob.cs     # Lunarium.Scheduler：每 30 分钟归档超 7 天终态单据
     ├── Triage/
     │   ├── ModerationTriagePrompts.cs      # 恒定系统指令（含规则全文）
     │   ├── ModerationTriageTools.cs        # 4 个纯缓存只读工具

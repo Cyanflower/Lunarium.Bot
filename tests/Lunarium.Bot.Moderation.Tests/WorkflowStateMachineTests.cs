@@ -76,6 +76,16 @@ public sealed class WorkflowStateMachineTests
             Assert.Contains("跨贴连续扫楼", merged.TriggerSummary);
             Assert.Contains("同贴连续重复刷屏", merged.TriggerSummary);
             Assert.Contains(merged.OperationLogs, l => l.Action == "合并新触发证据");
+
+            // 第 3 次仍命中同一规则：摘要不重复拼接，证据合并日志在落盘时折叠为一条并累计次数
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpSameThreadRepeat, [5002], [6002], t0.AddSeconds(20)),
+                CancellationToken.None));
+            var mergedAgain = h.CaseStore.GetCase(pending.CaseId)!;
+            Assert.Equal(1, CountOccurrences(mergedAgain.TriggerSummary, "同贴连续重复刷屏"));
+            Assert.Equal(2, mergedAgain.TriggerSummaries.Count);
+            var mergeLog = Assert.Single(mergedAgain.OperationLogs, l => l.Action == "合并新触发证据");
+            Assert.Equal(2, mergeLog.RepeatCount);
         }
         finally
         {
@@ -403,6 +413,19 @@ public sealed class WorkflowStateMachineTests
         {
             TryDeleteDir(dir);
         }
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
     }
 
     private static void SeedCachedMessage(

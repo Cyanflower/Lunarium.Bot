@@ -195,6 +195,90 @@ public sealed class CardSanitizationAndModalTests
         Assert.Equal("mod:custom_submit:12", modal.CustomId);
     }
 
+    [Fact]
+    public void ReviewCard_IsCompact_SanitizesCustomEmoji_HidesToolTrace_AndMovesDetailsToEvidenceCard()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var threads = Enumerable.Range(0, 16).Select(i => 5001UL + (ulong)i).ToList();
+        var modCase = new ModerationCase
+        {
+            CaseId = 44,
+            GuildId = 10001,
+            TargetUserId = 777,
+            TargetDisplayName = "TestUser",
+            IsOpViolation = false,
+            Source = ModerationCaseSource.AutoDetected,
+            Status = ModerationCaseStatus.PendingReview,
+            CreatedAt = now.AddMinutes(-10),
+            LastUpdatedAt = now,
+            TriggeredRules = [ModerationRuleKind.NonOpCrossThreadSweep],
+            TriggerSummary = "非 OP 违规：10 分钟内跨 9 个不同帖子发送低信息量消息",
+            InvolvedThreadIds = threads,
+            EvidenceSnapshots = Enumerable.Range(0, 5).Select(i => new EvidenceSnapshot
+            {
+                MessageId = 6001UL + (ulong)i,
+                ThreadId = threads[i],
+                AuthorId = 777,
+                AuthorDisplayName = "TestUser",
+                CreatedAt = now.AddMinutes(-5 + i),
+                Content = "<:Boost:1395280132754636841> 测试消息内容 " + new string('长', 120),
+            }).ToList(),
+            Triage = new TriageSnapshot
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.Medium,
+                Summary = "【轻度取卡扫楼】短时间跨 4 帖发送低信息量回复，无互顶与秒删迹象。",
+                TurnsUsed = 3,
+                ToolTraceSummary = "T1:get_thread_context(ok) → T2:get_user_recent_messages(ok)",
+                TokenSummary = "in=500(cache=400), out=90, think=30",
+                CompletedAt = now,
+            },
+            OperationLogs = Enumerable.Range(0, 5).Select(i => new CaseOperationLog
+            {
+                Timestamp = now.AddMinutes(-5 + i),
+                ActorId = 0,
+                Action = "合并新触发证据",
+                Detail = $"新增 1 条证据，涉事帖子累计 {11 + i} 个",
+            }).ToList(),
+        };
+
+        var reviewText = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(modCase, new UserViolationStatus
+        {
+            ActiveStreakCount = 0,
+            RecommendedTier = 1,
+            ActiveRecords = [],
+            RecentRecords = [],
+        }));
+
+        // 主卡最多展示 3 个帖子提及；自定义表情被安全转成 :name:，不再出现截断标签；工具轨迹不出现在主卡
+        Assert.True(System.Text.RegularExpressions.Regex.Matches(reviewText, "<#").Count <= 3);
+        Assert.DoesNotContain("调查轨迹", reviewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("get_thread_context", reviewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("<:Boost:", reviewText, StringComparison.Ordinal);
+        Assert.Contains(":Boost:", reviewText, StringComparison.Ordinal);
+        Assert.Contains("还有 2 条证据", reviewText, StringComparison.Ordinal);
+
+        // 连续合并日志折叠显示，不再重复刷 5 行
+        Assert.Contains("合并新触发证据 ×5", reviewText, StringComparison.Ordinal);
+        Assert.Equal(1, CountLinesContaining(reviewText, "合并新触发证据"));
+
+        var evidenceText = CollectAllTextDisplays(ModerationCardBuilder.BuildEvidenceDetailCard(modCase));
+        Assert.Contains("AI 调查轨迹", evidenceText, StringComparison.Ordinal);
+        Assert.Contains("get_thread_context", evidenceText, StringComparison.Ordinal);
+        Assert.Contains("操作记录（共 5 条）", evidenceText, StringComparison.Ordinal);
+        Assert.Contains("#5016", evidenceText, StringComparison.Ordinal);
+
+        var dismissedText = CollectAllTextDisplays(ModerationCardBuilder.BuildAiDismissedLogCard(modCase));
+        Assert.DoesNotContain("调查轨迹", dismissedText, StringComparison.Ordinal);
+        Assert.True(System.Text.RegularExpressions.Regex.Matches(dismissedText, "<#").Count <= 3);
+
+        var statusText = CollectAllTextDisplays(ModerationCardBuilder.BuildAuditStatusCard(modCase));
+        Assert.True(System.Text.RegularExpressions.Regex.Matches(statusText, "<#").Count <= 3);
+    }
+
+    private static int CountLinesContaining(string text, string value) =>
+        text.Split('\n').Count(line => line.Contains(value, StringComparison.Ordinal));
+
     private static string CollectAllTextDisplays(MessageComponent component)
     {
         var texts = new List<string>();

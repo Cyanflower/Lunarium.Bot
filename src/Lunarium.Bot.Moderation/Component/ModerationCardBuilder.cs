@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Discord;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Interaction;
@@ -23,6 +24,10 @@ public static class ModerationCardBuilder
     public const string ActionRetry = "retry";
     public const string ActionResolve = "resolve";
     public const string ActionCustomSubmit = "custom_submit";
+
+    private static readonly Regex DiscordCustomEmojiRegex = new(
+        @"<a?:([A-Za-z0-9_]+):\d+>",
+        RegexOptions.Compiled);
 
     /// <summary>管理审批频道卡片（按单据状态原地流转）。</summary>
     public static MessageComponent BuildReviewCard(
@@ -81,16 +86,15 @@ public static class ModerationCardBuilder
             - 用户: <@{modCase.TargetUserId}> ({Flatten(modCase.TargetDisplayName, 40)})
             - 身份: {(modCase.IsOpViolation ? "OP（帖子作者）" : "非 OP（回帖用户）")}
             - 触发规则: {FormatRules(modCase.TriggeredRules)}
-            - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 6)}
+            - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}
             """);
 
             if (modCase.Triage is { } triage)
             {
                 container.WithSeparator();
                 container.WithTextDisplay($"""
-                ### 🤖 AI 放行依据（置信度：{triage.Confidence}）
-                > {Flatten(triage.Summary, 300)}
-                -# 调查轨迹: {Flatten(triage.ToolTraceSummary ?? "无", 200)}
+                ### 🤖 AI 结论 · 置信度 {triage.Confidence}
+                > {Flatten(triage.Summary, 220)}
                 """);
             }
 
@@ -135,7 +139,7 @@ public static class ModerationCardBuilder
             ### {FormatStatusLabel(modCase.Status)}
             - 用户: <@{modCase.TargetUserId}>
             - 规则: {FormatRules(modCase.TriggeredRules)}
-            - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 6)}
+            - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}
             - 来源: {(modCase.Source == ModerationCaseSource.ManualCommand ? "管理手动处罚" : "自动检测 + 审单")}
             {(modCase.Execution is { } exec ? $"- 生效档位: 第 {exec.AppliedTier} 档（账本 {(exec.LedgerRecordId is { } rid ? ViolationRecord.FormatId(rid) : "未记账")}）" : string.Empty)}
             {(lastLog is not null ? $"- 最新操作: {FormatActor(lastLog.ActorId)} · {lastLog.Action}（{Flatten(lastLog.Detail, 120)}）" : string.Empty)}
@@ -158,7 +162,7 @@ public static class ModerationCardBuilder
         const int maxChars = 3400;
         var sb = new StringBuilder();
 
-        sb.AppendLine($"**涉事帖子（{modCase.InvolvedThreadIds.Count}）**：{FormatThreadMentions(modCase.InvolvedThreadIds, 15)}");
+        sb.AppendLine($"**涉事帖子（{modCase.InvolvedThreadIds.Count}）**：{FormatThreadIdList(modCase.InvolvedThreadIds, 30)}");
         sb.AppendLine();
 
         var shown = 0;
@@ -169,22 +173,12 @@ public static class ModerationCardBuilder
                 break;
             }
 
-            var text = string.IsNullOrWhiteSpace(ev.Content)
-                ? (ev.MediaSummary is not null ? $"[{ev.MediaSummary}]" : "[空文本]")
-                : Flatten(ev.Content, 140);
-            if (ev.MediaSummary is not null && !string.IsNullOrWhiteSpace(ev.Content))
-            {
-                text += $" [{ev.MediaSummary}]";
-            }
-
-            var delInfo = ev.DeletedAt is not null
-                ? $" · 🗑️发后{ev.LifeSeconds ?? 0}s删({ev.DeleteActorKind})"
-                : string.Empty;
-
+            var text = BuildEvidenceSnippet(ev, 140);
+            var delInfo = FormatDeleteInfo(ev);
             var jumpUrl = $"https://discord.com/channels/{modCase.GuildId}/{ev.ThreadId}/{ev.MessageId}";
-            var line = $"- <t:{ev.CreatedAt.ToUnixTimeSeconds()}:T> <#{ev.ThreadId}> [跳转]({jumpUrl}){delInfo}\n  > {text}\n";
+            var line = $"- <t:{ev.CreatedAt.ToUnixTimeSeconds()}:T> [原帖]({jumpUrl}){delInfo}\n  > {text}\n";
 
-            if (sb.Length + line.Length > maxChars - 350)
+            if (sb.Length + line.Length > maxChars - 900)
             {
                 break;
             }
@@ -208,10 +202,34 @@ public static class ModerationCardBuilder
             }
         }
 
+        if (modCase.OperationLogs.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"**操作记录（共 {modCase.OperationLogs.Count} 条）**：");
+            var groups = GroupOperationLogs(modCase.OperationLogs);
+            var shownGroups = 0;
+            foreach (var group in groups)
+            {
+                var line = FormatOperationLogLine(group, 140);
+                if (sb.Length + line.Length > maxChars - 80)
+                {
+                    break;
+                }
+
+                sb.AppendLine(line);
+                shownGroups++;
+            }
+
+            if (groups.Count > shownGroups)
+            {
+                sb.AppendLine($"-# 其余 {groups.Count - shownGroups} 组操作记录已省略");
+            }
+        }
+
         var body = sb.ToString();
         if (body.Length > maxChars)
         {
-            body = body[..maxChars];
+            body = TruncateSafe(body, maxChars);
         }
 
         return new ComponentBuilderV2().WithContainer(container =>
@@ -359,7 +377,7 @@ public static class ModerationCardBuilder
         sb.AppendLine($"- 嫌疑用户: <@{modCase.TargetUserId}> ({Flatten(modCase.TargetDisplayName, 40)})");
         sb.AppendLine($"- 身份类型: {(modCase.IsOpViolation ? "OP（帖子作者）" : "非 OP（回帖用户）")}");
         sb.AppendLine($"- 触发规则: {FormatRules(modCase.TriggeredRules)}");
-        sb.AppendLine($"- 涉事帖子（{modCase.InvolvedThreadIds.Count}）: {FormatThreadMentions(modCase.InvolvedThreadIds, 6)}");
+        sb.AppendLine($"- 涉事帖子（{modCase.InvolvedThreadIds.Count}）: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}");
 
         if (modCase.Status == ModerationCaseStatus.PendingReview)
         {
@@ -385,18 +403,17 @@ public static class ModerationCardBuilder
         sb.AppendLine($"### 📝 证据摘要（共 {modCase.EvidenceSnapshots.Count} 条）");
         sb.AppendLine($"- 触发概述: {Flatten(modCase.TriggerSummary, 220)}");
 
-        foreach (var ev in modCase.EvidenceSnapshots.Take(4))
+        foreach (var ev in modCase.EvidenceSnapshots.Take(3))
         {
-            var snippet = string.IsNullOrWhiteSpace(ev.Content)
-                ? (ev.MediaSummary is not null ? $"[{ev.MediaSummary}]" : "[空]")
-                : Flatten(ev.Content, 70);
-            var del = ev.DeletedAt is not null ? $" (🗑️{ev.LifeSeconds ?? 0}s删/{ev.DeleteActorKind})" : string.Empty;
-            sb.AppendLine($"> <#{ev.ThreadId}> <t:{ev.CreatedAt.ToUnixTimeSeconds()}:T>{del}: {snippet}");
+            var snippet = BuildEvidenceSnippet(ev, 70);
+            var del = FormatDeleteInfo(ev);
+            var jumpUrl = $"https://discord.com/channels/{modCase.GuildId}/{ev.ThreadId}/{ev.MessageId}";
+            sb.AppendLine($"> <t:{ev.CreatedAt.ToUnixTimeSeconds()}:T> · [原帖]({jumpUrl}){del} · {snippet}");
         }
 
-        if (modCase.EvidenceSnapshots.Count > 4)
+        if (modCase.EvidenceSnapshots.Count > 3)
         {
-            sb.AppendLine($"-# 还有 {modCase.EvidenceSnapshots.Count - 4} 条证据，请点「🔍 完整证据」查看");
+            sb.AppendLine($"-# 还有 {modCase.EvidenceSnapshots.Count - 3} 条证据，请点「🔍 完整证据」查看");
         }
 
         return sb.ToString();
@@ -416,17 +433,12 @@ public static class ModerationCardBuilder
         var badge = triage.EscalatedDueToLowConfidence
             ? "⚠️ 低置信度强制转审"
             : $"置信度 {triage.Confidence}";
-        sb.AppendLine($"### 🤖 AI 预审意见（{badge}）");
-        sb.AppendLine($"> {Flatten(triage.Summary, 300)}");
+        sb.AppendLine($"### 🤖 AI 结论 · {badge}");
+        sb.AppendLine($"> {Flatten(triage.Summary, 220)}");
 
         if (triage.AntiEvasionSuspected)
         {
             sb.AppendLine($"- 🚨 **疑似反规避**：{Flatten(triage.AntiEvasionNote ?? "建议管理员核查是否跳级处罚", 180)}");
-        }
-
-        if (!string.IsNullOrWhiteSpace(triage.ToolTraceSummary))
-        {
-            sb.AppendLine($"-# 调查轨迹: {Flatten(triage.ToolTraceSummary, 180)}");
         }
 
         return sb.ToString();
@@ -485,11 +497,18 @@ public static class ModerationCardBuilder
 
     private static string BuildOperationLogBlock(IReadOnlyList<CaseOperationLog> logs)
     {
+        var groups = GroupOperationLogs(logs);
+        var shown = groups.TakeLast(4).ToList();
         var sb = new StringBuilder();
-        sb.AppendLine("### 📜 操作记录");
-        foreach (var log in logs.TakeLast(6))
+        sb.AppendLine("### 📜 最近操作");
+        foreach (var group in shown)
         {
-            sb.AppendLine($"- <t:{log.Timestamp.ToUnixTimeSeconds()}:T> {FormatActor(log.ActorId)} · **{log.Action}**：{Flatten(log.Detail, 120)}");
+            sb.AppendLine(FormatOperationLogLine(group, 100));
+        }
+
+        if (groups.Count > shown.Count)
+        {
+            sb.AppendLine($"-# 其余 {groups.Count - shown.Count} 组较早操作请点「🔍 完整证据」查看");
         }
 
         return sb.ToString();
@@ -616,16 +635,107 @@ public static class ModerationCardBuilder
         return threadIds.Count > maxShow ? $"{text} 等共 {threadIds.Count} 帖" : text;
     }
 
+    private static string FormatThreadIdList(IReadOnlyList<ulong> threadIds, int maxShow)
+    {
+        if (threadIds.Count == 0)
+        {
+            return "无";
+        }
+
+        var shown = threadIds.Take(maxShow).Select(id => $"`#{id}`");
+        var text = string.Join(" ", shown);
+        return threadIds.Count > maxShow ? $"{text} 等共 {threadIds.Count} 帖" : text;
+    }
+
     private static string FormatActor(ulong actorId) => actorId == 0 ? "系统/AI" : $"<@{actorId}>";
+
+    private static string BuildEvidenceSnippet(EvidenceSnapshot ev, int maxLength)
+    {
+        var text = string.IsNullOrWhiteSpace(ev.Content)
+            ? (ev.MediaSummary is not null ? $"[{ev.MediaSummary}]" : "[空文本]")
+            : Flatten(ev.Content, maxLength);
+        if (ev.MediaSummary is not null && !string.IsNullOrWhiteSpace(ev.Content))
+        {
+            text += $" [{ev.MediaSummary}]";
+        }
+
+        return text;
+    }
+
+    private static string FormatDeleteInfo(EvidenceSnapshot ev)
+    {
+        if (ev.DeletedAt is null)
+        {
+            return string.Empty;
+        }
+
+        var actor = ev.DeleteActorKind switch
+        {
+            DeleteActorKind.Self => "自删",
+            DeleteActorKind.Moderator => "管理删",
+            _ => "来源不明",
+        };
+        return $" · 🗑️发后{ev.LifeSeconds ?? 0}s删/{actor}";
+    }
+
+    private static List<OperationLogGroup> GroupOperationLogs(IReadOnlyList<CaseOperationLog> logs)
+    {
+        var groups = new List<OperationLogGroup>();
+        foreach (var log in logs)
+        {
+            var repeat = Math.Max(1, log.RepeatCount);
+            if (groups.Count > 0)
+            {
+                var last = groups[^1];
+                if (last.Log.ActorId == log.ActorId
+                    && string.Equals(last.Log.Action, log.Action, StringComparison.Ordinal)
+                    && log.Timestamp >= last.Log.Timestamp
+                    && log.Timestamp - last.Log.Timestamp <= TimeSpan.FromHours(1))
+                {
+                    groups[^1] = new OperationLogGroup(log, last.Count + repeat);
+                    continue;
+                }
+            }
+
+            groups.Add(new OperationLogGroup(log, repeat));
+        }
+
+        return groups;
+    }
+
+    private static string FormatOperationLogLine(OperationLogGroup group, int maxDetail)
+    {
+        var repeat = group.Count > 1 ? $" ×{group.Count}" : string.Empty;
+        return $"- <t:{group.Log.Timestamp.ToUnixTimeSeconds()}:T> {FormatActor(group.Log.ActorId)} · **{group.Log.Action}{repeat}**：{Flatten(group.Log.Detail, maxDetail)}";
+    }
 
     private static string Flatten(string text, int maxLength)
     {
-        var single = (text ?? string.Empty).ReplaceLineEndings(" ").Trim();
+        var raw = DiscordCustomEmojiRegex.Replace(text ?? string.Empty, m => $":{m.Groups[1].Value}:");
+        var single = raw.ReplaceLineEndings(" ").Trim();
         if (single.Length == 0)
         {
             return "（空）";
         }
 
-        return single.Length <= maxLength ? single : single[..maxLength] + "…";
+        return single.Length <= maxLength ? single : TruncateSafe(single, maxLength) + "…";
     }
+
+    private static string TruncateSafe(string text, int maxLength)
+    {
+        if (text.Length <= maxLength)
+        {
+            return text;
+        }
+
+        var length = Math.Max(0, maxLength);
+        if (length > 0 && char.IsHighSurrogate(text[length - 1]))
+        {
+            length--;
+        }
+
+        return text[..length];
+    }
+
+    private readonly record struct OperationLogGroup(CaseOperationLog Log, int Count);
 }

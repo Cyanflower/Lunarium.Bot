@@ -660,6 +660,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             LastUpdatedAt = now,
             TriggeredRules = [ModerationRuleKind.ManualAntiEvasion],
             TriggerSummary = reason.Trim(),
+            TriggerSummaries =
+            [
+                new RuleTriggerSummary { Rule = ModerationRuleKind.ManualAntiEvasion, Summary = reason.Trim() },
+            ],
             InvolvedThreadIds = involvedThreadIds.Distinct().ToList(),
             ReviewChannelId = guildConfig.ReviewChannelId,
             AuditLogChannelId = guildConfig.AuditLogChannelId,
@@ -939,6 +943,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     LastUpdatedAt = now,
                     TriggeredRules = trigger.MatchedRules.ToList(),
                     TriggerSummary = trigger.Summary,
+                    TriggerSummaries = CreateTriggerSummaries(trigger.MatchedRules, trigger.Summary),
                     InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
                     EvidenceSnapshots = snapshots,
                     Triage = outcome.Snapshot,
@@ -986,6 +991,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 LastUpdatedAt = now,
                 TriggeredRules = trigger.MatchedRules.ToList(),
                 TriggerSummary = trigger.Summary,
+                TriggerSummaries = CreateTriggerSummaries(trigger.MatchedRules, trigger.Summary),
                 InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
                 EvidenceSnapshots = snapshots,
                 Triage = outcome.Snapshot,
@@ -1067,6 +1073,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 return;
             }
 
+            var mergeTime = DateTimeOffset.UtcNow;
             c.IsOpViolation = c.IsOpViolation || trigger.IsOpViolation;
             foreach (var rule in trigger.MatchedRules)
             {
@@ -1095,14 +1102,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 }
             }
 
-            c.TriggerSummary = MergeTriggerSummary(c.TriggerSummary, trigger.Summary);
-            c.OperationLogs.Add(new CaseOperationLog
-            {
-                Timestamp = DateTimeOffset.UtcNow,
-                ActorId = 0,
-                Action = "合并新触发证据",
-                Detail = $"新增 {addedCount} 条证据，涉事帖子累计 {c.InvolvedThreadIds.Count} 个",
-            });
+            MergeTriggerSummaryIntoCase(c, trigger);
+            AppendMergeEvidenceLog(c, mergeTime, addedCount);
         });
 
         if (updated is not null)
@@ -1230,22 +1231,69 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         return false;
     }
 
-    private static string MergeTriggerSummary(string existing, string incoming)
+    private static List<RuleTriggerSummary> CreateTriggerSummaries(
+        IReadOnlyList<ModerationRuleKind> rules,
+        string summary) =>
+        rules
+            .Distinct()
+            .Select(rule => new RuleTriggerSummary { Rule = rule, Summary = summary.Trim() })
+            .ToList();
+
+    private static void MergeTriggerSummaryIntoCase(ModerationCase modCase, DetectionTrigger trigger)
     {
-        var left = (existing ?? string.Empty).Trim();
-        var right = (incoming ?? string.Empty).Trim();
-        if (left.Length == 0)
+        var incoming = trigger.Summary.Trim();
+        foreach (var rule in trigger.MatchedRules.Distinct())
         {
-            return right;
+            var existing = modCase.TriggerSummaries.FirstOrDefault(s => s.Rule == rule);
+            if (existing is not null)
+            {
+                existing.Summary = incoming;
+            }
+            else
+            {
+                modCase.TriggerSummaries.Add(new RuleTriggerSummary { Rule = rule, Summary = incoming });
+            }
         }
 
-        if (right.Length == 0 || left.Contains(right, StringComparison.Ordinal))
+        var merged = string.Join(
+            "；",
+            modCase.TriggerSummaries
+                .Select(s => s.Summary.Trim())
+                .Where(s => s.Length > 0)
+                .Distinct(StringComparer.Ordinal));
+        if (merged.Length > 0)
         {
-            return left;
+            modCase.TriggerSummary = merged.Length <= 360 ? merged : merged[..360] + "…";
+        }
+    }
+
+    private static void AppendMergeEvidenceLog(ModerationCase modCase, DateTimeOffset now, int addedCount)
+    {
+        var detail = $"新增 {addedCount} 条证据，涉事帖子累计 {modCase.InvolvedThreadIds.Count} 个";
+        var last = modCase.OperationLogs.LastOrDefault();
+        if (last is not null
+            && last.ActorId == 0
+            && last.Action == "合并新触发证据"
+            && now - last.Timestamp <= TimeSpan.FromHours(1))
+        {
+            modCase.OperationLogs[^1] = new CaseOperationLog
+            {
+                Timestamp = now,
+                ActorId = 0,
+                Action = last.Action,
+                Detail = detail,
+                RepeatCount = Math.Max(1, last.RepeatCount) + 1,
+            };
+            return;
         }
 
-        var merged = $"{left}；{right}";
-        return merged.Length <= 360 ? merged : merged[..360] + "…";
+        modCase.OperationLogs.Add(new CaseOperationLog
+        {
+            Timestamp = now,
+            ActorId = 0,
+            Action = "合并新触发证据",
+            Detail = detail,
+        });
     }
 
     private static string BuildDefaultEffectiveReason(ModerationCase modCase)

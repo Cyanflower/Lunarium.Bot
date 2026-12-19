@@ -224,6 +224,7 @@ public sealed class LibraryIntegrationTests
                 .AddSingleton<ModerationWorkflowService>()
                 .AddSingleton<GhostBumpScanJob>()
                 .AddSingleton<CacheMaintenanceJob>()
+                .AddSingleton<ModerationCaseArchiveJob>()
                 .AddSingleton<LunariumScheduler>(provider =>
                     new LunariumScheduler(provider, logger.ToMicrosoftLogger("Scheduler")));
 
@@ -232,17 +233,20 @@ public sealed class LibraryIntegrationTests
             var cache = provider.GetRequiredService<ForumMessageCache>();
             var ghostJob = provider.GetRequiredService<GhostBumpScanJob>();
             var maintenanceJob = provider.GetRequiredService<CacheMaintenanceJob>();
+            var archiveJob = provider.GetRequiredService<ModerationCaseArchiveJob>();
 
-            // 1. 注册并启动 LunariumScheduler，核对两个定时任务信息
+            // 1. 注册并启动 LunariumScheduler，核对定时任务信息
             var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
             scheduler
                 .ScheduleInterval<GhostBumpScanJob>(intervalMinutes: 1, name: "幽灵顶帖巡检", timeZone: tz)
-                .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: tz);
+                .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: tz)
+                .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 30, name: "历史单据归档", timeZone: tz);
             scheduler.Start();
 
             var jobsInfo = scheduler.GetAllJobsInfo();
             Assert.Contains("幽灵顶帖巡检", jobsInfo);
             Assert.Contains("消息缓存维护", jobsInfo);
+            Assert.Contains("历史单据归档", jobsInfo);
 
             // 2. 注入一条超过 25h 的过期消息 + 两条已到期的幽灵顶帖候选，验证两个 Job 执行逻辑
             var now = DateTimeOffset.UtcNow;
