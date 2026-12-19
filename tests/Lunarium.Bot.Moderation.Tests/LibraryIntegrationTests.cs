@@ -55,11 +55,13 @@ public sealed class LibraryIntegrationTests
                 GetContext(bot.ForContext("Triage.ModerationTriageService")),
                 GetContext(bot.ForContext("Enforcement.EnforcementExecutor")),
                 GetContext(bot.ForContext("Enforcement.ModerationCaseStore")),
+                GetContext(bot.ForContext("Enforcement.ModerationCaseLocalData")),
                 GetContext(bot.ForContext("Enforcement.ViolationLedgerService")),
                 GetContext(bot.ForContext("Enforcement.DiscordEnforcementGateway")),
                 GetContext(bot.ForContext("Enforcement.LocalArchiveRpcClient")),
                 GetContext(bot.ForContext("Jobs.GhostBumpScanJob")),
                 GetContext(bot.ForContext("Jobs.CacheMaintenanceJob")),
+                GetContext(bot.ForContext("Jobs.ModerationCaseArchiveJob")),
             };
 
             var allAuditIncludes = LogConfigurator.AuditOnlyPrefixes
@@ -207,8 +209,7 @@ public sealed class LibraryIntegrationTests
                     $"SchedMsg-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir))
                 .AddSingleton(new DocumentStore<ViolationLedgerDocument>(
                     $"SchedLedger-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.ViolationLedgerDocument, _ => { }, true, dir))
-                .AddSingleton(new DocumentStore<ModerationCaseDocument>(
-                    $"SchedCase-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.ModerationCaseDocument, _ => { }, true, dir))
+                .AddSingleton(new ModerationCaseLocalData(logger, Path.Combine(dir, $"SchedCases-{Guid.NewGuid():N}")))
                 .AddSingleton<ForumMessageCache>()
                 .AddSingleton<RuleDetectionEngine>()
                 .AddSingleton<IGhostDeleteAuditor>(new SelfDeleteAuditor())

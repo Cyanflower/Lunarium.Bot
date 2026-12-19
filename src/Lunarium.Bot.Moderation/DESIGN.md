@@ -339,9 +339,24 @@ public sealed class RuleThresholds : IValidatableObject
 
 ### 3.5 单据模型、卡片状态流转与操作日志（参考 `Lunarium.Bot.Ticket`）
 
-#### 3.5.1 持久化单据 `ModerationCase`（`DocumentStore<ModerationCaseDocument>`）
+#### 3.5.1 持久化单据 `ModerationCase`（每单据独立 JSON 文件）
 
-单号格式 `Mod-00001`（全局递增，参考 `Ticket-00001`）：
+单号格式 `Mod-00001`（全局递增，参考 `Ticket-00001`）。
+
+存储布局（参考 `TicketLocalData`）：
+
+```text
+storage/ModerationCases/
+├── CaseId.json                 # KeyValueStore 发号器（启动时与磁盘最大编号对账）
+├── cases/mod-00001.json        # 活跃单据（启动加载到内存）
+└── archive/mod-00001.json      # 归档单据（按需读取）
+```
+
+- 每张单据独立文件，更新只原子重写该单据（`.tmp` + `File.Move`），不重写全量单据；
+- 单个文件损坏只跳过该单据，不阻断其余单据加载；
+- 活跃单据常驻内存；终态单据（`Executed` / `DismissedByAi` / `DismissedByStaff` / `Revoked`）超过 7 天后由 `ModerationCaseArchiveJob` 移入归档目录；
+- 归档单据仍可按 CaseId 按需读取，必要时可原子更新；归档 AI 放行单据被捞回转 `PendingReview` 时会移回活跃目录；
+- 离线分析/评测使用的 `ModerationCases.json`（`ModerationCaseDocument`）仅是快照格式，不参与运行时读写。
 
 ```csharp
 public enum ModerationCaseStatus
@@ -522,7 +537,8 @@ src/
     │   └── RuleDetectionEngine.cs          # 4 条规则 + 防抖/Pending 合并
     ├── Jobs/
     │   ├── CacheMaintenanceJob.cs          # Lunarium.Scheduler：每 10 分钟清理滑窗缓存
-    │   └── GhostBumpScanJob.cs             # Lunarium.Scheduler：每 1 分钟扫描到期幽灵观察
+    │   ├── GhostBumpScanJob.cs             # Lunarium.Scheduler：每 1 分钟扫描到期幽灵观察
+    │   └── ModerationCaseArchiveJob.cs     # Lunarium.Scheduler：每小时归档超 7 天终态单据
     ├── Triage/
     │   ├── ModerationTriagePrompts.cs      # 恒定系统指令（含规则全文）
     │   ├── ModerationTriageTools.cs        # 4 个纯缓存只读工具
@@ -535,7 +551,8 @@ src/
     │   ├── ArchiveRpcClient.cs             # 封装 LocalHttpClient + RpcConfig.Remote["Archive"]
     │   ├── DiscordEnforcementGateway.cs    # Discord REST 提醒/禁言/公示隔离接口与实现
     │   ├── ViolationLedgerService.cs       # 违规账本 + 7 天清零纯函数重算
-    │   ├── ModerationCaseStore.cs          # 持久化单据仓库 + 单据级互斥锁
+    │   ├── ModerationCaseLocalData.cs      # 单据独立 JSON 文件读写 + 活跃/归档移动
+    │   ├── ModerationCaseStore.cs          # 单据仓库内存索引 + 发号器 + 单据级互斥锁
     │   └── EnforcementExecutor.cs          # 幂等步骤执行器 + 断点重试 + 脱敏公示
     ├── Component/
     │   ├── ModerationCardBuilder.cs        # 审批卡 / AI 放行灰卡 / 终态卡 / 完整证据 / 脱敏公示卡
@@ -555,7 +572,7 @@ src/
 - 全项目禁止 `.ConfigureAwait(false)`；
 - 日志异常始终作为第一个参数且必须带定位键（`GuildId` / `CaseId` / `UserId` / `ThreadId`）；
 - 所有 Discord REST 调用一律走 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig`；
-- 所有持久化落盘（`DocumentStore<T>`）遵守「锁内构文档 + `Set`、锁外 `FlushAsync`」；
+- `DocumentStore<T>` 持久化（消息滑窗/违规账本）遵守「锁内构文档 + `Set`、锁外 `FlushAsync`」；单据仓库使用每单据独立文件 + 临时文件原子改名；
 - 所有组件/模态交互均标注 `ignoreGroupNames: true` 并做 `RuleEngine` 二次鉴权；
 - `appsettings.json` 不入库，仅维护 `appsettings.template.json`；
 - 优雅停机顺序：停止接收 Gateway 事件 → 排空 Triage / Enforcement 在途任务 → 刷新持久化（CaseStore / Ledger / MessageCache / GhostTracker）→ 停止 Discord 客户端 → 释放私有 DI 容器。

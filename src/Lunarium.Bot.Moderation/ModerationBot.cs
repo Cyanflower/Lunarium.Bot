@@ -121,17 +121,13 @@ public sealed class ModerationBotService : IHostedService
                 typeInfo: ModerationJsonContext.Relaxed.ViolationLedgerDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "违规账本持久化失败"),
                 allowCorruptRebuild: true))
-            .AddSingleton(provider => new DocumentStore<ModerationCaseDocument>(
-                documentName: "ModerationCases",
-                typeInfo: ModerationJsonContext.Relaxed.ModerationCaseDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "风控单据仓库持久化失败"),
-                allowCorruptRebuild: true))
             // ==== 检测、预审、执行与工作流 ====
             .AddSingleton<ForumMessageCache>()
             .AddSingleton<RuleDetectionEngine>()
             .AddSingleton<IGhostDeleteAuditor, DiscordAuditLogDeleteAuditor>()
             .AddSingleton<GhostBumpTracker>()
             .AddSingleton<ViolationLedgerService>()
+            .AddSingleton<ModerationCaseLocalData>()
             .AddSingleton<ModerationCaseStore>()
             .AddSingleton<IArchiveRpcClient, LocalArchiveRpcClient>()
             .AddSingleton<DiscordEnforcementGateway>()
@@ -142,6 +138,7 @@ public sealed class ModerationBotService : IHostedService
             // ==== 定时调度任务（Lunarium.Scheduler） ====
             .AddSingleton<GhostBumpScanJob>()
             .AddSingleton<CacheMaintenanceJob>()
+            .AddSingleton<ModerationCaseArchiveJob>()
             .AddSingleton<LunariumScheduler>(provider =>
                 new LunariumScheduler(provider, logger.ToMicrosoftLogger("Scheduler")))
             .BuildServiceProvider();
@@ -214,7 +211,8 @@ public sealed class ModerationBotService : IHostedService
                 var timeZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
                 _scheduler
                     .ScheduleInterval<GhostBumpScanJob>(intervalMinutes: 1, name: "幽灵顶帖巡检", timeZone: timeZone)
-                    .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: timeZone);
+                    .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: timeZone)
+                    .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 60, name: "历史单据归档", timeZone: timeZone);
                 _scheduler.Start();
                 _logger.Info("定时任务调度器已启动:\n{Jobs}", _scheduler.GetAllJobsInfo());
 

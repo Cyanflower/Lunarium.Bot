@@ -497,21 +497,22 @@ public sealed class WorkflowStateMachineTests
         var configLoader = new ConfigLoader<ModerationConfig>(logger, cfgPath);
         var msgStore = new DocumentStore<MessageWindowDocument>("WfMsg", ModerationJsonContext.Relaxed.MessageWindowDocument, ex => logger.Error(ex, "err"), true, dir);
         var ledgerStore = new DocumentStore<ViolationLedgerDocument>("WfLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "err"), true, dir);
-        var caseStoreDoc = new DocumentStore<ModerationCaseDocument>("WfCase", ModerationJsonContext.Relaxed.ModerationCaseDocument, ex => logger.Error(ex, "err"), true, dir);
 
         var cache = new ForumMessageCache(logger, msgStore);
         var ruleEngine = new RuleDetectionEngine(cache);
         var auditor = new NoOpAuditor();
         var ghostTracker = new GhostBumpTracker(logger, cache, ruleEngine, auditor);
         var ledger = new ViolationLedgerService(logger, ledgerStore);
-        var caseStore = new ModerationCaseStore(logger, caseStoreDoc);
+        var caseStore = new ModerationCaseStore(
+            logger,
+            new ModerationCaseLocalData(logger, Path.Combine(dir, "ModerationCases")));
         var rpc = new CountingArchiveRpc();
         var gateway = new RecordingDiscordGateway();
         var triage = new ModerationTriageService(logger, configLoader, new StubAiRunner(aiHandler), cache, ledger);
         var executor = new EnforcementExecutor(logger, caseStore, ledger, rpc, gateway);
         var workflow = new ModerationWorkflowService(logger, configLoader, cache, ruleEngine, ghostTracker, triage, ledger, caseStore, executor, gateway);
 
-        return new WorkflowHarness(logger, configLoader, auditor, msgStore, ledgerStore, caseStoreDoc, cache, ghostTracker, ledger, caseStore, rpc, gateway, workflow);
+        return new WorkflowHarness(logger, configLoader, auditor, msgStore, ledgerStore, cache, ghostTracker, ledger, caseStore, rpc, gateway, workflow);
     }
 
     private static string CreateTempDir()
@@ -637,7 +638,6 @@ public sealed class WorkflowStateMachineTests
         NoOpAuditor auditor,
         DocumentStore<MessageWindowDocument> msgStore,
         DocumentStore<ViolationLedgerDocument> ledgerStore,
-        DocumentStore<ModerationCaseDocument> caseStoreDoc,
         ForumMessageCache cache,
         GhostBumpTracker ghostTracker,
         ViolationLedgerService ledger,
@@ -664,7 +664,6 @@ public sealed class WorkflowStateMachineTests
             await CaseStore.DisposeAsync();
             await msgStore.DisposeAsync();
             await ledgerStore.DisposeAsync();
-            await caseStoreDoc.DisposeAsync();
             if (logger is IAsyncDisposable disposable)
             {
                 await disposable.DisposeAsync();

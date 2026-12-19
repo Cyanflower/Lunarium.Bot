@@ -740,7 +740,14 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             timeoutNote = unmuted ? "已同步解除 Discord 禁言" : $"解除禁言失败: {unmuteErr}";
         }
 
-        var linkedCase = _caseStore.FindCaseByLedgerRecordId(guildId, recordId);
+        var linkedCase = record.CaseId is { } linkedCaseId
+            ? _caseStore.GetCase(linkedCaseId)
+            : _caseStore.FindCaseByLedgerRecordId(guildId, recordId);
+        if (linkedCase is not null && linkedCase.GuildId != guildId)
+        {
+            linkedCase = null;
+        }
+
         if (linkedCase is not null)
         {
             using var caseLock = await _caseStore.AcquireCaseLockAsync(linkedCase.CaseId, cancellationToken);

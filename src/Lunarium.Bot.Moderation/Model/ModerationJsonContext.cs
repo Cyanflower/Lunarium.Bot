@@ -14,6 +14,7 @@ namespace Lunarium.Bot.Moderation.Model;
 [JsonSerializable(typeof(MessageWindowDocument))]
 [JsonSerializable(typeof(ViolationLedgerDocument))]
 [JsonSerializable(typeof(ModerationCaseDocument))]
+[JsonSerializable(typeof(ModerationCase))]
 [JsonSerializable(typeof(TriageVerdict))]
 [JsonSerializable(typeof(GetThreadContextArgs))]
 [JsonSerializable(typeof(GetThreadContextResult))]
@@ -29,6 +30,15 @@ internal sealed partial class ModerationJsonContext : JsonSerializerContext
     {
         PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    });
+
+    /// <summary>单张单据独立文件序列化：缩进 + 中文不转义，便于直接打开排查。</summary>
+    public static readonly ModerationJsonContext CaseFile = new(new JsonSerializerOptions
+    {
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     });
 }

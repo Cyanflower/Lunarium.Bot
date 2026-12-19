@@ -275,6 +275,7 @@ public sealed class ModerationCase
     };
 }
 
+/// <summary>离线分析/快照导出使用的单据集合格式；运行时存储为每张单据独立 JSON 文件。</summary>
 public sealed class ModerationCaseDocument
 {
     public int SchemaVersion { get; set; } = 1;

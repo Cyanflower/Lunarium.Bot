@@ -7,24 +7,36 @@ namespace Lunarium.Bot.Moderation.Enforcement;
 
 /// <summary>
 /// 持久化风控单据仓库 + 单据级异步互斥锁（防双管理员并发点按钮重入执行）。
+/// <para>
+/// 活跃单据常驻内存；修改只原子重写单张文件；终态单据超过保留期后移动到归档目录，归档单据按需读取。</para>
 /// </summary>
 public sealed class ModerationCaseStore : IAsyncDisposable
 {
+    private const string CaseIdCounterKey = "LastCaseId";
+
     private readonly ILogger _logger;
     private readonly ILogger _audit;
-    private readonly DocumentStore<ModerationCaseDocument> _store;
+    private readonly ModerationCaseLocalData _localData;
+    private readonly KeyValueStore _idStore;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly object _gate = new();
     private readonly Dictionary<int, ModerationCase> _cases = new();
     private readonly ConcurrentDictionary<int, SemaphoreSlim> _caseLocks = new();
-    private int _nextCaseId = 1;
+    private int _lastCaseId;
+    private int _disposed;
 
     public ModerationCaseStore(
         ILogger logger,
-        DocumentStore<ModerationCaseDocument> store)
+        ModerationCaseLocalData localData)
     {
         _logger = logger.ForContext("Enforcement.ModerationCaseStore");
         _audit = logger.ForContext("Audit.ModerationCaseStore");
-        _store = store;
+        _localData = localData;
+        _idStore = new KeyValueStore(
+            cacheNamespace: "CaseId",
+            logError: ex => _logger.Error(ex, "风控单据发号器存储失败"),
+            allowCorruptRebuild: false,
+            storageDirectory: localData.RootDirectory);
 
         LoadFromStore();
     }
@@ -40,28 +52,46 @@ public sealed class ModerationCaseStore : IAsyncDisposable
     /// <summary>创建新单据并立即落盘。</summary>
     public async Task<ModerationCase> CreateCaseAsync(Func<int, ModerationCase> factory)
     {
-        ModerationCase created;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        lock (_gate)
+        await _writeGate.WaitAsync();
+        try
         {
-            var id = _nextCaseId++;
-            created = factory(id);
-            _cases[id] = created;
-            SaveLocked();
-            created = created.Clone();
-        }
+            var id = _lastCaseId + 1;
+            var created = factory(id);
 
-        await _store.FlushAsync();
-        return created;
+            // 先持久化发号器：即使随后文件写入失败或进程崩溃，也宁可跳号也不能复用旧号。
+            _idStore.Set<int>(CaseIdCounterKey, id);
+            await _idStore.FlushAsync();
+            _lastCaseId = id;
+
+            _localData.Save(created);
+
+            lock (_gate)
+            {
+                _cases[id] = created;
+            }
+
+            return created.Clone();
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
-    /// <summary>查询单据快照。</summary>
+    /// <summary>查询单据快照（先查活跃内存，再按需读取归档文件）。</summary>
     public ModerationCase? GetCase(int caseId)
     {
         lock (_gate)
         {
-            return _cases.TryGetValue(caseId, out var existing) ? existing.Clone() : null;
+            if (_cases.TryGetValue(caseId, out var active))
+            {
+                return active.Clone();
+            }
         }
+
+        return _localData.Load(caseId)?.Clone();
     }
 
     /// <summary>查找同服同用户当前仍处于 <see cref="ModerationCaseStatus.PendingReview"/> 的待审单。</summary>
@@ -80,7 +110,7 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         }
     }
 
-    /// <summary>按账本记录 ID 反查关联的风控单据（供 /风控 撤销 刷新原卡片用）。</summary>
+    /// <summary>按账本记录 ID 反查当前活跃的风控单据（供 /风控 撤销 刷新原卡片用）。</summary>
     public ModerationCase? FindCaseByLedgerRecordId(ulong guildId, int recordId)
     {
         lock (_gate)
@@ -96,94 +126,184 @@ public sealed class ModerationCaseStore : IAsyncDisposable
     /// <summary>原子修改单据并落盘，返回修改后的快照。</summary>
     public async Task<ModerationCase?> UpdateCaseAsync(int caseId, Action<ModerationCase> mutate)
     {
-        ModerationCase? snapshot;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        lock (_gate)
+        await _writeGate.WaitAsync();
+        try
         {
-            if (!_cases.TryGetValue(caseId, out var existing))
+            ModerationCase? snapshot;
+            bool wasActive;
+
+            lock (_gate)
             {
-                return null;
+                wasActive = _cases.TryGetValue(caseId, out var active);
+                snapshot = active?.Clone();
             }
 
-            mutate(existing);
-            existing.LastUpdatedAt = DateTimeOffset.UtcNow;
-            SaveLocked();
-            snapshot = existing.Clone();
-        }
+            if (snapshot is null)
+            {
+                wasActive = _localData.ExistsActive(caseId);
+                snapshot = _localData.Load(caseId);
+                if (snapshot is null)
+                {
+                    return null;
+                }
+            }
 
-        await _store.FlushAsync();
-        return snapshot;
+            mutate(snapshot);
+            snapshot.LastUpdatedAt = DateTimeOffset.UtcNow;
+
+            if (!IsTerminalStatus(snapshot.Status) && !wasActive)
+            {
+                // 归档单据被捞回/重新进入处理流程：移回活跃目录并重新纳入内存索引。
+                _localData.MoveToActive(caseId);
+                wasActive = true;
+            }
+
+            _localData.Save(snapshot);
+
+            if (wasActive)
+            {
+                lock (_gate)
+                {
+                    _cases[caseId] = snapshot;
+                }
+            }
+
+            return snapshot.Clone();
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <summary>把超过保留期的活跃终态单据移动到归档目录，返回成功归档数量。</summary>
+    public async Task<int> ArchiveTerminalCasesAsync(DateTimeOffset now, TimeSpan retention)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await _writeGate.WaitAsync();
+        try
+        {
+            var cutoff = now - retention;
+            List<ModerationCase> candidates;
+            lock (_gate)
+            {
+                candidates = _cases.Values
+                    .Where(c => IsTerminalStatus(c.Status) && c.LastUpdatedAt <= cutoff)
+                    .ToList();
+            }
+
+            var archived = 0;
+            foreach (var candidate in candidates)
+            {
+                try
+                {
+                    // 确保活跃目录中的文件是最新终态，再同盘移动到归档目录。
+                    _localData.Save(candidate);
+                    _localData.MoveToArchive(candidate.CaseId);
+                    lock (_gate)
+                    {
+                        _cases.Remove(candidate.CaseId);
+                    }
+
+                    archived++;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "归档风控单据失败: Case={Case}", candidate.CaseId);
+                }
+            }
+
+            return archived;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
-            await _store.FlushAsync();
+            await _idStore.FlushAsync();
+            await _idStore.DisposeAsync();
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "退出时刷新风控单据仓库失败");
+            _logger.Error(ex, "退出时刷新风控单据发号器失败");
+        }
+        finally
+        {
+            _writeGate.Dispose();
         }
     }
+
+    private static bool IsTerminalStatus(ModerationCaseStatus status) =>
+        status is ModerationCaseStatus.Executed
+            or ModerationCaseStatus.DismissedByAi
+            or ModerationCaseStatus.DismissedByStaff
+            or ModerationCaseStatus.Revoked;
 
     private void LoadFromStore()
     {
-        var doc = _store.Read();
+        var activeCases = _localData.LoadAllActive();
         var maxId = 0;
 
-        lock (_gate)
+        foreach (var item in activeCases)
         {
-            foreach (var item in doc.Cases ?? [])
+            // 若上次进程在 Executing 中途崩掉，恢复为 PartialFailed，允许管理员通过「重试失败步骤」安全续跑。
+            if (item.Status == ModerationCaseStatus.Executing)
             {
-                // 若上次进程在 Executing 中途崩掉，恢复为 PartialFailed，允许管理员通过「重试失败步骤」安全续跑。
-                if (item.Status == ModerationCaseStatus.Executing)
+                item.Status = ModerationCaseStatus.PartialFailed;
+                item.OperationLogs.Add(new CaseOperationLog
                 {
-                    item.Status = ModerationCaseStatus.PartialFailed;
-                    item.OperationLogs.Add(new CaseOperationLog
-                    {
-                        Timestamp = DateTimeOffset.UtcNow,
-                        ActorId = 0,
-                        Action = "重启恢复",
-                        Detail = "上次执行中断，已置为部分失败，可点击「重试失败步骤」继续完成",
-                    });
-                    _audit.Warning(
-                        "单据重启恢复: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Transition=Executing->PartialFailed",
-                        item, item.GuildId, item.TargetUserId);
+                    Timestamp = DateTimeOffset.UtcNow,
+                    ActorId = 0,
+                    Action = "重启恢复",
+                    Detail = "上次执行中断，已置为部分失败，可点击「重试失败步骤」继续完成",
+                });
+
+                try
+                {
+                    _localData.Save(item);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "持久化重启恢复后的单据失败: Case={Case}", item.CaseId);
                 }
 
-                _cases[item.CaseId] = item;
-                if (item.CaseId > maxId)
-                {
-                    maxId = item.CaseId;
-                }
+                _audit.Warning(
+                    "单据重启恢复: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Transition=Executing->PartialFailed",
+                    item, item.GuildId, item.TargetUserId);
             }
 
-            _nextCaseId = Math.Max(doc.NextCaseId, maxId + 1);
-        }
-
-        _logger.Info("风控单据仓库已加载: {Count} 条单据, NextCaseId={NextId}", _cases.Count, _nextCaseId);
-    }
-
-    private void SaveLocked()
-    {
-        try
-        {
-            var document = new ModerationCaseDocument
+            lock (_gate)
             {
-                NextCaseId = _nextCaseId,
-                Cases = _cases.Values
-                    .OrderBy(c => c.CaseId)
-                    .Select(c => c.Clone())
-                    .ToList(),
-            };
+                _cases[item.CaseId] = item;
+            }
 
-            _store.Set(document);
+            if (item.CaseId > maxId)
+            {
+                maxId = item.CaseId;
+            }
         }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "序列化风控单据仓库失败");
-        }
+
+        // 扫描活跃 + 归档最大编号，防止发号器防抖落盘丢最后一次自增导致编号复用。
+        var diskMaxId = Math.Max(maxId, _localData.GetMaxCaseId());
+        var storedLastId = _idStore.Get<int>(CaseIdCounterKey, 0);
+        _lastCaseId = Math.Max(storedLastId, diskMaxId);
+        _idStore.Set<int>(CaseIdCounterKey, _lastCaseId);
+        _idStore.FlushAsync().GetAwaiter().GetResult();
+
+        _logger.Info("风控单据仓库已加载: 活跃 {Count} 条单据, LastCaseId={LastId}", _cases.Count, _lastCaseId);
     }
 
     private sealed class LockReleaser(SemaphoreSlim gate) : IDisposable

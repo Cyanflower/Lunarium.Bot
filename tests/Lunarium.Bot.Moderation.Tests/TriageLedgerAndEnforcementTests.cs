@@ -794,8 +794,7 @@ public sealed class TriageLedgerAndEnforcementTests
             using var rpcClient = new LocalArchiveRpcClient(logger, new Uri($"http://127.0.0.1:{port}/"), token);
             var gateway = new StubDiscordGateway();
 
-            await using var caseStoreDoc = CreateCaseStoreDoc(logger, dir);
-            await using var caseStore = new ModerationCaseStore(logger, caseStoreDoc);
+            await using var caseStore = CreateCaseStore(logger, dir);
             await using var ledgerDoc = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerDoc);
 
@@ -877,8 +876,7 @@ public sealed class TriageLedgerAndEnforcementTests
 
             // ── 场景 A：禁言失败不提前记账不发公示 -> 重试成功后补写账本；公示失败重试不重跑禁言/账本 ──
             var gateway = new StubDiscordGateway { TimeoutShouldSucceed = false, PublicityShouldSucceed = false };
-            await using (var caseDoc = CreateCaseStoreDoc(logger, dir))
-            await using (var caseStore = new ModerationCaseStore(logger, caseDoc))
+            await using (var caseStore = CreateCaseStore(logger, dir))
             await using (var ledgerDoc = CreateLedgerStore(logger, dir))
             await using (var ledger = new ViolationLedgerService(logger, ledgerDoc))
             {
@@ -938,8 +936,7 @@ public sealed class TriageLedgerAndEnforcementTests
             }
 
             // 重新加载 CaseStore 验证崩溃恢复 + MarkManuallyResolvedAsync
-            await using var caseDocReloaded = CreateCaseStoreDoc(logger, dir);
-            await using var caseStoreReloaded = new ModerationCaseStore(logger, caseDocReloaded);
+            await using var caseStoreReloaded = CreateCaseStore(logger, dir);
             await using var ledgerDocReloaded = CreateLedgerStore(logger, dir);
             await using var ledgerReloaded = new ViolationLedgerService(logger, ledgerDocReloaded);
 
@@ -972,8 +969,7 @@ public sealed class TriageLedgerAndEnforcementTests
             var gateway = new StubDiscordGateway { DmShouldSucceed = false };
             var rpcStub = new StubArchiveRpcClient();
 
-            await using var caseDoc = CreateCaseStoreDoc(logger, dir);
-            await using var caseStore = new ModerationCaseStore(logger, caseDoc);
+            await using var caseStore = CreateCaseStore(logger, dir);
             await using var ledgerDoc = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerDoc);
 
@@ -1016,8 +1012,7 @@ public sealed class TriageLedgerAndEnforcementTests
             var gateway = new StubDiscordGateway { TimeoutShouldSucceed = false };
             var rpcStub = new StubArchiveRpcClient();
 
-            await using var caseDoc = CreateCaseStoreDoc(logger, dir);
-            await using var caseStore = new ModerationCaseStore(logger, caseDoc);
+            await using var caseStore = CreateCaseStore(logger, dir);
             await using var ledgerDoc = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerDoc);
 
@@ -1079,8 +1074,7 @@ public sealed class TriageLedgerAndEnforcementTests
             var gateway = new StubDiscordGateway();
             var rpcStub = new StubArchiveRpcClient();
 
-            await using var caseDoc = CreateCaseStoreDoc(logger, dir);
-            await using var caseStore = new ModerationCaseStore(logger, caseDoc);
+            await using var caseStore = CreateCaseStore(logger, dir);
             await using var ledgerDoc = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerDoc);
 
@@ -1215,8 +1209,8 @@ public sealed class TriageLedgerAndEnforcementTests
     private static DocumentStore<ViolationLedgerDocument> CreateLedgerStore(ILogger logger, string dir) => new(
         "ViolationLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "err"), true, dir);
 
-    private static DocumentStore<ModerationCaseDocument> CreateCaseStoreDoc(ILogger logger, string dir) => new(
-        "ModerationCases", ModerationJsonContext.Relaxed.ModerationCaseDocument, ex => logger.Error(ex, "err"), true, dir);
+    private static ModerationCaseStore CreateCaseStore(ILogger logger, string dir) =>
+        new(logger, new ModerationCaseLocalData(logger, Path.Combine(dir, "ModerationCases")));
 
     private static ILogger CreateLogger() => new LoggerBuilder().SetLoggerName($"ModP3-{Guid.NewGuid():N}").Build();
 
