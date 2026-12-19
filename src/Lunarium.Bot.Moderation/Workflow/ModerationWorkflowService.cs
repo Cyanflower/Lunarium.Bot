@@ -954,8 +954,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                         {
                             Timestamp = now,
                             ActorId = 0,
-                            Action = "AI 预审放行",
-                            Detail = outcome.Snapshot.Summary,
+                            Action = "AI 预审无需人工审批",
+                            Detail = TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160),
                         },
                     ],
                 });
@@ -971,7 +971,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 }
 
                 _audit.Info(
-                    "AI 预审自动放行: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Rules={Rules}, Confidence={Confidence}",
+                    "AI 预审判定无需人工审批并自动留档: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Rules={Rules}, Confidence={Confidence}",
                     dismissedCase, trigger.GuildId, trigger.UserId, string.Join(',', trigger.MatchedRules), outcome.Snapshot.Confidence);
 
                 return true;
@@ -1005,7 +1005,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                         Timestamp = now,
                         ActorId = 0,
                         Action = outcome.Snapshot.AiFallback ? "规则触发（AI 降级转审）" : "AI 预审上报",
-                        Detail = outcome.Snapshot.Summary,
+                        Detail = TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160),
                     },
                 ],
             });
@@ -1300,8 +1300,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     {
         if (modCase.Triage is { AiFallback: false } triage && !string.IsNullOrWhiteSpace(triage.Summary))
         {
-            var summary = triage.Summary.Trim();
-            return summary.Length <= 200 ? summary : summary[..200];
+            var summary = TriageTextSanitizer.ToPlainText(triage.Summary, 200);
+            if (summary.Length > 0)
+            {
+                return summary;
+            }
         }
 
         var fallback = modCase.TriggerSummary.Trim();

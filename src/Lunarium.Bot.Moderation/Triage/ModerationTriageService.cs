@@ -120,10 +120,12 @@ public sealed class ModerationTriageService
             {
                 Decision = verdict.Decision,
                 Confidence = verdict.Confidence,
-                Summary = string.IsNullOrWhiteSpace(verdict.Summary) ? trigger.Summary : verdict.Summary.Trim(),
+                Summary = string.IsNullOrWhiteSpace(verdict.Summary)
+                    ? TriageTextSanitizer.NormalizeSummary(trigger.Summary)
+                    : TriageTextSanitizer.NormalizeSummary(verdict.Summary),
                 AntiEvasionSuspected = verdict.AntiEvasionSuspected,
                 AntiEvasionNote = verdict.AntiEvasionSuspected && !string.IsNullOrWhiteSpace(verdict.AntiEvasionNote)
-                    ? verdict.AntiEvasionNote.Trim()
+                    ? TriageTextSanitizer.ToPlainText(verdict.AntiEvasionNote, TriageTextSanitizer.AntiEvasionNoteMaxLength)
                     : null,
                 AiFallback = false,
                 EscalatedDueToLowConfidence = escalatedByLowConfidence,

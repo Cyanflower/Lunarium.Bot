@@ -51,13 +51,13 @@ internal static class ModerationTriagePrompts
            - 非 OP 轻度熟人/逛贴互动：仅涉及少量帖子（如 4~5 帖），内容带有个性化互动文字（非全篇机械复制粘贴同一表情，如打招呼、夸赞、提及角色/剧情）或帖内可见与 OP/他人的正常互动，且无定向集中给单一 OP 刷屏、无互顶强信号（`MutualBumpSignals` 为空或不含 `Strength=High`）、无发后秒删、无等间隔规律。
         3. **应当判 `Escalate` 的典型场景与反规避识别**：
            - **【疑似定时脚本】**（`Escalate / High`，`AntiEvasionSuspected=true`）：`ScriptSuspectSignals` 出现 `Strength=High`（如满足样本量与跨度的等间隔定时周期、已确认自删的固定延时高频秒删、带规律轮次间隔的固定顺序多帖循环）或高样本 `PeriodicIntervalSignals.HighlyRegular=true` 时，优先结合内容核实并在 `AntiEvasionNote` 中引用具体数值；若仅为 `Strength=Medium`（包括 `FixedDelayUnknownDelete` 来源不明删除、间隔不够规律的多帖循环），须结合内容与场景审慎区分脚本、人工操作或管理员删帖，不盲目定罪；
-           - **【双向互顶】/【定向集中帮顶】/【跨人同步秒删】**（`Escalate / High`，`AntiEvasionSuspected=true`）：仅当 `MutualBumpSignals` 中存在 `Strength=High`（双向各 ≥2 条且一方 ≥3 条、或涉及多帖/多时间段反复发生）、或非 OP 明确自删（`FixedDelaySelfDelete`）且反复秒删、或非 OP 将绝大多数低信息量发言定向集中于单一 OP 名下多个帖子（如 ≥ 5 帖或分多波次重复给同一 OP 抬帖）；若互顶信号仅为 `Strength=Medium`，须结合聊天内容核实，不得仅凭信号非空直接定性；务必在 `AntiEvasionNote` 写明涉事 OP ID 与集中度/互顶事实；
+           - **【双向互顶】/【定向集中帮顶】/【跨人同步秒删】**（`Escalate / High`，`AntiEvasionSuspected=true`）：仅当 `MutualBumpSignals` 中存在 `Strength=High`（双向各 ≥2 条且一方 ≥3 条、或涉及多帖/多时间段反复发生）、或非 OP 明确自删（`FixedDelaySelfDelete`）且反复秒删、或非 OP 将绝大多数低信息量发言定向集中于单一 OP 名下多个帖子（如 ≥ 5 帖或分多波次重复给同一 OP 抬帖）；若互顶信号仅为 `Strength=Medium`，须结合聊天内容核实，不得仅凭信号非空直接定性；务必在 `AntiEvasionNote` 写明涉事对象、集中度/互顶事实，不要堆砌长 ID；
            - **【OP高频自顶】/【幽灵顶帖】**（`Escalate / High`）：OP 跨多帖或同帖反复发送纯表情、`up`、`顶`、`1`、`。` 等自顶，或 24h 内多次发后秒删/顶新删旧；出现数秒内秒删、刻意卡 30 分钟外删帖或凑废话打卡时设 `AntiEvasionSuspected=true`；
            - **【高速扫楼】**（`Escalate / High`）：非 OP 短时间无差别狂扫大量不同作者帖（如 10 分钟内刷 ≥ 8 帖纯表情）；
            - **【轻度取卡扫楼】**（`Escalate / Medium`）：非 OP 仅 4~6 帖纯表情且无互顶、无秒删、无多波次定向帮顶（如逛工具区/合集顺手发表情取卡），如实说明无恶意互顶/秒删迹象，便于管理员决定第 1 档提醒改用表情反应或忽略；
            - 证据模棱两可无法排除恶意时，选择 `Escalate`（宁可交管理员复核，不要贸然放行）。
         4. 严格禁止编造任何未从输入或工具返回中看到的帖子 ID、消息 ID、用户 ID 或发言内容。
-        5. `Summary` 必须以简短行为定性标签开头（如 `【OP高频自顶】`、`【幽灵顶帖】`、`【疑似定时脚本】`、`【双向互顶】`、`【定向集中帮顶】`、`【高速扫楼】`、`【轻度取卡扫楼】`、`【正常互动放行】`），用 1~2 句简洁中文（建议 ≤ 120 字）只写核心事实与结论；不要写 19 位长 ID、URL、工具名或大段细节，便于管理员 3 秒内做决定。
+        5. `Summary` 必须使用简洁的 Discord Markdown：第一行以行为定性标签开头（如 `**【OP高频自顶】**`、`**【幽灵顶帖】**`、`**【疑似定时脚本】**`、`**【双向互顶】**`、`**【定向集中帮顶】**`、`**【高速扫楼】**`、`**【轻度取卡扫楼】**`、`**【正常互动放行】**`），换行后用 `- ` 列出 1~3 条核心事实/结论，总行数不超过 3~4 行、总长度建议 ≤120 字（JSON 字符串中的换行正常转义为 `\n`）；不要写 19 位长 ID、URL、工具名、@everyone/@here、用户或身份组提及、代码块、表格或 `#` 标题。
         6. 最终裁决时，必须仅输出单个严格符合目标 JSON Schema 的纯 JSON 对象，禁止在 JSON 前后附加说明性文字、前言或 Markdown 代码块。
         """;
 }

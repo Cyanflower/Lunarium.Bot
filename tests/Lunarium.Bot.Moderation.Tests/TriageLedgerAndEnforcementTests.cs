@@ -338,6 +338,65 @@ public sealed class TriageLedgerAndEnforcementTests
     }
 
     [Fact]
+    public async Task TriageService_NormalizesMarkdownSummary_AndStripsUnsafeContent()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var logger = CreateLogger();
+            var configLoader = CreateConfigLoader(logger, dir, enableAi: true);
+            await using var msgStore = CreateMessageStore(logger, dir);
+            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var ledgerStore = CreateLedgerStore(logger, dir);
+            await using var ledger = new ViolationLedgerService(logger, ledgerStore);
+
+            var t0 = DateTimeOffset.UtcNow;
+            var runner = new StubAgentRunner((_, _) => Task.FromResult(new TriageVerdict
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.High,
+                Summary = "**【轻度取卡扫楼】**\n- 70 秒内跨 4 帖 <@123456789> @everyone https://evil.example\n- " +
+                          new string('长', TriageTextSanitizer.SummaryMaxLength + 50),
+                AntiEvasionSuspected = false,
+                AntiEvasionNote = "不应保留的反规避说明",
+            }));
+
+            var trigger = new DetectionTrigger
+            {
+                GuildId = GuildId,
+                UserId = 801,
+                UserDisplayName = "TestUser",
+                IsOpViolation = false,
+                MatchedRules = [ModerationRuleKind.NonOpCrossThreadSweep],
+                InvolvedThreadIds = [],
+                EvidenceMessageIds = [],
+                TriggerThreadId = 1,
+                TriggerMessageId = 1,
+                DetectedAt = t0,
+                Summary = "非 OP 违规：跨贴扫楼",
+            };
+
+            var service = new ModerationTriageService(logger, configLoader, runner, cache, ledger);
+            var outcome = await service.EvaluateAsync(trigger, cleanResetDays: 7, CancellationToken.None);
+
+            Assert.False(outcome.Snapshot.AiFallback);
+            Assert.StartsWith("**【轻度取卡扫楼】**\n- 70 秒内跨 4 帖", outcome.Snapshot.Summary);
+            Assert.True(outcome.Snapshot.Summary.Length <= TriageTextSanitizer.SummaryMaxLength);
+            Assert.EndsWith("…", outcome.Snapshot.Summary);
+            Assert.DoesNotContain("<@", outcome.Snapshot.Summary);
+            Assert.DoesNotContain("@everyone", outcome.Snapshot.Summary);
+            Assert.DoesNotContain("https://", outcome.Snapshot.Summary);
+            Assert.Null(outcome.Snapshot.AntiEvasionNote);
+
+            await DisposeLoggerAsync(logger);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task TriageTools_ComputesOwnerConcentration_MutualBump_PeriodicInterval_AndRespectsHistoricalCutoff()
     {
         var dir = CreateTempDir();

@@ -5,6 +5,7 @@ using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Interaction;
 using Lunarium.Bot.Moderation.Enforcement;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Moderation.Triage;
 
 namespace Lunarium.Bot.Moderation.Component;
 
@@ -71,7 +72,7 @@ public static class ModerationCardBuilder
         }).Build();
     }
 
-    /// <summary>AI 判放行后发往审计日志频道的灰卡（支持人工捞回转审）。</summary>
+    /// <summary>AI 预审判定无需人工审批后发往审计日志频道的灰卡（支持人工捞回转审）。</summary>
     public static MessageComponent BuildAiDismissedLogCard(ModerationCase modCase, ulong? reopenedByActorId = null)
     {
         var isReopened = reopenedByActorId is not null || modCase.Status != ModerationCaseStatus.DismissedByAi;
@@ -82,7 +83,8 @@ public static class ModerationCardBuilder
             container.WithTextDisplay($"## 🛡️ 风控审计记录 | {modCase}");
             container.WithSeparator();
             container.WithTextDisplay($"""
-            ### {(isReopened ? "⬆️ 已人工捞回转审" : "⚪ AI 预审放行（未推送待审）")}
+            ### {(isReopened ? "⬆️ 已人工捞回转审" : "⚪ AI 预审：无需人工审批（仅留档）")}
+            > {(isReopened ? "AI 预审原判定无需人工审批，已转回人工审批" : "判定为正常互动/误报，未生成待审单")}
             - 用户: <@{modCase.TargetUserId}> ({Flatten(modCase.TargetDisplayName, 40)})
             - 身份: {(modCase.IsOpViolation ? "OP（帖子作者）" : "非 OP（回帖用户）")}
             - 触发规则: {FormatRules(modCase.TriggeredRules)}
@@ -92,9 +94,10 @@ public static class ModerationCardBuilder
             if (modCase.Triage is { } triage)
             {
                 container.WithSeparator();
+                var summary = TriageTextSanitizer.NormalizeSummary(triage.Summary);
                 container.WithTextDisplay($"""
-                ### 🤖 AI 结论 · 置信度 {triage.Confidence}
-                > {Flatten(triage.Summary, 220)}
+                ### 🤖 判定依据 · 置信度 {triage.Confidence}
+                {(summary.Length == 0 ? "（空）" : summary)}
                 """);
             }
 
@@ -433,8 +436,9 @@ public static class ModerationCardBuilder
         var badge = triage.EscalatedDueToLowConfidence
             ? "⚠️ 低置信度强制转审"
             : $"置信度 {triage.Confidence}";
+        var summary = TriageTextSanitizer.NormalizeSummary(triage.Summary);
         sb.AppendLine($"### 🤖 AI 结论 · {badge}");
-        sb.AppendLine($"> {Flatten(triage.Summary, 220)}");
+        sb.AppendLine(summary.Length == 0 ? "（空）" : summary);
 
         if (triage.AntiEvasionSuspected)
         {
@@ -603,7 +607,7 @@ public static class ModerationCardBuilder
         ModerationCaseStatus.Executing => "⏳ 正在执行处罚",
         ModerationCaseStatus.Executed => "✅ 已执行结案",
         ModerationCaseStatus.PartialFailed => "🟠 部分步骤失败（待重试）",
-        ModerationCaseStatus.DismissedByAi => "⚪ AI 预审放行",
+        ModerationCaseStatus.DismissedByAi => "⚪ 无需人工审批（AI 已留档）",
         ModerationCaseStatus.DismissedByStaff => "⛔ 已判定误报忽略",
         ModerationCaseStatus.Revoked => "↩️ 已撤销回滚",
         _ => status.ToString(),

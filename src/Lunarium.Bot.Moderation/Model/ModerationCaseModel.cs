@@ -5,7 +5,7 @@ namespace Lunarium.Bot.Moderation.Model;
 [JsonConverter(typeof(JsonStringEnumConverter<ModerationCaseStatus>))]
 public enum ModerationCaseStatus
 {
-    /// <summary>AI 预审判定放行（灰色，仅记入日志频道，支持人工捞回转审）。</summary>
+    /// <summary>AI 预审判定无需人工审批（灰色，仅留档于日志频道，支持人工捞回转审）。</summary>
     DismissedByAi,
 
     /// <summary>等待管理员在审批频道点按钮处理。</summary>

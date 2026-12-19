@@ -227,7 +227,7 @@ public sealed class CardSanitizationAndModalTests
             {
                 Decision = TriageDecision.Escalate,
                 Confidence = TriageConfidence.Medium,
-                Summary = "【轻度取卡扫楼】短时间跨 4 帖发送低信息量回复，无互顶与秒删迹象。",
+                Summary = "**【轻度取卡扫楼】**\n- 70 秒内跨 4 帖发送低信息量回复\n- 无互顶与秒删迹象",
                 TurnsUsed = 3,
                 ToolTraceSummary = "T1:get_thread_context(ok) → T2:get_user_recent_messages(ok)",
                 TokenSummary = "in=500(cache=400), out=90, think=30",
@@ -257,6 +257,7 @@ public sealed class CardSanitizationAndModalTests
         Assert.DoesNotContain("<:Boost:", reviewText, StringComparison.Ordinal);
         Assert.Contains(":Boost:", reviewText, StringComparison.Ordinal);
         Assert.Contains("还有 2 条证据", reviewText, StringComparison.Ordinal);
+        Assert.Contains("**【轻度取卡扫楼】**\n- 70 秒内跨 4 帖发送低信息量回复\n- 无互顶与秒删迹象", reviewText, StringComparison.Ordinal);
 
         // 连续合并日志折叠显示，不再重复刷 5 行
         Assert.Contains("合并新触发证据 ×5", reviewText, StringComparison.Ordinal);
@@ -268,12 +269,18 @@ public sealed class CardSanitizationAndModalTests
         Assert.Contains("操作记录（共 5 条）", evidenceText, StringComparison.Ordinal);
         Assert.Contains("#5016", evidenceText, StringComparison.Ordinal);
 
+        modCase.Status = ModerationCaseStatus.DismissedByAi;
         var dismissedText = CollectAllTextDisplays(ModerationCardBuilder.BuildAiDismissedLogCard(modCase));
         Assert.DoesNotContain("调查轨迹", dismissedText, StringComparison.Ordinal);
+        Assert.Contains("⚪ AI 预审：无需人工审批（仅留档）", dismissedText, StringComparison.Ordinal);
+        Assert.Contains("> 判定为正常互动/误报，未生成待审单", dismissedText, StringComparison.Ordinal);
+        Assert.Contains("### 🤖 判定依据 · 置信度 Medium", dismissedText, StringComparison.Ordinal);
         Assert.True(System.Text.RegularExpressions.Regex.Matches(dismissedText, "<#").Count <= 3);
 
         var statusText = CollectAllTextDisplays(ModerationCardBuilder.BuildAuditStatusCard(modCase));
         Assert.True(System.Text.RegularExpressions.Regex.Matches(statusText, "<#").Count <= 3);
+        var dismissedStatusText = CollectAllTextDisplays(ModerationCardBuilder.BuildAuditStatusCard(modCase));
+        Assert.Contains("⚪ 无需人工审批（AI 已留档）", dismissedStatusText, StringComparison.Ordinal);
     }
 
     private static int CountLinesContaining(string text, string value) =>
