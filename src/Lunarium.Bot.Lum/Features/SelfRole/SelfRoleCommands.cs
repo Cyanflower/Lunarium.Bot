@@ -31,7 +31,7 @@ public sealed class SelfRoleCommands : InteractionModuleBase<SocketInteractionCo
         ConfigLoader<LumConfig> configLoader,
         DiscordSocketClient client)
     {
-        _logger = logger.ForContext("SelfRole");
+        _logger = logger.ForContext("AppInteraction.SelfRole");
         _sessionManager = sessionManager;
         _configLoader = configLoader;
         _client = client;
@@ -395,17 +395,13 @@ public sealed class SelfRoleCommands : InteractionModuleBase<SocketInteractionCo
 
     private async Task<MessageComponent?> ValidatePermissionAsync(SocketGuild guild)
     {
-        var deployerIds = MaintainerIds.Build(
-            _configLoader.Value.DeployerConfig.DeployerIds,
-            _configLoader.Value.DeployerConfig.MaintainerId);
-
-        var staffIds = _configLoader.Value.DeployGuildConfig.TryGetValue(guild.Id, out var guildConfig)
+        var staffIds = _configLoader.Value.GuildConfigs.TryGetValue(guild.Id, out var guildConfig)
             ? guildConfig.StaffIds.ToHashSet()
             : new HashSet<ulong>();
 
         return await RuleEngine.ValidateAsync(
             Context,
-            new BaseRuleSet.MaintainerBypass(deployerIds),
+            new BaseRuleSet.MaintainerBypass(_configLoader.Value.DeployerConfig.GetMaintainerIds()),
             new BaseRuleSet.RequireRole(staffIds));
     }
 

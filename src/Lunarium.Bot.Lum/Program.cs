@@ -1,5 +1,4 @@
-﻿using Lunarium.Common;
-using Lunarium.Common.Net;
+﻿using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
 using Lunarium.Bot.Framework;
@@ -8,7 +7,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 namespace Lunarium.Bot.Lum;
-
 
 public class Program
 {
@@ -23,9 +21,6 @@ public class Program
 
             // === 代理 ===
             var proxyUrl = ProxyUrl.FromEnvironment();
-
-            // === Bot Token ===
-            var token = EnvVar.GetRequired("LUM_BOT_TOKEN");
 
             // 配置主机服务
             var host = Host.CreateDefaultBuilder(args)
@@ -43,13 +38,10 @@ public class Program
                             opts.ShutdownTimeout = TimeSpan.FromSeconds(120);
                         })
                         // 添加 Bot 服务
-                        .AddHostedService<LumBotService>(provider =>
-                        {
-                            return new LumBotService(token, _rootLogger, proxyUrl);
-                        });
+                        .AddHostedService(_ => new LumBotService(_rootLogger, proxyUrl));
                 })
                 .Build();
-                
+
             _mainLogger.Info("🔖 Commit: {Commit}", BuildInfo.Commit);
             _mainLogger.Info("🚀 服务启动中...");
             _mainLogger.Info("🔗 代理: {ProxyUrl}", proxyUrl?.ToString() ?? "未启用");
@@ -57,7 +49,14 @@ public class Program
             // 注册全局未捕获异常处理器
             AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
             {
-                _mainLogger.Error("💥 发生未捕获的致命异常", e.ExceptionObject as Exception);
+                if (e.ExceptionObject is Exception ex)
+                {
+                    _mainLogger.Error(ex, "💥 发生未捕获的致命异常");
+                }
+                else
+                {
+                    _mainLogger.Error("💥 发生未捕获的致命异常: {ExceptionObject}", e.ExceptionObject);
+                }
             };
             // 捕获全局并行任务异常
             TaskScheduler.UnobservedTaskException += (sender, e) =>

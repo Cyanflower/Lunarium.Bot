@@ -1,26 +1,27 @@
-using Lunarium.Common;
-using Lunarium.Common.Net;
-using Lunarium.Logging;
-using Lunarium.Bot.Framework.Health;
-using Lunarium.Bot.Framework.Configuration;
-using Lunarium.Bot.Framework;
-using Lunarium.Bot.Lum.Features.AutoWelcome;
-using Lunarium.Bot.Lum.Model;
-
 using System.Reflection;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.DependencyInjection;
+
 using Discord;
 using Discord.Interactions;
-using Discord.Net.Rest;
-using Discord.Net.WebSockets;
 using Discord.WebSocket;
+
+using Lunarium.Bot.Framework;
+using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.Health;
+using Lunarium.Bot.Lum.Features.AutoWelcome;
+using Lunarium.Bot.Lum.Model;
+using Lunarium.Common.Net;
+using Lunarium.Logging;
+
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace Lunarium.Bot.Lum;
 
-public class LumBotService : IHostedService
+public sealed class LumBotService : IHostedService
 {
-    private readonly EnvVar _token;
+    private const string DefaultBotTokenEnvVar = "LUM_BOT_TOKEN";
+
+    private readonly string _token;
     private readonly ILogger _logger;
     private readonly IServiceProvider _privateServices;
     private readonly ConfigLoader<LumConfig> _configLoader;
@@ -33,22 +34,32 @@ public class LumBotService : IHostedService
     private readonly AutoWelcomeService _autoWelcomeService;
     private bool _isFirstTime = true;
 
-    public LumBotService(EnvVar token, ILogger logger, ProxyUrl? proxyUrl)
+    public LumBotService(ILogger logger, ProxyUrl? proxyUrl)
     {
-        _token = token;
-        _logger = logger.ForContext("LumBotService");
+        _logger = logger.ForContext(LogConfigurator.RootContext);
         _logger.Info("初始化 LumBotService...");
         // 构建私有DI容器
         _privateServices = ConfigurePrivateServices(proxyUrl, _logger);
-        // 从私有DI容器中取出服务
-        _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
-        _configLoader = _privateServices.GetRequiredService<ConfigLoader<LumConfig>>();
-        _client = _privateServices.GetRequiredService<DiscordSocketClient>();
-        _interactions = _privateServices.GetRequiredService<InteractionService>();
-        _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
-        _notifier = _privateServices.GetRequiredService<Notifier>();
-        _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
-        _autoWelcomeService = _privateServices.GetRequiredService<AutoWelcomeService>();
+        try
+        {
+            // 从私有DI容器中取出服务
+            _configLoader = _privateServices.GetRequiredService<ConfigLoader<LumConfig>>();
+            _token = _configLoader.Value.DeployerConfig.ResolveRequiredBotToken(DefaultBotTokenEnvVar, _logger);
+            _discordLogAdapter = _privateServices.GetRequiredService<DiscordLogAdapter>();
+            _client = _privateServices.GetRequiredService<DiscordSocketClient>();
+            _interactions = _privateServices.GetRequiredService<InteractionService>();
+            _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _notifier = _privateServices.GetRequiredService<Notifier>();
+            _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
+            _autoWelcomeService = _privateServices.GetRequiredService<AutoWelcomeService>();
+        }
+        catch
+        {
+            (_privateServices as IDisposable)?.Dispose();
+            throw;
+        }
+
+        _logger.Info("✅ LumBotService 初始化完成。");
     }
 
     private IServiceProvider ConfigurePrivateServices(ProxyUrl? proxyUrl, ILogger logger)
@@ -62,10 +73,9 @@ public class LumBotService : IHostedService
             // 注册 ConfigLoader
             .AddSingleton<ConfigLoader<LumConfig>>()
             // 注册 Discord 客户端，并按需配置代理
-            // MessageContent 是特权意图（需在开发者后台开启），工单归档/对话抓取必须读取正文
             .AddDiscordSocketClient(proxyUrl, config =>
             {
-                // 个人小服务器专用, 意图无需申请可直接在开发者后台开启
+                // 个人小服务器专用，意图需在开发者后台开启
                 config.GatewayIntents = GatewayIntents.All;
             })
             // 注册交互服务
@@ -74,7 +84,7 @@ public class LumBotService : IHostedService
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
             .AddCommandSynchronizer()
-            .AddHealthMonitor()
+            .AddHealthMonitor<LumConfig>()
             .AddSessionManager()
             // ==== 业务部分 ====
             // 出入自动化（入群欢迎 / 自动身份组 / 离群通知）
@@ -101,16 +111,17 @@ public class LumBotService : IHostedService
         _client.UserLeft += _autoWelcomeService.HandleUserLeftAsync;
 
         // 加载命令模块，使用私有DI容器
-        await _interactions.AddModulesAsync(Assembly.GetExecutingAssembly(), _privateServices);
+        await _interactions.AddModulesAsync(
+            Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly(),
+            _privateServices);
 
         _logger.Info("斜杠命令模块已加载。");
 
         // 登录和启动
-        await _client.LoginAsync(TokenType.Bot, _token.Value);
+        await _client.LoginAsync(TokenType.Bot, _token);
         await _client.StartAsync();
 
         _logger.Info("LumBotService 已启动，等待连接完成...");
-
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
@@ -151,28 +162,27 @@ public class LumBotService : IHostedService
                 _healthMonitoring.AddConnectEventHandler();
                 _isFirstTime = false;
 
+                var guildIds = _configLoader.Value.GuildConfigs.Keys.ToList();
+
                 // 首次登录：把已加载的斜杠命令同步到各部署服务器
-                await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(
-                    _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(guildIds);
 
                 // 登录消息
                 await _notifier.SendLoginNotificationAsync(
-                    _configLoader.Value.DeployerConfig.StatusChannel,
-                    _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                    _configLoader.Value.DeployerConfig.LogChannelId,
+                    guildIds);
             }
             else
             {
                 await _notifier.ReConnect(
-                    _configLoader.Value.DeployerConfig.MaintainerId,
+                    _configLoader.Value.DeployerConfig.PrimaryMaintainerId,
                     _healthMonitoring);
             }
-
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "ReadyAsync 出现异常:");
         }
-
     }
 
     private async Task HandleMessageCommandAsync(SocketMessage message)
@@ -181,15 +191,15 @@ public class LumBotService : IHostedService
         {
             await _commandSynchronizer.HandleMessageAsync(
                 message,
-                _configLoader.Value.DeployerConfig.MaintainerId,
-                _configLoader.Value.DeployGuildConfig.Keys.ToList());
+                _configLoader.Value.DeployerConfig.GetMaintainerIds(),
+                _configLoader.Value.GuildConfigs.Keys.ToList());
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "处理文本消息命令失败");
         }
     }
-    
+
     private async Task HandleInteractionAsync(SocketInteraction interaction)
     {
         try
@@ -200,7 +210,7 @@ public class LumBotService : IHostedService
             if (!result.IsSuccess)
             {
                 // InteractionService 对未匹配/解析失败不会主动响应，也不会抛异常；
-                // 这里显式记录，避免出现"客户端报错但日志无输出"的情况。
+                // 这里显式记录，避免"客户端报错但日志无输出"的情况。
                 _logger.Warning("交互执行失败: Type={Type}, Error={Error}, Reason={Reason}",
                     interaction.Type, result.Error, result.ErrorReason ?? "(none)");
             }

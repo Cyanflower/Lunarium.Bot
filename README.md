@@ -37,7 +37,7 @@
 | `Lunarium.Bot.Archive` | 应用 | ✅ 标准 | 论坛 / 线程自动归档、优先归档、置顶监控、临时锁帖与本机 RPC 服务端；采用 `BotConfig<T>` + `RpcConfig.Local` |
 | `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 扩展 / 健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`；仍自带 `ConfigLoader`、`AuthUtils` 与旧消息拼装 |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
-| `Lunarium.Bot.Lum` | 应用 | 🧪 本机实验 | 已入库，`slnx` 中已登记；尚未迁移到 Framework |
+| `Lunarium.Bot.Lum` | 应用 | 🧪 本机实验 | 已入库，`slnx` 中已登记；已迁移至 `BotConfig<T>` 单文件配置与标准宿主契约（无 AI/RPC） |
 | `Lunarium.Bot.Logger` / `Lunarium.Bot.Scheduler` | 遗留副本 | 🗑 已删除 | 2026-10-29 移除；`SearchBot` 仍引用它们，**当前无法编译**（待迁移到 NuGet） |
 | `ReleaseBot` / `VoteBot` / `LunariumProxy` | 应用 | 🗑 已移出 | 2026-10-29 移出仓库：源码见提交 `97d4c89`；`LunariumProxy` 未曾入库（现位于 `~/Projects/LunariumProxy`） |
 | 旧 SearchBot 副本 | 应用 | ❌ 废弃 | 仓库根目录 `LunariumBot.Net.SearchBot/`，已停止维护并移除中 |
