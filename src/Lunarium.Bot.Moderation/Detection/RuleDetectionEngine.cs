@@ -319,19 +319,18 @@ public sealed class RuleDetectionEngine
                 continue;
             }
 
-            // 同帖 2 分钟内连发合并计为 1 次
+            // 同帖 2 分钟内连发合并计为 1 次：以 burst 首条消息为锚点，超过 2 分钟的后续消息另起一次 burst
             var burstsInThread = 0;
-            DateTimeOffset? lastBurstAnchor = null;
+            DateTimeOffset? burstStart = null;
 
             foreach (var msg in qualifyingInThread)
             {
-                if (lastBurstAnchor is null || (msg.CreatedAt - lastBurstAnchor.Value) > burstGap)
+                if (burstStart is null || (msg.CreatedAt - burstStart.Value) > burstGap)
                 {
                     burstsInThread++;
                     evidenceMessages.Add(msg.MessageId);
+                    burstStart = msg.CreatedAt;
                 }
-
-                lastBurstAnchor = msg.CreatedAt;
             }
 
             if (burstsInThread > 0)

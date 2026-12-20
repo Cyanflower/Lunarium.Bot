@@ -289,7 +289,7 @@ public sealed class RuleThresholds : IValidatableObject
 |---|---|---|---|
 | `NonOpSameThreadRepeat` | 非 OP | 同帖 1h 内，连续（中间无他人发言）、非 Reply 他人、非实质附件，同一 `StrictKey` 累计 **≥ 3 条** | 只要帖内出现其他作者消息，游程立即断开重新起算 |
 | `NonOpCrossThreadSweep` | 非 OP | 10 分钟内，在 **≥ 4 个不同帖子**发送低信息量消息（非 Reply 他人） | 同贴连发只记 1 个帖子；触发时收集窗口内全部涉事帖与消息 |
-| `OpHighFreqSelfBump` | OP | 名下相同大分区（Category）内多帖合并，24h 内在无他人回复插入的情况下，累计 **≥ 5 次**低信息量顶帖（不同大分区独立统计） | ① 同帖内前一条是他人发言且距今 ≤ 10 分钟时该条豁免，超过 10 分钟冷场后再自顶计入；② 同帖 2 分钟内连续发言合并为 1 个 burst，若合并后有效字数 ≥ 5（或含实质附件）则**撤销**该 burst 的低信息量计数；③ 触发前对同帖 2 分钟活跃 burst 可设短等待或直接把最新完整上下文交给 LLM 复核 |
+| `OpHighFreqSelfBump` | OP | 名下相同大分区（Category）内多帖合并，24h 内在无他人回复插入的情况下，累计 **≥ 5 次**低信息量顶帖（不同大分区独立统计） | ① 同帖内前一条是他人发言且距今 ≤ 10 分钟时该条豁免，超过 10 分钟冷场后再自顶计入；② 同帖从 burst 首条起 2 分钟内的连续发言合并为 1 个 burst，超过 2 分钟的后续消息另起 burst，若合并后有效字数 ≥ 5（或含实质附件）则**撤销**该 burst 的低信息量计数；③ 触发前对同帖 2 分钟活跃 burst 可设短等待或直接把最新完整上下文交给 LLM 复核 |
 | `OpGhostBump` | OP | 在名下帖子发消息后 **≤ 30 分钟内**删除，且删除后 **10 分钟内**未在同帖补发实质更新（有效字数 ≥ 5 或非 GIF 附件且未被删），24h 内累计 **≥ 2 次** | ① `MessageDeleted` 命中缓存中的 30m 内 OP 消息后，延迟 1.5s 查 Discord Audit Log（`ActionType.MessageDeleted`）确认非管理员删帖（无 `ViewAuditLog` 权限则记为 `DeleteActor = Unknown`）；② 注册持久化 `PendingGhostCheck(Deadline = DeletedAt + 10m)`；③ 期间同帖收到 OP 实质内容立即取消；④ 到期后确认记 1 次幽灵顶帖，窗口达 2 次即触发 |
 
 **首次第 1 档自动执行**：当 `GuildConfig.AutoExecuteTier1=true`、服务器处于 `Active` 模式、AI 预审为 `Escalate + High` 且非降级、用户账本 `ActiveStreakCount=0` / `RecommendedTier=1` 时，规则触发后直接复用 `EnforcementExecutor` 立即执行第 1 档（DM 提醒 + 记账 + OP 优先归档），不再等待管理员审批；后续触发按第 2 档进入人工待审。执行详情标记 `AutoExecuted=true`，管理卡注明系统自动执行与 `/风控 撤销` 复核提示。已处理单据（`Executed` / `PartialFailed` / `DismissedByStaff`）后 10 分钟内，若新触发证据与近期单据存在消息 ID 重叠，则视为同一次连续事件并合并回原单，不重复调用 AI、不重复记账或新开审批卡。

@@ -712,9 +712,8 @@ public sealed class ForumMessageCache : IAsyncDisposable
         DateTimeOffset currentTime,
         TimeSpan mergeWindow)
     {
-        var burst = new List<CachedForumMessage>();
-        var anchorTime = currentTime;
-
+        // 收集末尾连续的同作者消息（按时间正序），再按“burst 首条锚定”分组，避免高频连发无限串联
+        var trailing = new List<CachedForumMessage>();
         for (var i = threadList.Count - 1; i >= 0; i--)
         {
             var prev = threadList[i];
@@ -723,17 +722,34 @@ public sealed class ForumMessageCache : IAsyncDisposable
                 break;
             }
 
-            if (anchorTime - prev.CreatedAt > mergeWindow)
-            {
-                break;
-            }
-
-            burst.Add(prev);
-            anchorTime = prev.CreatedAt;
+            trailing.Add(prev);
         }
 
-        burst.Reverse();
-        return burst;
+        if (trailing.Count == 0)
+        {
+            return [];
+        }
+
+        trailing.Reverse();
+
+        var burstStart = trailing[0].CreatedAt;
+        var burstStartIndex = 0;
+        for (var i = 1; i < trailing.Count; i++)
+        {
+            if (trailing[i].CreatedAt - burstStart > mergeWindow)
+            {
+                burstStart = trailing[i].CreatedAt;
+                burstStartIndex = i;
+            }
+        }
+
+        // 当前消息已超出最后一个 burst 的 2 分钟锚定窗口，则另起新 burst
+        if (currentTime - burstStart > mergeWindow)
+        {
+            return [];
+        }
+
+        return trailing.GetRange(burstStartIndex, trailing.Count - burstStartIndex);
     }
 
     private sealed class GuildCacheState

@@ -398,6 +398,79 @@ public sealed class DetectionAndCacheTests
     }
 
     [Fact]
+    public async Task OpSelfBump_BurstWindowAnchorsAtFirstMessage_DoesNotChainIndefinitely()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            await using var harness = CreateCacheHarness(dir);
+            var thresholds = new RuleThresholds();
+            var t0 = DateTimeOffset.UtcNow;
+            var meta = MakeMeta(820, ownerId: 42);
+            var start = t0.AddMinutes(30);
+
+            // 每 110 秒顶一次（单条均 ≤ 2 分钟间隔）：以 burst 首条为锚点，每 2 条构成 1 次 burst
+            DetectionTrigger? lastTrigger = null;
+            for (var i = 0; i < 9; i++)
+            {
+                var msgId = (ulong)(8300 + i);
+                lastTrigger = RecordAndEvaluate(
+                    harness,
+                    meta,
+                    thresholds,
+                    msgId,
+                    42,
+                    "顶",
+                    start.AddSeconds(i * 110));
+                if (i < 8)
+                {
+                    Assert.Null(lastTrigger);
+                }
+            }
+
+            // 第 9 条开启第 5 个 burst -> 触发，不会因连续间隔 < 2 分钟而永远合并成 1 次
+            Assert.NotNull(lastTrigger);
+            Assert.Contains(ModerationRuleKind.OpHighFreqSelfBump, lastTrigger.MatchedRules);
+            Assert.Equal(5, lastTrigger.EvidenceMessageIds.Count);
+            Assert.Contains("5 次", lastTrigger.Summary);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task SameThreadBurstRevocation_AnchorsAtFirstMessage_DoesNotChainAcrossWindow()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            await using var harness = CreateCacheHarness(dir);
+            var thresholds = new RuleThresholds();
+            var t0 = DateTimeOffset.UtcNow;
+            var meta = MakeMeta(821, ownerId: 42);
+
+            // 首条 00:00；第二条 01:00 仍在 2 分钟内（burst 合并 4 字 < 5，不撤销）
+            // 第三条 02:05 已超出首条锚定的 2 分钟窗口，另起新 burst（仅 2 字 < 5），不应把三条串联成 6 字后全部撤销
+            RecordAndEvaluate(harness, meta, thresholds, 8401, 77, "好好", t0);
+            RecordAndEvaluate(harness, meta, thresholds, 8402, 77, "看看", t0.AddMinutes(1));
+            RecordAndEvaluate(harness, meta, thresholds, 8403, 77, "呀呀", t0.AddMinutes(2).AddSeconds(5));
+
+            Assert.False(harness.Cache.GetMessage(GuildId, 8401)!.IsLowInfoRevokedByBurst);
+            Assert.False(harness.Cache.GetMessage(GuildId, 8402)!.IsLowInfoRevokedByBurst);
+            Assert.False(harness.Cache.GetMessage(GuildId, 8403)!.IsLowInfoRevokedByBurst);
+            Assert.True(harness.Cache.GetMessage(GuildId, 8401)!.IsEffectiveLowInfo);
+            Assert.True(harness.Cache.GetMessage(GuildId, 8402)!.IsEffectiveLowInfo);
+            Assert.True(harness.Cache.GetMessage(GuildId, 8403)!.IsEffectiveLowInfo);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task OpSelfBump_MergesForumsInSameCategory_ButCountsCategoriesIndependently()
     {
         var dir = CreateTempDir();
