@@ -105,6 +105,9 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>当前服务器的风控运行模式（默认 <see cref="ModerationMode.Active"/>；支持通过 /维护 编辑配置 热切换）。</summary>
     public ModerationMode Mode { get; set; } = ModerationMode.Active;
 
+    /// <summary>首次违规且 AI 预审为 High 置信度 Escalate 时，是否自动执行第 1 档处罚（默认关闭）。</summary>
+    public bool AutoExecuteTier1 { get; set; }
+
     /// <summary>监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
     public List<ulong> MonitorForumChannelIds { get; set; } = [];
 
@@ -132,6 +135,7 @@ public sealed class GuildConfig : IValidatableObject
     public GuildConfig GetDeepCopy() => new()
     {
         Mode = Mode,
+        AutoExecuteTier1 = AutoExecuteTier1,
         MonitorForumChannelIds = [.. MonitorForumChannelIds],
         StaffRoleIds = [.. StaffRoleIds],
         ExemptRoleIds = [.. ExemptRoleIds],

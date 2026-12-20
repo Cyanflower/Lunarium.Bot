@@ -20,6 +20,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 {
     private const int TriageWorkerCount = 3;
     private static readonly TimeSpan AiDismissCooldown = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan RecentCaseMergeWindow = TimeSpan.FromMinutes(10);
 
     private readonly ILogger _logger;
     private readonly ILogger _audit;
@@ -42,6 +43,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         });
 
     private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), byte> _inFlightTriage = new();
+    private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), ConcurrentQueue<DetectionTrigger>> _deferredTriggers = new();
     private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId, ModerationRuleKind Rule), DateTimeOffset> _dismissCooldowns = new();
     private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), SemaphoreSlim> _userGates = new();
 
@@ -834,10 +836,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return;
         }
 
-        // 2. 若已在 AI 预审队列执行中，合并等待下一轮避免同用户并发开多张单
+        // 2. 若已在 AI 预审队列执行中，暂存该触发，待当前预审结束后按顺序继续处理，避免丢失证据
         if (!_inFlightTriage.TryAdd(key, 0))
         {
-            _logger.Debug("同用户已有预审在途，跳过重复入队: GuildId={GuildId}, UserId={UserId}",
+            _deferredTriggers.GetOrAdd(key, static _ => new ConcurrentQueue<DetectionTrigger>()).Enqueue(trigger);
+            _logger.Debug("同用户已有预审在途，暂存触发待本轮结束后处理: GuildId={GuildId}, UserId={UserId}",
                 trigger.GuildId, trigger.UserId);
             return;
         }
@@ -871,11 +874,25 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 finally
                 {
                     _inFlightTriage.TryRemove(key, out _);
+                    DrainDeferredTriggers(key);
                 }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+        }
+    }
+
+    private void DrainDeferredTriggers((ulong GuildId, ulong UserId) key)
+    {
+        if (!_deferredTriggers.TryRemove(key, out var deferred))
+        {
+            return;
+        }
+
+        while (deferred.TryDequeue(out var trigger))
+        {
+            EnqueueOrMergeTrigger(trigger);
         }
     }
 
@@ -910,6 +927,26 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             if (existingPending is not null)
             {
                 await MergeIntoPendingCaseAsync(existingPending.CaseId, trigger, guildConfig, cancellationToken);
+                return true;
+            }
+
+            // 已处理单据（自动/人工执行、部分失败、管理误报忽略）后短时间内，同一连续事件的后续消息仍带相同证据：合并回原单
+            var recentMergeable = _caseStore.FindRecentMergeableCases(
+                    trigger.GuildId,
+                    trigger.UserId,
+                    DateTimeOffset.UtcNow - RecentCaseMergeWindow)
+                .FirstOrDefault(c => IsRelatedToRecentCase(c, trigger));
+            if (recentMergeable is not null)
+            {
+                await MergeTriggerIntoCaseAsync(
+                    recentMergeable.CaseId,
+                    trigger,
+                    guildConfig,
+                    c => recentMergeable.Status == ModerationCaseStatus.DismissedByStaff
+                        ? c.Status == ModerationCaseStatus.DismissedByStaff
+                        : c.Status is ModerationCaseStatus.Executed or ModerationCaseStatus.PartialFailed,
+                    "合并同事件证据",
+                    cancellationToken);
                 return true;
             }
 
@@ -977,44 +1014,69 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 return true;
             }
 
-            // AI 判定上报（或降级 / Low 置信度强制升级）：创建 PendingReview 单据并推送审单卡片
-            var pendingCase = await _caseStore.CreateCaseAsync(id => new ModerationCase
-            {
-                CaseId = id,
-                GuildId = trigger.GuildId,
-                TargetUserId = trigger.UserId,
-                TargetDisplayName = trigger.UserDisplayName,
-                IsOpViolation = trigger.IsOpViolation,
-                Source = ModerationCaseSource.AutoDetected,
-                Status = ModerationCaseStatus.PendingReview,
-                CreatedAt = now,
-                LastUpdatedAt = now,
-                TriggeredRules = trigger.MatchedRules.ToList(),
-                TriggerSummary = trigger.Summary,
-                TriggerSummaries = CreateTriggerSummaries(trigger.MatchedRules, trigger.Summary),
-                InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
-                EvidenceSnapshots = snapshots,
-                Triage = outcome.Snapshot,
-                ReviewChannelId = guildConfig.ReviewChannelId,
-                AuditLogChannelId = guildConfig.AuditLogChannelId,
-                PublicityChannelId = guildConfig.PublicityChannelId,
-                OperationLogs =
-                [
-                    new CaseOperationLog
-                    {
-                        Timestamp = now,
-                        ActorId = 0,
-                        Action = outcome.Snapshot.AiFallback ? "规则触发（AI 降级转审）" : "AI 预审上报",
-                        Detail = TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160),
-                    },
-                ],
-            });
-
+            // AI 判定上报（或降级 / Low 置信度强制升级）
             var userStatus = _ledger.GetUserStatus(
                 trigger.GuildId,
                 trigger.UserId,
                 guildConfig.Thresholds.CleanResetDays,
                 now);
+
+            // 首次违规 + AI High 置信度 Escalate + Active 模式 + 开关开启：立即自动执行第 1 档，不再等待管理审核
+            if (ShouldAutoExecuteTier1(guildConfig, outcome, userStatus))
+            {
+                var autoCase = await _caseStore.CreateCaseAsync(id => BuildPendingCase(
+                    id,
+                    trigger,
+                    outcome,
+                    snapshots,
+                    guildConfig,
+                    now,
+                    "AI 预审上报",
+                    TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160)));
+
+                var autoResult = await _executor.ExecuteCaseAsync(
+                    autoCase.CaseId,
+                    new CaseExecutionInput
+                    {
+                        Tier = 1,
+                        ApplyOpThreadPenalty = autoCase.IsOpViolation,
+                        EffectiveReason = BuildDefaultEffectiveReason(autoCase),
+                        DmNoticeReason = null,
+                        AutoExecuted = true,
+                        PublicityChannelId = guildConfig.PublicityChannelId,
+                        CleanResetDays = guildConfig.Thresholds.CleanResetDays,
+                    },
+                    actorId: 0,
+                    cancellationToken);
+
+                var finalCase = autoResult.Case ?? _caseStore.GetCase(autoCase.CaseId) ?? autoCase;
+                if (!autoResult.Accepted)
+                {
+                    _logger.Error("首次违规自动执行第1档未被接受: Case={Case}, Error={Error}", autoCase, autoResult.Error);
+                }
+
+                await PostOrSyncTerminalCardsAsync(finalCase, guildConfig, cancellationToken);
+                _audit.Info(
+                    "首次违规自动执行第1档: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Status={Status}, LedgerRecord={RecordId}",
+                    finalCase,
+                    trigger.GuildId,
+                    trigger.UserId,
+                    finalCase.Status,
+                    finalCase.Execution?.LedgerRecordId);
+                return true;
+            }
+
+            // 其余情况：创建 PendingReview 单据并推送审单卡片
+            var pendingCase = await _caseStore.CreateCaseAsync(id => BuildPendingCase(
+                id,
+                trigger,
+                outcome,
+                snapshots,
+                guildConfig,
+                now,
+                outcome.Snapshot.AiFallback ? "规则触发（AI 降级转审）" : "AI 预审上报",
+                TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160)));
+
             var reviewCard = ModerationCardBuilder.BuildReviewCard(pendingCase, userStatus);
             var (reviewMsgId, reviewErr) = await _discordGateway.SendCardAsync(
                 guildConfig.ReviewChannelId, reviewCard, cancellationToken);
@@ -1057,10 +1119,31 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
+    private static bool IsRelatedToRecentCase(ModerationCase recentCase, DetectionTrigger trigger)
+    {
+        var existingIds = recentCase.EvidenceSnapshots.Select(e => e.MessageId).ToHashSet();
+        return trigger.EvidenceMessageIds.Any(existingIds.Contains);
+    }
+
     private async Task MergeIntoPendingCaseAsync(
         int caseId,
         DetectionTrigger trigger,
         GuildConfig guildConfig,
+        CancellationToken cancellationToken) =>
+        await MergeTriggerIntoCaseAsync(
+            caseId,
+            trigger,
+            guildConfig,
+            c => c.Status == ModerationCaseStatus.PendingReview,
+            "合并新触发证据",
+            cancellationToken);
+
+    private async Task MergeTriggerIntoCaseAsync(
+        int caseId,
+        DetectionTrigger trigger,
+        GuildConfig guildConfig,
+        Func<ModerationCase, bool> canMerge,
+        string logAction,
         CancellationToken cancellationToken)
     {
         using var caseLock = await _caseStore.AcquireCaseLockAsync(caseId, cancellationToken);
@@ -1068,7 +1151,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         var updated = await _caseStore.UpdateCaseAsync(caseId, c =>
         {
-            if (c.Status != ModerationCaseStatus.PendingReview)
+            if (!canMerge(c))
             {
                 return;
             }
@@ -1103,7 +1186,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             }
 
             MergeTriggerSummaryIntoCase(c, trigger);
-            AppendMergeEvidenceLog(c, mergeTime, addedCount);
+            AppendEvidenceMergeLog(c, mergeTime, addedCount, logAction);
         });
 
         if (updated is not null)
@@ -1231,6 +1314,62 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         return false;
     }
 
+    private static bool ShouldAutoExecuteTier1(
+        GuildConfig guildConfig,
+        TriageOutcome outcome,
+        UserViolationStatus userStatus) =>
+        guildConfig.AutoExecuteTier1
+        && guildConfig.Mode.AllowsWriteActions()
+        && outcome.Snapshot is
+        {
+            AiFallback: false,
+            Decision: TriageDecision.Escalate,
+            Confidence: TriageConfidence.High,
+            EscalatedDueToLowConfidence: false,
+        }
+        && userStatus.ActiveStreakCount == 0
+        && userStatus.RecommendedTier == 1;
+
+    private static ModerationCase BuildPendingCase(
+        int id,
+        DetectionTrigger trigger,
+        TriageOutcome outcome,
+        List<EvidenceSnapshot> snapshots,
+        GuildConfig guildConfig,
+        DateTimeOffset now,
+        string initialLogAction,
+        string initialLogDetail) => new()
+    {
+        CaseId = id,
+        GuildId = trigger.GuildId,
+        TargetUserId = trigger.UserId,
+        TargetDisplayName = trigger.UserDisplayName,
+        IsOpViolation = trigger.IsOpViolation,
+        Source = ModerationCaseSource.AutoDetected,
+        Status = ModerationCaseStatus.PendingReview,
+        CreatedAt = now,
+        LastUpdatedAt = now,
+        TriggeredRules = trigger.MatchedRules.ToList(),
+        TriggerSummary = trigger.Summary,
+        TriggerSummaries = CreateTriggerSummaries(trigger.MatchedRules, trigger.Summary),
+        InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
+        EvidenceSnapshots = snapshots,
+        Triage = outcome.Snapshot,
+        ReviewChannelId = guildConfig.ReviewChannelId,
+        AuditLogChannelId = guildConfig.AuditLogChannelId,
+        PublicityChannelId = guildConfig.PublicityChannelId,
+        OperationLogs =
+        [
+            new CaseOperationLog
+            {
+                Timestamp = now,
+                ActorId = 0,
+                Action = initialLogAction,
+                Detail = initialLogDetail,
+            },
+        ],
+    };
+
     private static List<RuleTriggerSummary> CreateTriggerSummaries(
         IReadOnlyList<ModerationRuleKind> rules,
         string summary) =>
@@ -1267,13 +1406,13 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    private static void AppendMergeEvidenceLog(ModerationCase modCase, DateTimeOffset now, int addedCount)
+    private static void AppendEvidenceMergeLog(ModerationCase modCase, DateTimeOffset now, int addedCount, string action)
     {
         var detail = $"新增 {addedCount} 条证据，涉事帖子累计 {modCase.InvolvedThreadIds.Count} 个";
         var last = modCase.OperationLogs.LastOrDefault();
         if (last is not null
             && last.ActorId == 0
-            && last.Action == "合并新触发证据"
+            && last.Action == action
             && now - last.Timestamp <= TimeSpan.FromHours(1))
         {
             modCase.OperationLogs[^1] = new CaseOperationLog
@@ -1291,7 +1430,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         {
             Timestamp = now,
             ActorId = 0,
-            Action = "合并新触发证据",
+            Action = action,
             Detail = detail,
         });
     }

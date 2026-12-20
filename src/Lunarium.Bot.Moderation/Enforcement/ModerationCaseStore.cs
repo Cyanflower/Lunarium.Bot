@@ -110,6 +110,24 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         }
     }
 
+    /// <summary>查找指定时间之后可合并同事件后续触发的单据（已执行/部分失败/管理员误报忽略）。</summary>
+    public IReadOnlyList<ModerationCase> FindRecentMergeableCases(ulong guildId, ulong userId, DateTimeOffset since)
+    {
+        lock (_gate)
+        {
+            return _cases.Values
+                .Where(c => c.GuildId == guildId
+                            && c.TargetUserId == userId
+                            && c.Status is ModerationCaseStatus.Executed
+                                or ModerationCaseStatus.PartialFailed
+                                or ModerationCaseStatus.DismissedByStaff
+                            && c.LastUpdatedAt >= since)
+                .OrderByDescending(c => c.CaseId)
+                .Select(c => c.Clone())
+                .ToList();
+        }
+    }
+
     /// <summary>按账本记录 ID 反查当前活跃的风控单据（供 /风控 撤销 刷新原卡片用）。</summary>
     public ModerationCase? FindCaseByLedgerRecordId(ulong guildId, int recordId)
     {

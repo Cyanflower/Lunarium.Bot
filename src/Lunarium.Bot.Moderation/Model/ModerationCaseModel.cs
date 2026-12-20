@@ -169,6 +169,8 @@ public sealed class CaseExecutionState
 {
     public int AppliedTier { get; set; }
     public bool ApplyOpThreadPenalty { get; set; }
+    /// <summary>是否为首次违规 + AI High 置信度触发的第 1 档自动执行。</summary>
+    public bool AutoExecuted { get; set; }
     public string EffectiveReason { get; set; } = string.Empty;
     /// <summary>面向用户私信提醒的中性说明（留空时按触发规则自动生成，不泄露内部 AI 审单摘要）。</summary>
     public string? DmNoticeReason { get; set; }
@@ -183,6 +185,7 @@ public sealed class CaseExecutionState
     {
         AppliedTier = AppliedTier,
         ApplyOpThreadPenalty = ApplyOpThreadPenalty,
+        AutoExecuted = AutoExecuted,
         EffectiveReason = EffectiveReason,
         DmNoticeReason = DmNoticeReason,
         CustomOverrideNote = CustomOverrideNote,

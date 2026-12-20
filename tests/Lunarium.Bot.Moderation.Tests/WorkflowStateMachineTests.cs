@@ -242,6 +242,287 @@ public sealed class WorkflowStateMachineTests
     }
 
     [Fact]
+    public async Task FirstTier_AutoExecute_HighConfidenceFirstOffense_AndSubsequentTriggerGoesManual()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var aiCalls = 0;
+            await using var h = CreateWorkflowHarness(dir, (_, _) =>
+            {
+                aiCalls++;
+                return Task.FromResult(new TriageVerdict
+                {
+                    Decision = TriageDecision.Escalate,
+                    Confidence = TriageConfidence.High,
+                    Summary = "**【OP高频自顶】**\n- 首次触发自顶规则",
+                });
+            });
+            Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].AutoExecuteTier1 = true));
+
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, threadId: 5001, msgId: 6001, userId: 78, ownerId: 78, content: "up", t0);
+
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(78, isOp: true, ModerationRuleKind.OpHighFreqSelfBump, [5001], [6001], t0),
+                CancellationToken.None));
+
+            Assert.Equal(1, aiCalls);
+            var first = h.CaseStore.GetCase(1)!;
+            Assert.Equal(ModerationCaseStatus.Executed, first.Status);
+            Assert.NotNull(first.Execution);
+            Assert.True(first.Execution.AutoExecuted);
+            Assert.Equal(1, first.Execution.AppliedTier);
+            Assert.Equal(1, first.Execution.LedgerRecordId);
+            Assert.Single(first.Execution.ThreadSteps);
+            Assert.Equal(1, h.Rpc.PriorityAddCalls);
+            Assert.Null(h.CaseStore.FindPendingCase(GuildId, 78));
+            Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 78, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+            Assert.Contains(first.OperationLogs, l => l.Action == "自动执行第1档");
+            var dm = Assert.Single(h.Gateway.DmPayloads);
+            Assert.Contains("自己名下帖子", dm.Reason);
+
+            // 第 2 次触发：已有 1 次活跃违规，不再自动执行，转为人工待审
+            SeedCachedMessage(h.Cache, threadId: 5002, msgId: 6002, userId: 78, ownerId: 78, content: "顶", t0.AddMinutes(5));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(78, isOp: true, ModerationRuleKind.OpHighFreqSelfBump, [5002], [6002], t0.AddMinutes(5)),
+                CancellationToken.None));
+            Assert.Equal(2, aiCalls);
+            var second = h.CaseStore.FindPendingCase(GuildId, 78);
+            Assert.NotNull(second);
+            Assert.Equal(2, second.CaseId);
+            Assert.Equal(ModerationCaseStatus.PendingReview, second.Status);
+            Assert.False(second.Execution?.AutoExecuted ?? false);
+            Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 78, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+
+            // 第 3 次在待审期间触发：合并进第 2 张待审单，不重复调 AI
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(78, isOp: true, ModerationRuleKind.OpGhostBump, [5002], [6002], t0.AddMinutes(6)),
+                CancellationToken.None));
+            Assert.Equal(2, aiCalls);
+            var merged = h.CaseStore.GetCase(2)!;
+            Assert.Equal(2, merged.TriggeredRules.Count);
+            Assert.Empty(h.Gateway.PublicityPayloads);
+
+            // 自动执行产生的账本记录可被 /风控 撤销，并联动将自动执行单据标为 Revoked
+            var revoked = await h.Workflow.RevokeRecordAsync(
+                GuildId,
+                recordId: first.Execution.LedgerRecordId!.Value,
+                actorId: 9001,
+                reason: "误判测试",
+                removeTimeout: false,
+                CancellationToken.None);
+            Assert.True(revoked.Success);
+            Assert.Equal(ModerationCaseStatus.Revoked, h.CaseStore.GetCase(1)!.Status);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task FirstTier_AutoExecute_MergesSameBurstLateTriggerIntoExecutedCase()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var aiCalls = 0;
+            await using var h = CreateWorkflowHarness(dir, (_, _) =>
+            {
+                aiCalls++;
+                return Task.FromResult(new TriageVerdict
+                {
+                    Decision = TriageDecision.Escalate,
+                    Confidence = TriageConfidence.High,
+                    Summary = "**【同贴重复刷屏】**\n- 同一连续刷屏串",
+                });
+            });
+            Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].AutoExecuteTier1 = true));
+
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, 5301, 7001, 83, 999, "111", t0);
+            SeedCachedMessage(h.Cache, 5301, 7002, 83, 999, "111", t0.AddSeconds(1));
+            SeedCachedMessage(h.Cache, 5301, 7003, 83, 999, "111", t0.AddSeconds(2));
+
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(83, false, ModerationRuleKind.NonOpSameThreadRepeat, [5301], [7001, 7002, 7003], t0.AddSeconds(2)),
+                CancellationToken.None));
+            var first = h.CaseStore.GetCase(1)!;
+            Assert.Equal(ModerationCaseStatus.Executed, first.Status);
+            Assert.Equal(3, first.EvidenceSnapshots.Count);
+            Assert.Equal(1, aiCalls);
+
+            // 同一次连续刷屏的后续第 4 条：虽然此时已有 1 次违规，但证据与刚自动执行的单据重叠，应合并回原单而非开第 2 张单
+            SeedCachedMessage(h.Cache, 5301, 7004, 83, 999, "111", t0.AddSeconds(3));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(83, false, ModerationRuleKind.NonOpSameThreadRepeat, [5301], [7001, 7002, 7003, 7004], t0.AddSeconds(3)),
+                CancellationToken.None));
+
+            Assert.Equal(1, aiCalls);
+            Assert.Null(h.CaseStore.FindPendingCase(GuildId, 83));
+            Assert.Null(h.CaseStore.GetCase(2));
+            var merged = h.CaseStore.GetCase(1)!;
+            Assert.Equal(ModerationCaseStatus.Executed, merged.Status);
+            Assert.Equal(4, merged.EvidenceSnapshots.Count);
+            Assert.Contains(merged.OperationLogs, l => l.Action == "合并同事件证据");
+            Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 83, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task RecentExecutedAndStaffDismissed_MergeOverlappingSameEventTrigger()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var aiCalls = 0;
+            await using var h = CreateWorkflowHarness(dir, (_, _) =>
+            {
+                aiCalls++;
+                return Task.FromResult(new TriageVerdict
+                {
+                    Decision = TriageDecision.Escalate,
+                    Confidence = TriageConfidence.High,
+                    Summary = "**【同贴重复刷屏】**\n- 需要人工审批",
+                });
+            });
+            var t0 = DateTimeOffset.UtcNow;
+
+            // 1. 管理员手动审批执行后的同事件后续触发 -> 合并回已执行单据
+            SeedCachedMessage(h.Cache, 5401, 7101, 84, 999, "111", t0);
+            SeedCachedMessage(h.Cache, 5401, 7102, 84, 999, "111", t0.AddSeconds(1));
+            SeedCachedMessage(h.Cache, 5401, 7103, 84, 999, "111", t0.AddSeconds(2));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(84, false, ModerationRuleKind.NonOpSameThreadRepeat, [5401], [7101, 7102, 7103], t0.AddSeconds(2)),
+                CancellationToken.None));
+            var pending1 = h.CaseStore.FindPendingCase(GuildId, 84)!;
+            Assert.NotNull(pending1);
+            Assert.Equal(1, aiCalls);
+
+            var approved = await h.Workflow.ApproveRecommendedAsync(pending1.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.True(approved.Accepted);
+            Assert.Equal(ModerationCaseStatus.Executed, approved.Case!.Status);
+            Assert.False(approved.Case.Execution!.AutoExecuted);
+
+            SeedCachedMessage(h.Cache, 5401, 7104, 84, 999, "111", t0.AddSeconds(3));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(84, false, ModerationRuleKind.NonOpSameThreadRepeat, [5401], [7101, 7102, 7103, 7104], t0.AddSeconds(3)),
+                CancellationToken.None));
+            Assert.Equal(1, aiCalls);
+            Assert.Null(h.CaseStore.FindPendingCase(GuildId, 84));
+            Assert.Null(h.CaseStore.GetCase(2));
+            var mergedExecuted = h.CaseStore.GetCase(pending1.CaseId)!;
+            Assert.Equal(ModerationCaseStatus.Executed, mergedExecuted.Status);
+            Assert.Equal(4, mergedExecuted.EvidenceSnapshots.Count);
+            Assert.Contains(mergedExecuted.OperationLogs, l => l.Action == "合并同事件证据");
+            Assert.Equal(1, h.Ledger.GetUserStatus(GuildId, 84, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+
+            // 2. 管理员判定误报忽略后的同事件后续触发 -> 合并回 DismissedByStaff 单据，不再新开卡
+            SeedCachedMessage(h.Cache, 5501, 7201, 85, 999, "222", t0.AddSeconds(10));
+            SeedCachedMessage(h.Cache, 5501, 7202, 85, 999, "222", t0.AddSeconds(11));
+            SeedCachedMessage(h.Cache, 5501, 7203, 85, 999, "222", t0.AddSeconds(12));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(85, false, ModerationRuleKind.NonOpSameThreadRepeat, [5501], [7201, 7202, 7203], t0.AddSeconds(12)),
+                CancellationToken.None));
+            var pending2 = h.CaseStore.FindPendingCase(GuildId, 85)!;
+            Assert.NotNull(pending2);
+            Assert.Equal(2, aiCalls);
+
+            var dismissed = await h.Workflow.DismissByStaffAsync(pending2.CaseId, actorId: 9001, CancellationToken.None);
+            Assert.True(dismissed.Accepted);
+            Assert.Equal(ModerationCaseStatus.DismissedByStaff, dismissed.Case!.Status);
+
+            SeedCachedMessage(h.Cache, 5501, 7204, 85, 999, "222", t0.AddSeconds(13));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(85, false, ModerationRuleKind.NonOpSameThreadRepeat, [5501], [7201, 7202, 7203, 7204], t0.AddSeconds(13)),
+                CancellationToken.None));
+            Assert.Equal(2, aiCalls);
+            Assert.Null(h.CaseStore.FindPendingCase(GuildId, 85));
+            Assert.Null(h.CaseStore.GetCase(3));
+            var mergedDismissed = h.CaseStore.GetCase(pending2.CaseId)!;
+            Assert.Equal(ModerationCaseStatus.DismissedByStaff, mergedDismissed.Status);
+            Assert.Equal(4, mergedDismissed.EvidenceSnapshots.Count);
+            Assert.Contains(mergedDismissed.OperationLogs, l => l.Action == "合并同事件证据");
+            Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 85, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task FirstTier_AutoExecute_RequiresEnabledActiveModeAndHighConfidence()
+    {
+        // 1. 中等置信度不自动执行
+        var dir1 = CreateTempDir();
+        try
+        {
+            await using var h = CreateWorkflowHarness(dir1, (_, _) => Task.FromResult(new TriageVerdict
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.Medium,
+                Summary = "【轻度取卡扫楼】\n- 需要人工复核",
+            }));
+            Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].AutoExecuteTier1 = true));
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, 5101, 6101, 81, 999, "顶", t0);
+
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(81, false, ModerationRuleKind.NonOpCrossThreadSweep, [5101], [6101], t0),
+                CancellationToken.None));
+
+            var pending = h.CaseStore.FindPendingCase(GuildId, 81);
+            Assert.NotNull(pending);
+            Assert.Null(pending.Execution);
+            Assert.Empty(h.Gateway.DmPayloads);
+            Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 81, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir1);
+        }
+
+        // 2. ObserveOnly 模式不执行自动处罚
+        var dir2 = CreateTempDir();
+        try
+        {
+            await using var h = CreateWorkflowHarness(dir2, (_, _) => Task.FromResult(new TriageVerdict
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.High,
+                Summary = "**【OP高频自顶】**\n- 观察模式下仅出卡",
+            }));
+            Assert.Empty(h.ConfigLoader.TryUpdate(c =>
+            {
+                c.GuildConfigs[GuildId].AutoExecuteTier1 = true;
+                c.GuildConfigs[GuildId].Mode = ModerationMode.ObserveOnly;
+            }));
+            var t0 = DateTimeOffset.UtcNow;
+            SeedCachedMessage(h.Cache, 5201, 6201, 82, 999, "顶", t0);
+
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(82, false, ModerationRuleKind.NonOpCrossThreadSweep, [5201], [6201], t0),
+                CancellationToken.None));
+
+            var pending = h.CaseStore.FindPendingCase(GuildId, 82);
+            Assert.NotNull(pending);
+            Assert.Null(pending.Execution);
+            Assert.Empty(h.Gateway.DmPayloads);
+            Assert.Equal(0, h.Ledger.GetUserStatus(GuildId, 82, 7, DateTimeOffset.UtcNow).ActiveStreakCount);
+        }
+        finally
+        {
+            TryDeleteDir(dir2);
+        }
+    }
+
+    [Fact]
     public async Task HandleMessageDeleted_ResolvesFromCacheWithoutSocketThread_AndFiltersInvalidTargets()
     {
         var dir = CreateTempDir();
@@ -618,10 +899,14 @@ public sealed class WorkflowStateMachineTests
         public List<(ulong ChannelId, ulong MessageId)> SentCards { get; } = [];
         public List<(ulong ChannelId, ulong MessageId)> EditedCards { get; } = [];
         public List<PublicityPayload> PublicityPayloads { get; } = [];
+        public List<DmReminderPayload> DmPayloads { get; } = [];
         public int RemoveTimeoutCalls { get; private set; }
 
-        public Task<(bool Sent, string? Error)> SendDmReminderAsync(DmReminderPayload payload, CancellationToken cancellationToken) =>
-            Task.FromResult((true, (string?)null));
+        public Task<(bool Sent, string? Error)> SendDmReminderAsync(DmReminderPayload payload, CancellationToken cancellationToken)
+        {
+            DmPayloads.Add(payload);
+            return Task.FromResult((true, (string?)null));
+        }
 
         public Task<(bool Success, string? Error)> ApplyTimeoutAsync(ulong guildId, ulong userId, TimeSpan duration, string auditReason, CancellationToken cancellationToken) =>
             Task.FromResult((true, (string?)null));

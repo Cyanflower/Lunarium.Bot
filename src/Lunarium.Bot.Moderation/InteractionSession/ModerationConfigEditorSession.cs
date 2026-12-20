@@ -327,6 +327,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                 {title}
                 - 服务器: {context.GuildName} (`{context.GuildId}`)
                 - 运行模式: {FormatMode(config.Mode)}
+                - 首次第 1 档自动执行: {(config.AutoExecuteTier1 ? "已开启（需 Active 模式）" : "已关闭")}
                 """);
             if (interactive)
             {

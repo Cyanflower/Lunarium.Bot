@@ -82,6 +82,8 @@ public sealed record CaseExecutionInput
     public required int Tier { get; init; }
     public required bool ApplyOpThreadPenalty { get; init; }
     public required string EffectiveReason { get; init; }
+    /// <summary>是否为首次违规 + AI High 置信度触发的第 1 档自动执行。</summary>
+    public bool AutoExecuted { get; init; }
     /// <summary>可选：面向用户私信提醒的中性说明（留空时由触发规则生成，避免直接发送内部 AI 审单摘要）。</summary>
     public string? DmNoticeReason { get; init; }
     public int? CustomTimeoutMinutes { get; init; }
@@ -175,7 +177,7 @@ public sealed class EnforcementExecutor
                 customThreadDurationMinutes: input.CustomThreadDurationMinutes,
                 customThreadPermanent: input.CustomThreadPermanent);
 
-            var execution = BuildInitialExecutionState(current, plan, input.EffectiveReason, input.DmNoticeReason);
+            var execution = BuildInitialExecutionState(current, plan, input.EffectiveReason, input.DmNoticeReason, input.AutoExecuted);
 
             current = (await _caseStore.UpdateCaseAsync(caseId, c =>
             {
@@ -186,8 +188,10 @@ public sealed class EnforcementExecutor
                 {
                     Timestamp = now,
                     ActorId = actorId,
-                    Action = "审批执行",
-                    Detail = $"按第 {plan.Tier} 档开始执行" + (plan.CustomOverrideNote is null ? string.Empty : $"（{plan.CustomOverrideNote}）"),
+                    Action = input.AutoExecuted ? "自动执行第1档" : "审批执行",
+                    Detail = input.AutoExecuted
+                        ? "首次违规 + AI High 置信度 Escalate，系统自动按第 1 档执行"
+                        : $"按第 {plan.Tier} 档开始执行" + (plan.CustomOverrideNote is null ? string.Empty : $"（{plan.CustomOverrideNote}）"),
                 });
             }))!;
         }
@@ -566,7 +570,8 @@ public sealed class EnforcementExecutor
         ModerationCase modCase,
         ResolvedPunishmentPlan plan,
         string effectiveReason,
-        string? dmNoticeReason)
+        string? dmNoticeReason,
+        bool autoExecuted)
     {
         var threadSteps = new List<ThreadExecutionStep>();
         if (plan.ApplyOpThreadPenalty && plan.ThreadAction != ThreadEnforcementAction.None)
@@ -588,6 +593,7 @@ public sealed class EnforcementExecutor
         {
             AppliedTier = plan.Tier,
             ApplyOpThreadPenalty = plan.ApplyOpThreadPenalty,
+            AutoExecuted = autoExecuted,
             EffectiveReason = effectiveReason.Trim(),
             DmNoticeReason = string.IsNullOrWhiteSpace(dmNoticeReason) ? null : dmNoticeReason.Trim(),
             CustomOverrideNote = plan.CustomOverrideNote,

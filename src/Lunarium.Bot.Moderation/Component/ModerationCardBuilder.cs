@@ -145,6 +145,7 @@ public static class ModerationCardBuilder
             - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}
             - 来源: {(modCase.Source == ModerationCaseSource.ManualCommand ? "管理手动处罚" : "自动检测 + 审单")}
             {(modCase.Execution is { } exec ? $"- 生效档位: 第 {exec.AppliedTier} 档（账本 {(exec.LedgerRecordId is { } rid ? ViolationRecord.FormatId(rid) : "未记账")}）" : string.Empty)}
+            {(modCase.Execution is { AutoExecuted: true } autoExec ? $"- 执行方式: ⚡ 系统自动执行第 {autoExec.AppliedTier} 档（首次违规 + AI High 置信度）" : string.Empty)}
             {(lastLog is not null ? $"- 最新操作: {FormatActor(lastLog.ActorId)} · {lastLog.Action}（{Flatten(lastLog.Detail, 120)}）" : string.Empty)}
             """);
             container.WithSeparator();
@@ -382,6 +383,15 @@ public static class ModerationCardBuilder
         sb.AppendLine($"- 触发规则: {FormatRules(modCase.TriggeredRules)}");
         sb.AppendLine($"- 涉事帖子（{modCase.InvolvedThreadIds.Count}）: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}");
 
+        if (modCase.Execution is { AutoExecuted: true } autoExec)
+        {
+            sb.AppendLine($"- 执行方式: ⚡ **系统自动执行第 {autoExec.AppliedTier} 档**（首次违规 + AI High 置信度）");
+            if (autoExec.LedgerRecordId is { } autoRecordId)
+            {
+                sb.AppendLine($"- 复核提示: 如判定有误，可使用 `/风控 撤销 {ViolationRecord.FormatId(autoRecordId)}` 回滚账本记录");
+            }
+        }
+
         if (modCase.Status == ModerationCaseStatus.PendingReview)
         {
             var spec = PunishmentTierTable.GetSpec(recommendedTier);
@@ -451,7 +461,9 @@ public static class ModerationCardBuilder
     private static string BuildExecutionResultBlock(CaseExecutionState exec)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"### ⚖️ 执行详情（第 {exec.AppliedTier} 档）");
+        sb.AppendLine(exec.AutoExecuted
+            ? $"### ⚡ 自动执行详情（第 {exec.AppliedTier} 档）"
+            : $"### ⚖️ 执行详情（第 {exec.AppliedTier} 档）");
         sb.AppendLine($"- 原因: {Flatten(exec.EffectiveReason, 200)}");
 
         if (!string.IsNullOrWhiteSpace(exec.CustomOverrideNote))

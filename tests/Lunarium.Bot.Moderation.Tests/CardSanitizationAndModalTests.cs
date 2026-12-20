@@ -281,6 +281,25 @@ public sealed class CardSanitizationAndModalTests
         Assert.True(System.Text.RegularExpressions.Regex.Matches(statusText, "<#").Count <= 3);
         var dismissedStatusText = CollectAllTextDisplays(ModerationCardBuilder.BuildAuditStatusCard(modCase));
         Assert.Contains("⚪ 无需人工审批（AI 已留档）", dismissedStatusText, StringComparison.Ordinal);
+
+        modCase.Status = ModerationCaseStatus.Executed;
+        modCase.Execution = new CaseExecutionState
+        {
+            AppliedTier = 1,
+            ApplyOpThreadPenalty = true,
+            AutoExecuted = true,
+            EffectiveReason = "首次违规自动执行",
+            LedgerRecordId = 7,
+        };
+        var autoExecutedText = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(modCase, new UserViolationStatus
+        {
+            ActiveStreakCount = 1,
+            RecommendedTier = 2,
+            ActiveRecords = [],
+            RecentRecords = [],
+        }));
+        Assert.Contains("系统自动执行第 1 档", autoExecutedText, StringComparison.Ordinal);
+        Assert.Contains("/风控 撤销 V-00007", autoExecutedText, StringComparison.Ordinal);
     }
 
     private static int CountLinesContaining(string text, string value) =>
