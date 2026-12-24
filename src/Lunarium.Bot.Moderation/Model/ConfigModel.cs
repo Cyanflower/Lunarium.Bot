@@ -100,10 +100,24 @@ public static class ModerationModeExtensions
     };
 }
 
+/// <summary>AI 预审引擎模式（支持通过 <c>/维护 编辑配置</c> 热切换）。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TriageMode>))]
+public enum TriageMode
+{
+    /// <summary>单智能体多轮工具预审模式（旧版兼容回退选项）。</summary>
+    Single = 0,
+
+    /// <summary>MAGI 合议庭模式（KANT-1 / MILL-2 / ARISTOTLE-3 独立盲审与条件交锋 + SOLOMON-0 终审）。</summary>
+    MagiCouncil = 1,
+}
+
 public sealed class GuildConfig : IValidatableObject
 {
     /// <summary>当前服务器的风控运行模式（默认 <see cref="ModerationMode.Active"/>；支持通过 /维护 编辑配置 热切换）。</summary>
     public ModerationMode Mode { get; set; } = ModerationMode.Active;
+
+    /// <summary>AI 预审引擎模式（默认 <see cref="TriageMode.MagiCouncil"/>；支持通过 /维护 编辑配置 热切换回单审）。</summary>
+    public TriageMode TriageMode { get; set; } = TriageMode.MagiCouncil;
 
     /// <summary>前 3 次温和提醒档（第 1~3 档）且 AI 预审为 High 置信度 Escalate、非疑似脚本/反规避时，自动发送提醒并记账（需 Active 模式，默认关闭）。</summary>
     public bool AutoNotify { get; set; }
@@ -135,6 +149,7 @@ public sealed class GuildConfig : IValidatableObject
     public GuildConfig GetDeepCopy() => new()
     {
         Mode = Mode,
+        TriageMode = TriageMode,
         AutoNotify = AutoNotify,
         MonitorForumChannelIds = [.. MonitorForumChannelIds],
         StaffRoleIds = [.. StaffRoleIds],
@@ -153,6 +168,13 @@ public sealed class GuildConfig : IValidatableObject
             yield return new ValidationResult(
                 $"必须是 Active / ObserveOnly / ReadOnly 之一，当前值为 '{Mode}'",
                 [nameof(Mode)]);
+        }
+
+        if (!Enum.IsDefined(TriageMode))
+        {
+            yield return new ValidationResult(
+                $"必须是 Single / MagiCouncil 之一，当前值为 '{TriageMode}'",
+                [nameof(TriageMode)]);
         }
 
         foreach (var result in ConfigValidation.CheckIdList(MonitorForumChannelIds, nameof(MonitorForumChannelIds)))
@@ -194,11 +216,11 @@ public static class ModerationThresholdLimits
     public const int CleanResetDaysMin = 1;
     public const int CleanResetDaysMax = 365;
 
-    public const int NonOpFloodWindowHoursMin = 1;
-    public const int NonOpFloodWindowHoursMax = 24;
+    public const int NonOpSingleThreadMaxPerHourMin = 1;
+    public const int NonOpSingleThreadMaxPerHourMax = 20;
 
-    public const int NonOpFloodMinCountMin = 2;
-    public const int NonOpFloodMinCountMax = 50;
+    public const int NonOpSingleThreadMaxPerDayMin = 1;
+    public const int NonOpSingleThreadMaxPerDayMax = 100;
 
     public const int CrossThreadWindowMinutesMin = 1;
     public const int CrossThreadWindowMinutesMax = 180;
@@ -240,8 +262,8 @@ public static class ModerationThresholdLimits
     public static bool IsValidBurstMergeMinutes(int value) => value is >= BurstMergeMinutesMin and <= BurstMergeMinutesMax;
     public static bool IsValidOpOtherReplyExemptMinutes(int value) => value is >= OpOtherReplyExemptMinutesMin and <= OpOtherReplyExemptMinutesMax;
     public static bool IsValidCleanResetDays(int value) => value is >= CleanResetDaysMin and <= CleanResetDaysMax;
-    public static bool IsValidNonOpFloodWindowHours(int value) => value is >= NonOpFloodWindowHoursMin and <= NonOpFloodWindowHoursMax;
-    public static bool IsValidNonOpFloodMinCount(int value) => value is >= NonOpFloodMinCountMin and <= NonOpFloodMinCountMax;
+    public static bool IsValidNonOpSingleThreadMaxPerHour(int value) => value is >= NonOpSingleThreadMaxPerHourMin and <= NonOpSingleThreadMaxPerHourMax;
+    public static bool IsValidNonOpSingleThreadMaxPerDay(int value) => value is >= NonOpSingleThreadMaxPerDayMin and <= NonOpSingleThreadMaxPerDayMax;
     public static bool IsValidCrossThreadWindowMinutes(int value) => value is >= CrossThreadWindowMinutesMin and <= CrossThreadWindowMinutesMax;
     public static bool IsValidCrossThreadMinThreads(int value) => value is >= CrossThreadMinThreadsMin and <= CrossThreadMinThreadsMax;
     public static bool IsValidNewThreadMaxAgeDays(int value) => value is >= NewThreadMaxAgeDaysMin and <= NewThreadMaxAgeDaysMax;
@@ -263,8 +285,8 @@ public sealed class RuleThresholds : IValidatableObject
     public int OpOtherReplyExemptMinutes { get; set; } = 10;
     public int CleanResetDays { get; set; } = 7;
 
-    public int NonOpFloodWindowHours { get; set; } = 24;
-    public int NonOpFloodMinCount { get; set; } = 4;
+    public int NonOpSingleThreadMaxPerHour { get; set; } = 2;
+    public int NonOpSingleThreadMaxPerDay { get; set; } = 12;
     public int CrossThreadWindowMinutes { get; set; } = 10;
     public int CrossThreadMinThreads { get; set; } = 16;
 
@@ -287,8 +309,8 @@ public sealed class RuleThresholds : IValidatableObject
         BurstMergeMinutes = BurstMergeMinutes,
         OpOtherReplyExemptMinutes = OpOtherReplyExemptMinutes,
         CleanResetDays = CleanResetDays,
-        NonOpFloodWindowHours = NonOpFloodWindowHours,
-        NonOpFloodMinCount = NonOpFloodMinCount,
+        NonOpSingleThreadMaxPerHour = NonOpSingleThreadMaxPerHour,
+        NonOpSingleThreadMaxPerDay = NonOpSingleThreadMaxPerDay,
         CrossThreadWindowMinutes = CrossThreadWindowMinutes,
         CrossThreadMinThreads = CrossThreadMinThreads,
         NewThreadMaxAgeDays = NewThreadMaxAgeDays,
@@ -333,18 +355,25 @@ public sealed class RuleThresholds : IValidatableObject
                 [nameof(CleanResetDays)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidNonOpFloodWindowHours(NonOpFloodWindowHours))
+        if (!ModerationThresholdLimits.IsValidNonOpSingleThreadMaxPerHour(NonOpSingleThreadMaxPerHour))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.NonOpFloodWindowHoursMin} 到 {ModerationThresholdLimits.NonOpFloodWindowHoursMax} 之间",
-                [nameof(NonOpFloodWindowHours)]);
+                $"必须在 {ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMin} 到 {ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMax} 之间",
+                [nameof(NonOpSingleThreadMaxPerHour)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidNonOpFloodMinCount(NonOpFloodMinCount))
+        if (!ModerationThresholdLimits.IsValidNonOpSingleThreadMaxPerDay(NonOpSingleThreadMaxPerDay))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.NonOpFloodMinCountMin} 到 {ModerationThresholdLimits.NonOpFloodMinCountMax} 之间",
-                [nameof(NonOpFloodMinCount)]);
+                $"必须在 {ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMin} 到 {ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMax} 之间",
+                [nameof(NonOpSingleThreadMaxPerDay)]);
+        }
+
+        if (NonOpSingleThreadMaxPerHour > NonOpSingleThreadMaxPerDay)
+        {
+            yield return new ValidationResult(
+                $"不能大于 {nameof(NonOpSingleThreadMaxPerDay)}（{NonOpSingleThreadMaxPerDay}）",
+                [nameof(NonOpSingleThreadMaxPerHour)]);
         }
 
         if (!ModerationThresholdLimits.IsValidCrossThreadWindowMinutes(CrossThreadWindowMinutes))

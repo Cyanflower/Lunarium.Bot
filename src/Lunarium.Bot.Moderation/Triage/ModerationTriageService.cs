@@ -29,21 +29,27 @@ public sealed class ModerationTriageService
     private readonly ILogger _logger;
     private readonly ConfigLoader<ModerationConfig> _configLoader;
     private readonly IAiAgentRunner _agentRunner;
+    private readonly IAiClient? _aiClient;
     private readonly ForumMessageCache _cache;
     private readonly ViolationLedgerService _ledger;
+    private readonly ScriptPenaltyService? _scriptPenalties;
 
     public ModerationTriageService(
         ILogger logger,
         ConfigLoader<ModerationConfig> configLoader,
         IAiAgentRunner agentRunner,
         ForumMessageCache cache,
-        ViolationLedgerService ledger)
+        ViolationLedgerService ledger,
+        IAiClient? aiClient = null,
+        ScriptPenaltyService? scriptPenalties = null)
     {
         _logger = logger.ForContext("Triage.ModerationTriageService");
         _configLoader = configLoader;
         _agentRunner = agentRunner;
+        _aiClient = aiClient;
         _cache = cache;
         _ledger = ledger;
+        _scriptPenalties = scriptPenalties;
     }
 
     /// <summary>执行 AI 预审；永不抛出业务异常，故障时自动降级为转交人工审批。</summary>
@@ -52,8 +58,9 @@ public sealed class ModerationTriageService
         int cleanResetDays,
         CancellationToken cancellationToken,
         int newThreadMaxAgeDays = 30,
-        int burstMergeMinutes = 2) =>
-        EvaluateAsync(trigger, cleanResetDays, snapshotCutoff: null, cancellationToken, newThreadMaxAgeDays, burstMergeMinutes);
+        int burstMergeMinutes = 2,
+        TriageMode? triageModeOverride = null) =>
+        EvaluateAsync(trigger, cleanResetDays, snapshotCutoff: null, cancellationToken, newThreadMaxAgeDays, burstMergeMinutes, triageModeOverride);
 
     /// <summary>
     /// 执行 AI 预审（支持传入 <paramref name="snapshotCutoff"/> 用于按历史触发时刻做离线回放评测）。
@@ -64,12 +71,62 @@ public sealed class ModerationTriageService
         DateTimeOffset? snapshotCutoff,
         CancellationToken cancellationToken,
         int newThreadMaxAgeDays = 30,
-        int burstMergeMinutes = 2)
+        int burstMergeMinutes = 2,
+        TriageMode? triageModeOverride = null)
     {
         var aiConfig = _configLoader.Value.AiConfig;
         if (!aiConfig.Enabled)
         {
             return BuildFallback(trigger, "已关闭 AI 预审（AiConfig.Enabled = false），直接转人工审批");
+        }
+
+        var effectiveMode = triageModeOverride
+                            ?? (_configLoader.Value.GuildConfigs.TryGetValue(trigger.GuildId, out var guildConfig)
+                                ? guildConfig.TriageMode
+                                : TriageMode.MagiCouncil);
+
+        if (effectiveMode == TriageMode.MagiCouncil && _aiClient is not null)
+        {
+            if (!_aiClient.IsAvailable)
+            {
+                _logger.Warning("MAGI 合议庭未配置 API Key，已降级转人工: GuildId={GuildId}, UserId={UserId}",
+                    trigger.GuildId, trigger.UserId);
+                return BuildFallback(trigger, "未配置 AI API Key（密钥文件、环境变量与运行期均未设置），已跳过 AI 预审并转人工审批");
+            }
+
+            try
+            {
+                var magiRunner = new MagiCouncilTriageRunner(_logger, _aiClient, _cache, _ledger, _scriptPenalties);
+                return await magiRunner.RunAsync(
+                    trigger,
+                    aiConfig,
+                    cleanResetDays,
+                    snapshotCutoff,
+                    newThreadMaxAgeDays,
+                    burstMergeMinutes,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (AiResponseFormatException ex)
+            {
+                _logger.Warning(
+                    ex,
+                    "MAGI 合议输出格式异常，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}, ResponseLength={Length}, ResponseHash={Hash}",
+                    trigger.GuildId,
+                    trigger.UserId,
+                    ex.ResponseBody?.Length ?? 0,
+                    ShortResponseHash(ex.ResponseBody));
+                return BuildFallback(trigger, "AI 预审异常（AiResponseFormatException），已自动转交人工审批");
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "MAGI 合议失败，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
+                    trigger.GuildId, trigger.UserId);
+                return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
+            }
         }
 
         if (!_agentRunner.IsAvailable)
@@ -113,9 +170,13 @@ public sealed class ModerationTriageService
                 cancellationToken);
 
             var verdict = agentResult.Output;
+            var isScriptDetected = trigger.MatchedRules.Contains(ModerationRuleKind.ScriptPatternSuspected)
+                                   || verdict.ScriptSuspected;
             var escalatedByLowConfidence = verdict.Decision == TriageDecision.Dismiss
                                            && verdict.Confidence == TriageConfidence.Low;
-            var shouldEscalate = verdict.Decision == TriageDecision.Escalate || escalatedByLowConfidence;
+            var shouldEscalate = verdict.Decision == TriageDecision.Escalate
+                                 || escalatedByLowConfidence
+                                 || isScriptDetected;
 
             var verifiedThreads = VerifyThreadIds(trigger, verdict.InvolvedThreadIds);
             var verifiedMessages = VerifyMessageIds(trigger, verdict.KeyEvidenceMessageIds);
@@ -129,10 +190,11 @@ public sealed class ModerationTriageService
                 Summary = string.IsNullOrWhiteSpace(verdict.Summary)
                     ? TriageTextSanitizer.NormalizeSummary(trigger.Summary)
                     : TriageTextSanitizer.NormalizeSummary(verdict.Summary),
-                AntiEvasionSuspected = verdict.AntiEvasionSuspected,
-                AntiEvasionNote = verdict.AntiEvasionSuspected && !string.IsNullOrWhiteSpace(verdict.AntiEvasionNote)
+                AntiEvasionSuspected = verdict.AntiEvasionSuspected || verdict.ScriptSuspected,
+                AntiEvasionNote = (verdict.AntiEvasionSuspected || verdict.ScriptSuspected) && !string.IsNullOrWhiteSpace(verdict.AntiEvasionNote)
                     ? TriageTextSanitizer.ToPlainText(verdict.AntiEvasionNote, TriageTextSanitizer.AntiEvasionNoteMaxLength)
                     : null,
+                ScriptSuspected = verdict.ScriptSuspected,
                 AiFallback = false,
                 EscalatedDueToLowConfidence = escalatedByLowConfidence,
                 TurnsUsed = agentResult.TurnsUsed,

@@ -61,7 +61,7 @@ public sealed class WorkflowStateMachineTests
 
             // 第 2 次同用户触发 -> 直接原地合并进已有 Pending 单据，不重调 AI、不新发卡、仅原地 Edit 刷新
             var accepted2 = await h.Workflow.ProcessTriggerForTestAsync(
-                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpSameThreadFlood, [5002], [6002], t0.AddSeconds(15)),
+                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpSingleThreadFreq, [5002], [6002], t0.AddSeconds(15)),
                 CancellationToken.None);
             Assert.True(accepted2);
             Assert.Equal(1, aiCalls); // 未重调 AI
@@ -74,15 +74,15 @@ public sealed class WorkflowStateMachineTests
             Assert.Equal(2, merged.TriggeredRules.Count);
             Assert.Equal(2, merged.EvidenceSnapshots.Count);
             Assert.Contains("跨贴连续扫版", merged.TriggerSummary);
-            Assert.Contains("单帖连续刷楼", merged.TriggerSummary);
+            Assert.Contains("单帖超频顶帖", merged.TriggerSummary);
             Assert.Contains(merged.OperationLogs, l => l.Action == "合并新触发证据");
 
             // 第 3 次仍命中同一规则：摘要不重复拼接，证据合并日志在落盘时折叠为一条并累计次数
             Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
-                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpSameThreadFlood, [5002], [6002], t0.AddSeconds(20)),
+                MakeTrigger(42, isOp: false, ModerationRuleKind.NonOpSingleThreadFreq, [5002], [6002], t0.AddSeconds(20)),
                 CancellationToken.None));
             var mergedAgain = h.CaseStore.GetCase(pending.CaseId)!;
-            Assert.Equal(1, CountOccurrences(mergedAgain.TriggerSummary, "单帖连续刷楼"));
+            Assert.Equal(1, CountOccurrences(mergedAgain.TriggerSummary, "单帖超频顶帖"));
             Assert.Equal(2, mergedAgain.TriggerSummaries.Count);
             var mergeLog = Assert.Single(mergedAgain.OperationLogs, l => l.Action == "合并新触发证据");
             Assert.Equal(2, mergeLog.RepeatCount);
@@ -114,16 +114,17 @@ public sealed class WorkflowStateMachineTests
             var t0 = DateTimeOffset.UtcNow;
             SeedCachedMessage(h.Cache, 5001, 6001, 77, 999, "哈哈", t0);
 
-            // 1. AI 放行 -> 仅往 AuditLogChannelId 发灰卡，不打扰 ReviewChannelId
+            // 1. AI 放行 -> 往 AuditLogChannelId 发完整灰卡，并往 ReviewChannelId 发极简跳转短卡片
             Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
                 MakeTrigger(77, false, ModerationRuleKind.NonOpSameThreadRepeat, [5001], [6001], t0),
                 CancellationToken.None));
             Assert.Equal(1, aiCalls);
-            Assert.DoesNotContain(h.Gateway.SentCards, c => c.ChannelId == ReviewChannelId);
+            Assert.Single(h.Gateway.SentCards, c => c.ChannelId == ReviewChannelId);
             Assert.Single(h.Gateway.SentCards, c => c.ChannelId == AuditLogChannelId);
 
             var dismissedCase = h.CaseStore.GetCase(1)!;
             Assert.Equal(ModerationCaseStatus.DismissedByAi, dismissedCase.Status);
+            Assert.NotEqual(0UL, dismissedCase.ReviewDismissNoticeMessageId);
 
             // 2. 同规则 2 分钟内再触发 -> 被 10 分钟静默冷却拦截
             Assert.False(await h.Workflow.ProcessTriggerForTestAsync(
@@ -137,12 +138,13 @@ public sealed class WorkflowStateMachineTests
                 CancellationToken.None));
             Assert.Equal(2, aiCalls);
 
-            // 4. 管理员点灰卡上的「⬆️ 人工捞回转审」-> 转 PendingReview + 发审批卡 + 刷新灰卡
+            // 4. 管理员点灰卡上的「⬆️ 人工捞回转审」-> 转 PendingReview + 发审批卡 + 原地刷新灰卡与短卡片
             var reopened = await h.Workflow.ReopenAiDismissedAsync(dismissedCase.CaseId, actorId: 9001, CancellationToken.None);
             Assert.True(reopened.Accepted);
             Assert.Equal(ModerationCaseStatus.PendingReview, reopened.Case!.Status);
-            Assert.Single(h.Gateway.SentCards, c => c.ChannelId == ReviewChannelId);
+            Assert.Equal(3, h.Gateway.SentCards.Count(c => c.ChannelId == ReviewChannelId));
             Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == AuditLogChannelId && e.MessageId == dismissedCase.AuditLogMessageId);
+            Assert.Contains(h.Gateway.EditedCards, e => e.ChannelId == ReviewChannelId && e.MessageId == dismissedCase.ReviewDismissNoticeMessageId);
 
             // 5. 管理员判「❌ 误报忽略」-> DismissedByStaff + 刷新双卡 + 不记账
             var staffDismissed = await h.Workflow.DismissByStaffAsync(dismissedCase.CaseId, actorId: 9002, CancellationToken.None);

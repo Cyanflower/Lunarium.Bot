@@ -238,8 +238,8 @@ public sealed class RuleThresholds : IValidatableObject
     public int OpOtherReplyExemptMinutes { get; set; } = 10;
     public int CleanResetDays { get; set; } = 7;
 
-    public int NonOpFloodWindowHours { get; set; } = 24;
-    public int NonOpFloodMinCount { get; set; } = 4;
+    public int NonOpSingleThreadMaxPerHour { get; set; } = 2;
+    public int NonOpSingleThreadMaxPerDay { get; set; } = 12;
     public int CrossThreadWindowMinutes { get; set; } = 10;
     public int CrossThreadMinThreads { get; set; } = 16;
 
@@ -298,7 +298,7 @@ public sealed class RuleThresholds : IValidatableObject
 
 | 规则枚举 | 适用身份 | 触发条件 | 关键边界处理 |
 |---|---|---|---|
-| `NonOpSameThreadFlood` | 非 OP | 同帖 24h 内无他人插话且无实质内容，连续发送 **≥ 4 条**低信息量消息（已删消息仍计入） | 出现其他作者、自身实质内容（含 2m 合并撤销）或 Reply 他人即断开游程 |
+| `NonOpSingleThreadFreq` | 非 OP | 同帖（不区分新老帖）1h 内纯顶帖 **> 2 次**，或 24h 内 **> 12 次**（已删消息仍计入） | 与 OP 新帖对齐：按 2m burst 合并计次，紧邻他人发言 ≤ 10m 及 Reply 他人豁免 |
 | `NonOpCrossThreadSweep` | 非 OP | 10 分钟内，在 **≥ 16 个不同帖子**发送低信息量消息（非 Reply 他人） | 同贴连发只记 1 个帖子；触发时收集窗口内全部涉事帖与消息 |
 | `OpNewThreadFreq` | OP（≤ 30d 新帖） | 保护期单帖底线：同新帖 1h 内纯自顶 **> 2 次**，或 24h 内 **> 12 次** | 帖龄优先取 `CreatedAt`，缺失时由 Discord Snowflake 离线反推；新帖**不进入**老帖多作品 A/B 统计 |
 | `OpOldThreadCooldown` | OP（> 30d 老帖） | 同老帖纯自顶相邻间隔 **< 60m** 单次立即触发；**60~110m** 轻度踩线在 24h 内累计 **≥ 2 次**触发 | ≥ 110m（2h 减 10m 容差）放行；同 2m burst 内拆分发言不重复触发冷却 |
@@ -614,3 +614,24 @@ src/
 4. **Phase 4 — 卡片流转、按钮/Modal 交互与 `/风控` 命令**
    - 实现 `ModerationCardBuilder` / `ModerationModalBuilder`、`ModerationButtonModule`、`ModerationCommands` 与 `ModerationBot` 生命周期；
    - 接入 `Lunarium.Bot.slnx`（如确认），全量 `0 Warning / 0 Error` 编译 + 测试全绿。
+
+---
+
+## 6. 2026-12-24 生产增强：MAGI 合议庭、脚本专属档案与 Dismiss 通知短卡
+
+1. **MAGI 合议庭（默认 `GuildConfig.TriageMode = MagiCouncil`，支持 `/维护 编辑配置` 热切换回 `Single`）**
+   - 四个逻辑节点：`KANT-1`（义务论 · 规则底线）、`MILL-2`（伤害原则 · 社区生态）、`ARISTOTLE-3`（衡平法 · 语境与动机）、`SOLOMON-0`（中立终审中枢）。
+   - `Lunarium.Bot.AI` 新增通用 `AiOutputFormat.JsonObject`（对应 `text.format.type = "json_object"`），使 R1、R2、SOLOMON-0 全程共用恒定 `Instructions` 与前置卷宗 KV Cache。
+   - **R1 `1→2` 缓存预热**：先单独运行 `KANT-1` 预热前缀缓存，再并行盲审 `MILL-2` 与 `ARISTOTLE-3`。
+   - **确定性卷宗预装 + 方案 B 声明式补证**：`MagiDossierBuilder` 预装触发点与最短冷却间隔的 ±5 上下文；R1 委员可声明最多 2 条只读补证请求（`get_thread_context` / `get_user_recent_messages`），由代码去重并经本服白名单校验后拼入公共补充查证卷宗，同步公开给 R2 与终审。
+   - **条件交锋与 `AutoNotify` 3:0 全票锁**：仅在 R1 投票/反规避/脚本存在分歧、含 `Low` 置信度或产生有效补证时进入 1 轮 R2 交锋；`AutoNotify` 在 MAGI 模式下额外要求最终 **3:0 全票 Escalate** 且 `ScriptSuspected == false` 且 `AntiEvasionSuspected == false`。
+   - **审单卡片与笔录**：主审计卡片显示票型与三人一句话核心意见 + `SOLOMON-0` 摘要，并附 `⚖️ 合议笔录` 按钮（ephemeral 展示完整 R1/补证/R2/少数派回应）。
+
+2. **疑似脚本独立档案与 `3→4→6→8` 跳级**
+   - 将 `TriageVerdict.ScriptSuspected` / `TriageSnapshot.ScriptSuspected` 从广义 `AntiEvasionSuspected` 拆出；规则命中 `ScriptPatternSuspected` 或 AI 标 `ScriptSuspected = true` 均视为脚本案件（永不自动执行，强制人工审批）。
+   - 独立永久档案：`DocumentStore/ModerationScriptPenalties.json`（编号 `SP-XXXXX`，**不随常规 7 天清零**）；仅在管理员正式审批执行后幂等写入一次；`/风控 撤销 V-XXXXX` 自动联动软撤销关联的 `SP-XXXXX`；`/风控 查询` 同步展示脚本档案记录。
+   - 推荐档位：`existingMaxTier = max(常规活跃最高档, 脚本档案未撤销最高档)` → `>=6`（或活跃 ≥6 次）建议 **8 档**；`>=4`（或活跃 ≥4 次）建议 **6 档**；有脚本前科或活跃 == 3 次建议 **4 档**；其余建议 **3 档**。
+
+3. **AI `Dismiss` 管理频道极简跳转短卡片**
+   - 当 AI 判定 `Dismiss` 且 `ReviewChannelId != 0 && ReviewChannelId != AuditLogChannelId` 时，先发送完整灰卡至 `AuditLogChannelId`，再往 `ReviewChannelId` 发送极简短卡片：`## [{触发类型}] - AI 已驳回触发: 判定为正常互动/误报` + 分隔线 + 日志频道灰卡跳转 URL。
+   - 若管理员从日志频道点击「⬆️ 人工捞回转审」，同步原地编辑该短卡片并追加 `⬆️ 已由 <@actor> 人工捞回转审`。

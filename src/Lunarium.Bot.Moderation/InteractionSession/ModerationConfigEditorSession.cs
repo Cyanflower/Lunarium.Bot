@@ -35,6 +35,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
     public const string ActionSetModeObserve = "modeObserve";
     public const string ActionSetModeReadOnly = "modeReadOnly";
     public const string ActionToggleAutoNotify = "toggleAutoNotify";
+    public const string ActionToggleTriageMode = "toggleTriageMode";
     public const string ActionEditRoles = "editRoles";
     public const string ActionEditForums = "editForums";
     public const string ActionEditChannels = "editChannels";
@@ -211,6 +212,16 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
         }
     }
 
+    public void ToggleTriageMode()
+    {
+        lock (_sync)
+        {
+            _guildConfig.TriageMode = _guildConfig.TriageMode == TriageMode.MagiCouncil
+                ? TriageMode.Single
+                : TriageMode.MagiCouncil;
+        }
+    }
+
     public void SetRoles(IReadOnlyList<ulong> staffRoleIds, IReadOnlyList<ulong> exemptRoleIds)
     {
         ArgumentNullException.ThrowIfNull(staffRoleIds);
@@ -264,15 +275,15 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
     }
 
     public void SetNonOpThresholds(
-        int floodWindowHours,
-        int floodMinCount,
+        int singleThreadMaxPerHour,
+        int singleThreadMaxPerDay,
         int crossThreadWindowMinutes,
         int crossThreadMinThreads)
     {
         lock (_sync)
         {
-            _guildConfig.Thresholds.NonOpFloodWindowHours = floodWindowHours;
-            _guildConfig.Thresholds.NonOpFloodMinCount = floodMinCount;
+            _guildConfig.Thresholds.NonOpSingleThreadMaxPerHour = singleThreadMaxPerHour;
+            _guildConfig.Thresholds.NonOpSingleThreadMaxPerDay = singleThreadMaxPerDay;
             _guildConfig.Thresholds.CrossThreadWindowMinutes = crossThreadWindowMinutes;
             _guildConfig.Thresholds.CrossThreadMinThreads = crossThreadMinThreads;
         }
@@ -348,7 +359,8 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                 {title}
                 - 服务器: {context.GuildName} (`{context.GuildId}`)
                 - 运行模式: {FormatMode(config.Mode)}
-                - 自动提醒（前 3 次）: {(config.AutoNotify ? "已开启（需 Active 模式 + AI High + 非疑似脚本）" : "已关闭")}
+                - AI 预审模式: {FormatTriageMode(config.TriageMode)}
+                - 自动提醒（前 3 次）: {(config.AutoNotify ? "已开启（需 Active + AI High + 非脚本/反规避" + (config.TriageMode == TriageMode.MagiCouncil ? " + 3:0全票" : string.Empty) + "）" : "已关闭")}
                 """);
             if (interactive)
             {
@@ -377,6 +389,12 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                         customId: customIdFactory!(ActionToggleAutoNotify),
                         style: config.AutoNotify ? ButtonStyle.Success : ButtonStyle.Secondary,
                         emote: new Emoji(config.AutoNotify ? "⚡" : "🔕"),
+                        disabled: disabled);
+                    row.WithButton(
+                        label: config.TriageMode == TriageMode.MagiCouncil ? "AI：MAGI合议" : "AI：单审",
+                        customId: customIdFactory!(ActionToggleTriageMode),
+                        style: config.TriageMode == TriageMode.MagiCouncil ? ButtonStyle.Primary : ButtonStyle.Secondary,
+                        emote: new Emoji(config.TriageMode == TriageMode.MagiCouncil ? "⚖️" : "🤖"),
                         disabled: disabled);
                 });
             }
@@ -435,7 +453,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             container.WithTextDisplay($"""
                 ### 规则阈值
                 - 基础与豁免: 有效字数 ≥ **{thresholds.MinSubstantiveChars}** 字 · 连发合并 **{thresholds.BurstMergeMinutes}** 分钟 · 他人回复豁免 **{thresholds.OpOtherReplyExemptMinutes}** 分钟 · 清零 **{thresholds.CleanResetDays}** 天
-                - 非 OP 规则: 单帖刷楼 **{thresholds.NonOpFloodWindowHours}** 小时内连续 ≥ **{thresholds.NonOpFloodMinCount}** 条 · 跨贴扫版 **{thresholds.CrossThreadWindowMinutes}** 分钟内 ≥ **{thresholds.CrossThreadMinThreads}** 帖
+                - 非 OP 规则: 单帖超频（1h ≤ **{thresholds.NonOpSingleThreadMaxPerHour}** 次 / 24h ≤ **{thresholds.NonOpSingleThreadMaxPerDay}** 次）· 跨贴扫版 **{thresholds.CrossThreadWindowMinutes}** 分钟内 ≥ **{thresholds.CrossThreadMinThreads}** 帖
                 - OP 单帖: ≤ **{thresholds.NewThreadMaxAgeDays}** 天新帖（1h ≤ **{thresholds.NewThreadMaxPerHour}** 次 / 24h ≤ **{thresholds.NewThreadMaxPerDay}** 次）· 老帖冷却（&lt; **{thresholds.OldThreadImmediateCooldownMinutes}** 分钟即触发 / &lt; **{thresholds.OldThreadSoftCooldownMinutes}** 分钟累计 ≥ **{thresholds.OldThreadSoftViolationMinCount}** 次）
                 - 老帖 A/B 节奏: A 窗 **{thresholds.OldMultiRhythmAWindowMinutes}** 分钟 ≤ **{thresholds.OldMultiRhythmAMaxBumps}** 次 · B 窗 **{thresholds.OldMultiRhythmBWindowMinutes}** 分钟 ≤ **{thresholds.OldMultiRhythmBMaxBumps}** 次
                 """);
@@ -509,9 +527,16 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             }
         });
 
-        // 交互态总组件数 28（Discord Component V2 上限 40），为后续字段留出充足余量。
+        // 交互态总组件数 29（Discord Component V2 上限 40），为后续字段留出充足余量。
         return component.Build();
     }
+
+    private static string FormatTriageMode(TriageMode mode) => mode switch
+    {
+        TriageMode.MagiCouncil => "⚖️ MAGI 合议庭（`MagiCouncil`）— 3 角色盲审与条件交锋 + SOLOMON-0 终审",
+        TriageMode.Single => "🤖 单审（`Single`）— 单智能体多轮工具预审",
+        _ => mode.ToString(),
+    };
 
     private static string FormatMode(ModerationMode mode) => mode switch
     {

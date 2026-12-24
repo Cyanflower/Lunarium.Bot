@@ -88,6 +88,104 @@ public sealed class EvidenceSnapshot
     };
 }
 
+/// <summary>MAGI 合议庭单个委员的初审与交锋意见记录。</summary>
+public sealed class CouncilMemberOpinion
+{
+    public string Role { get; init; } = string.Empty;
+    public TriageDecision Vote { get; init; }
+    public TriageConfidence Confidence { get; init; }
+    public bool AntiEvasionSuspected { get; init; }
+    public bool ScriptSuspected { get; init; }
+    public string OneLiner { get; init; } = string.Empty;
+    public string Statement { get; init; } = string.Empty;
+    public string Challenge { get; init; } = string.Empty;
+
+    public TriageDecision? RevisedVote { get; set; }
+    public TriageConfidence? RevisedConfidence { get; set; }
+    public bool? RevisedAntiEvasionSuspected { get; set; }
+    public bool? RevisedScriptSuspected { get; set; }
+    public bool ChangedMind { get; set; }
+    public string? Rebuttal { get; set; }
+    public string? RevisedOneLiner { get; set; }
+
+    public TriageDecision EffectiveVote => RevisedVote ?? Vote;
+    public TriageConfidence EffectiveConfidence => RevisedConfidence ?? Confidence;
+    public string EffectiveOneLiner => !string.IsNullOrWhiteSpace(RevisedOneLiner) ? RevisedOneLiner : OneLiner;
+
+    public CouncilMemberOpinion Clone() => new()
+    {
+        Role = Role,
+        Vote = Vote,
+        Confidence = Confidence,
+        AntiEvasionSuspected = AntiEvasionSuspected,
+        ScriptSuspected = ScriptSuspected,
+        OneLiner = OneLiner,
+        Statement = Statement,
+        Challenge = Challenge,
+        RevisedVote = RevisedVote,
+        RevisedConfidence = RevisedConfidence,
+        RevisedAntiEvasionSuspected = RevisedAntiEvasionSuspected,
+        RevisedScriptSuspected = RevisedScriptSuspected,
+        ChangedMind = ChangedMind,
+        Rebuttal = Rebuttal,
+        RevisedOneLiner = RevisedOneLiner,
+    };
+}
+
+/// <summary>R1 委员声明式发起、由代码从缓存同步拉取的补充查证记录。</summary>
+public sealed class CouncilSupplementItem
+{
+    public string RequestedBy { get; init; } = string.Empty;
+    public string Tool { get; init; } = string.Empty;
+    public string TargetId { get; init; } = string.Empty;
+    public string? AroundMessageId { get; init; }
+    public string Reason { get; init; } = string.Empty;
+    public int RowCount { get; init; }
+
+    public CouncilSupplementItem Clone() => new()
+    {
+        RequestedBy = RequestedBy,
+        Tool = Tool,
+        TargetId = TargetId,
+        AroundMessageId = AroundMessageId,
+        Reason = Reason,
+        RowCount = RowCount,
+    };
+}
+
+/// <summary>MAGI 合议庭完整审理快照（用于主卡展示与「⚖️ 合议笔录」弹窗）。</summary>
+public sealed class CouncilTranscript
+{
+    public string ModeLabel { get; init; } = "MAGI";
+    public bool Debated { get; init; }
+    public int FinalEscalateCount { get; init; }
+    public int FinalDismissCount { get; init; }
+    public List<string> ChangedMinds { get; init; } = [];
+    public List<CouncilMemberOpinion> Members { get; init; } = [];
+    public List<CouncilSupplementItem> Supplements { get; init; } = [];
+    public string MinorityResponse { get; init; } = string.Empty;
+    public long WallMilliseconds { get; init; }
+    public int CallsCount { get; init; }
+    public double CacheHitPercent { get; init; }
+
+    public bool IsUnanimousEscalate => Members.Count == 3 && FinalEscalateCount == 3;
+
+    public CouncilTranscript Clone() => new()
+    {
+        ModeLabel = ModeLabel,
+        Debated = Debated,
+        FinalEscalateCount = FinalEscalateCount,
+        FinalDismissCount = FinalDismissCount,
+        ChangedMinds = [.. ChangedMinds],
+        Members = Members.Select(m => m.Clone()).ToList(),
+        Supplements = Supplements.Select(s => s.Clone()).ToList(),
+        MinorityResponse = MinorityResponse,
+        WallMilliseconds = WallMilliseconds,
+        CallsCount = CallsCount,
+        CacheHitPercent = CacheHitPercent,
+    };
+}
+
 /// <summary>AI 预审结果快照。</summary>
 public sealed class TriageSnapshot
 {
@@ -96,6 +194,9 @@ public sealed class TriageSnapshot
     public string Summary { get; init; } = string.Empty;
     public bool AntiEvasionSuspected { get; init; }
     public string? AntiEvasionNote { get; init; }
+    /// <summary>是否明确疑似自动化脚本/固定秒删/规律轮巡（与一般反规避如双向互顶拆开，驱动脚本专属 3→4→6→8 跳级与档案）。</summary>
+    public bool ScriptSuspected { get; init; }
+    public CouncilTranscript? Council { get; init; }
     public bool AiFallback { get; init; }
     public string? FallbackReason { get; init; }
     public bool EscalatedDueToLowConfidence { get; init; }
@@ -111,6 +212,8 @@ public sealed class TriageSnapshot
         Summary = Summary,
         AntiEvasionSuspected = AntiEvasionSuspected,
         AntiEvasionNote = AntiEvasionNote,
+        ScriptSuspected = ScriptSuspected,
+        Council = Council?.Clone(),
         AiFallback = AiFallback,
         FallbackReason = FallbackReason,
         EscalatedDueToLowConfidence = EscalatedDueToLowConfidence,
@@ -178,6 +281,7 @@ public sealed class CaseExecutionState
     public UserExecutionStep UserStep { get; set; } = new();
     public List<ThreadExecutionStep> ThreadSteps { get; set; } = [];
     public int? LedgerRecordId { get; set; }
+    public int? ScriptPenaltyRecordId { get; set; }
     public bool PublicitySent { get; set; }
     public string? PublicityError { get; set; }
 
@@ -192,6 +296,7 @@ public sealed class CaseExecutionState
         UserStep = UserStep.Clone(),
         ThreadSteps = ThreadSteps.Select(s => s.Clone()).ToList(),
         LedgerRecordId = LedgerRecordId,
+        ScriptPenaltyRecordId = ScriptPenaltyRecordId,
         PublicitySent = PublicitySent,
         PublicityError = PublicityError,
     };
@@ -260,6 +365,8 @@ public sealed class ModerationCase
     // 频道与消息定位快照（防后续配置变更找不回旧卡片）
     public ulong ReviewChannelId { get; set; }
     public ulong ReviewMessageId { get; set; }
+    /// <summary>AI 驳回（Dismiss）后发往管理审批频道的极简跳转短卡片消息 ID。</summary>
+    public ulong ReviewDismissNoticeMessageId { get; set; }
     public ulong AuditLogChannelId { get; set; }
     public ulong AuditLogMessageId { get; set; }
     public ulong PublicityChannelId { get; set; }
@@ -267,6 +374,11 @@ public sealed class ModerationCase
 
     public CaseExecutionState? Execution { get; set; }
     public List<CaseOperationLog> OperationLogs { get; set; } = [];
+
+    /// <summary>是否为疑似脚本案件（规则命中 <see cref="ModerationRuleKind.ScriptPatternSuspected"/> 或 AI 标 <c>ScriptSuspected=true</c>）。</summary>
+    public bool IsScriptCase() =>
+        TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected)
+        || Triage is { ScriptSuspected: true };
 
     public static string FormatId(int caseId) => $"Mod-{caseId:D5}";
 
@@ -292,6 +404,7 @@ public sealed class ModerationCase
         Triage = Triage?.Clone(),
         ReviewChannelId = ReviewChannelId,
         ReviewMessageId = ReviewMessageId,
+        ReviewDismissNoticeMessageId = ReviewDismissNoticeMessageId,
         AuditLogChannelId = AuditLogChannelId,
         AuditLogMessageId = AuditLogMessageId,
         PublicityChannelId = PublicityChannelId,

@@ -31,6 +31,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     private readonly MessageDeleteTracker _deleteTracker;
     private readonly ModerationTriageService _triageService;
     private readonly ViolationLedgerService _ledger;
+    private readonly ScriptPenaltyService? _scriptPenalties;
     private readonly ModerationCaseStore _caseStore;
     private readonly EnforcementExecutor _executor;
     private readonly IDiscordEnforcementGateway _discordGateway;
@@ -63,7 +64,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         ViolationLedgerService ledger,
         ModerationCaseStore caseStore,
         EnforcementExecutor executor,
-        IDiscordEnforcementGateway discordGateway)
+        IDiscordEnforcementGateway discordGateway,
+        ScriptPenaltyService? scriptPenalties = null)
     {
         _logger = logger.ForContext("Workflow.ModerationWorkflowService");
         _audit = logger.ForContext("Audit.ModerationWorkflow");
@@ -73,6 +75,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         _deleteTracker = deleteTracker;
         _triageService = triageService;
         _ledger = ledger;
+        _scriptPenalties = scriptPenalties;
         _caseStore = caseStore;
         _executor = executor;
         _discordGateway = discordGateway;
@@ -216,7 +219,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             var analyzed = MessageAnalyzer.Analyze(rawInput, guildConfig.Thresholds.MinSubstantiveChars);
             var recorded = _cache.RecordMessage(analyzed, threadMeta, guildConfig.Thresholds);
 
-            // 管理/豁免身份组发言与只读模式下的发言仍写入缓存，以便保留 24h 上下文、正常打断他人连刷与提供 OP 对话豁免，但永不触发规则。
+            // 管理/豁免身份组发言与只读模式下的发言仍写入缓存，以便保留 24h 上下文并提供他人回复对话豁免，但永不触发规则。
             if (isExemptAuthor || !guildConfig.Mode.AllowsDetection())
             {
                 return;
@@ -365,13 +368,14 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
 
         var status = _ledger.GetUserStatus(modCase.GuildId, modCase.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
+        var recommendedTier = ResolveRecommendedTier(modCase, status);
         var defaultReason = BuildDefaultEffectiveReason(modCase);
 
         var result = await _executor.ExecuteCaseAsync(
             caseId,
             new CaseExecutionInput
             {
-                Tier = status.RecommendedTier,
+                Tier = recommendedTier,
                 ApplyOpThreadPenalty = modCase.IsOpViolation,
                 EffectiveReason = defaultReason,
                 DmNoticeReason = null,
@@ -528,6 +532,9 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return (false, guildConfig.Mode.GetBlockedActionMessage(), current);
         }
 
+        var noticeChannelId = current.ReviewChannelId != 0 ? current.ReviewChannelId : guildConfig.ReviewChannelId;
+        var noticeMessageId = current.ReviewDismissNoticeMessageId;
+
         var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
         {
             c.Status = ModerationCaseStatus.PendingReview;
@@ -543,7 +550,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         // 1. 向管理审批频道发送正式待审卡片
         var userStatus = _ledger.GetUserStatus(updated.GuildId, updated.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
-        var reviewCard = ModerationCardBuilder.BuildReviewCard(updated, userStatus);
+        var scriptStatus = _scriptPenalties?.GetUserStatus(updated.GuildId, updated.TargetUserId);
+        var reviewCard = ModerationCardBuilder.BuildReviewCard(updated, userStatus, scriptStatus);
         var (reviewMsgId, sendErr) = await _discordGateway.SendCardAsync(guildConfig.ReviewChannelId, reviewCard, cancellationToken);
 
         if (reviewMsgId != 0)
@@ -561,6 +569,13 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         {
             var refreshedGrey = ModerationCardBuilder.BuildAiDismissedLogCard(updated, reopenedByActorId: actorId);
             await _discordGateway.EditCardAsync(updated.AuditLogChannelId, updated.AuditLogMessageId, refreshedGrey, cancellationToken);
+        }
+
+        // 3. 原地把管理频道的 AI Dismiss 短卡片追加「已人工捞回转审」
+        if (noticeChannelId != 0 && noticeMessageId != 0)
+        {
+            var refreshedNotice = ModerationCardBuilder.BuildReviewDismissNoticeCard(updated, reopenedByActorId: actorId);
+            await _discordGateway.EditCardAsync(noticeChannelId, noticeMessageId, refreshedNotice, cancellationToken);
         }
 
         _audit.Info(
@@ -765,9 +780,38 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             linkedCase = null;
         }
 
+        string? scriptRevokeNote = null;
+        if (_scriptPenalties is not null)
+        {
+            var (foundScript, scriptRecord) = await _scriptPenalties.RevokeByLedgerRecordIdAsync(
+                guildId, recordId, actorId, reason.Trim(), now);
+            if (!foundScript && linkedCase?.Execution?.ScriptPenaltyRecordId is { } spId)
+            {
+                (_, scriptRecord) = await _scriptPenalties.RevokeByRecordIdAsync(
+                    guildId, spId, actorId, reason.Trim(), now);
+            }
+
+            if (scriptRecord is not null)
+            {
+                scriptRevokeNote = $"已同步撤销脚本档案 {ScriptPenaltyRecord.FormatId(scriptRecord.RecordId)}";
+            }
+        }
+
         if (linkedCase is not null)
         {
             using var caseLock = await _caseStore.AcquireCaseLockAsync(linkedCase.CaseId, cancellationToken);
+            var extraNotes = new List<string>(2);
+            if (timeoutNote is not null)
+            {
+                extraNotes.Add(timeoutNote);
+            }
+
+            if (scriptRevokeNote is not null)
+            {
+                extraNotes.Add(scriptRevokeNote);
+            }
+
+            var extraSuffix = extraNotes.Count == 0 ? string.Empty : $"（{string.Join("；", extraNotes)}）";
             var updatedCase = await _caseStore.UpdateCaseAsync(linkedCase.CaseId, c =>
             {
                 c.Status = ModerationCaseStatus.Revoked;
@@ -776,7 +820,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     Timestamp = now,
                     ActorId = actorId,
                     Action = "撤销记录",
-                    Detail = $"撤销 {ViolationRecord.FormatId(recordId)}：{reason.Trim()}" + (timeoutNote is null ? string.Empty : $"（{timeoutNote}）"),
+                    Detail = $"撤销 {ViolationRecord.FormatId(recordId)}：{reason.Trim()}{extraSuffix}",
                 });
             });
 
@@ -786,11 +830,19 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             }
         }
 
-        _audit.Info(
-            "撤销违规记录: RecordId={RecordId}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, LinkedCase={Case}, RemoveTimeout={RemoveTimeout}, Reason={Reason}",
-            ViolationRecord.FormatId(recordId), guildId, record.UserId, actorId, linkedCase?.ToString() ?? "无", removeTimeout, reason.Trim());
+        var combinedNote = (timeoutNote, scriptRevokeNote) switch
+        {
+            (not null, not null) => $"{timeoutNote}；{scriptRevokeNote}",
+            (not null, null) => timeoutNote,
+            (null, not null) => scriptRevokeNote,
+            _ => null,
+        };
 
-        return (true, null, record, timeoutNote);
+        _audit.Info(
+            "撤销违规记录: RecordId={RecordId}, GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, LinkedCase={Case}, RemoveTimeout={RemoveTimeout}, ScriptRevoke={ScriptRevoke}, Reason={Reason}",
+            ViolationRecord.FormatId(recordId), guildId, record.UserId, actorId, linkedCase?.ToString() ?? "无", removeTimeout, scriptRevokeNote ?? "无", reason.Trim());
+
+        return (true, null, record, combinedNote);
     }
 
     /// <summary><c>/风控 清零</c>：软清零用户活跃违规计数。</summary>
@@ -1052,6 +1104,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     InvolvedThreadIds = outcome.VerifiedThreadIds.ToList(),
                     EvidenceSnapshots = snapshots,
                     Triage = outcome.Snapshot,
+                    ReviewChannelId = guildConfig.ReviewChannelId,
                     AuditLogChannelId = guildConfig.AuditLogChannelId,
                     OperationLogs =
                     [
@@ -1071,7 +1124,18 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     var (logMsgId, _) = await _discordGateway.SendCardAsync(guildConfig.AuditLogChannelId, greyCard, cancellationToken);
                     if (logMsgId != 0)
                     {
-                        await _caseStore.UpdateCaseAsync(dismissedCase.CaseId, c => c.AuditLogMessageId = logMsgId);
+                        dismissedCase = (await _caseStore.UpdateCaseAsync(dismissedCase.CaseId, c => c.AuditLogMessageId = logMsgId))!;
+                    }
+                }
+
+                // 在管理审批频道同步发一条极简跳转短卡片（避免同频道双发）
+                if (guildConfig.ReviewChannelId != 0 && guildConfig.ReviewChannelId != guildConfig.AuditLogChannelId)
+                {
+                    var noticeCard = ModerationCardBuilder.BuildReviewDismissNoticeCard(dismissedCase);
+                    var (noticeMsgId, _) = await _discordGateway.SendCardAsync(guildConfig.ReviewChannelId, noticeCard, cancellationToken);
+                    if (noticeMsgId != 0)
+                    {
+                        await _caseStore.UpdateCaseAsync(dismissedCase.CaseId, c => c.ReviewDismissNoticeMessageId = noticeMsgId);
                     }
                 }
 
@@ -1147,7 +1211,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 outcome.Snapshot.AiFallback ? "规则触发（AI 降级转审）" : "AI 预审上报",
                 TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160)));
 
-            var reviewCard = ModerationCardBuilder.BuildReviewCard(pendingCase, userStatus);
+            var scriptStatus = _scriptPenalties?.GetUserStatus(pendingCase.GuildId, pendingCase.TargetUserId);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(pendingCase, userStatus, scriptStatus);
             var (reviewMsgId, reviewErr) = await _discordGateway.SendCardAsync(
                 guildConfig.ReviewChannelId, reviewCard, cancellationToken);
 
@@ -1316,10 +1381,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             modCase.TargetUserId,
             guildConfig.Thresholds.CleanResetDays,
             DateTimeOffset.UtcNow);
+        var scriptStatus = _scriptPenalties?.GetUserStatus(modCase.GuildId, modCase.TargetUserId);
 
         if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId != 0)
         {
-            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus);
             await _discordGateway.EditCardAsync(modCase.ReviewChannelId, modCase.ReviewMessageId, reviewCard, cancellationToken);
         }
 
@@ -1342,10 +1408,11 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             modCase.TargetUserId,
             guildConfig.Thresholds.CleanResetDays,
             DateTimeOffset.UtcNow);
+        var scriptStatus = _scriptPenalties?.GetUserStatus(modCase.GuildId, modCase.TargetUserId);
 
         if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId == 0)
         {
-            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus);
             var (reviewMsgId, _) = await _discordGateway.SendCardAsync(modCase.ReviewChannelId, reviewCard, cancellationToken);
             if (reviewMsgId != 0)
             {
@@ -1384,6 +1451,12 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         return false;
     }
 
+    private int ResolveRecommendedTier(ModerationCase modCase, UserViolationStatus userStatus) =>
+        PunishmentTierTable.ResolveRecommendedTier(
+            modCase,
+            userStatus,
+            _scriptPenalties?.GetUserStatus(modCase.GuildId, modCase.TargetUserId));
+
     private static bool ShouldAutoNotify(
         GuildConfig guildConfig,
         DetectionTrigger trigger,
@@ -1399,7 +1472,9 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             Confidence: TriageConfidence.High,
             EscalatedDueToLowConfidence: false,
             AntiEvasionSuspected: false,
+            ScriptSuspected: false,
         }
+        && (outcome.Snapshot.Council is null || outcome.Snapshot.Council.IsUnanimousEscalate)
         && userStatus.ActiveStreakCount < PunishmentTierTable.ReminderOnlyMaxTier
         && userStatus.RecommendedTier <= PunishmentTierTable.ReminderOnlyMaxTier;
 

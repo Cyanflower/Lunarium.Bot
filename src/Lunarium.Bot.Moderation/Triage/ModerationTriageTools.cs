@@ -188,7 +188,7 @@ internal static class ModerationTriageTools
         ];
     }
 
-    private static ToolActivitySummary ComputeActivitySummary(
+    internal static ToolActivitySummary ComputeActivitySummary(
         IReadOnlyList<CachedForumMessage> messages,
         ulong userId,
         Func<ulong, CachedThreadMeta?> getMeta)
@@ -271,7 +271,7 @@ internal static class ModerationTriageTools
             OtherDeleteLifeSeconds: otherLifeSec);
     }
 
-    private static IReadOnlyList<ToolOwnerConcentrationItem> ComputeOwnerBreakdown(
+    internal static IReadOnlyList<ToolOwnerConcentrationItem> ComputeOwnerBreakdown(
         IReadOnlyList<CachedForumMessage> messages,
         ulong userId,
         Func<ulong, CachedThreadMeta?> getMeta)
@@ -321,7 +321,7 @@ internal static class ModerationTriageTools
             .ToList();
     }
 
-    private static IReadOnlyList<ToolMutualBumpSignal> ComputeMutualBumpSignals(
+    internal static IReadOnlyList<ToolMutualBumpSignal> ComputeMutualBumpSignals(
         ulong guildId,
         ulong userId,
         IReadOnlyList<CachedForumMessage> suspectMessages,
@@ -424,7 +424,7 @@ internal static class ModerationTriageTools
         return false;
     }
 
-    private static (int? AgeDays, bool? IsNewThread) ResolveThreadAge(
+    internal static (int? AgeDays, bool? IsNewThread) ResolveThreadAge(
         CachedThreadMeta? meta,
         DateTimeOffset anchorTime,
         int newThreadMaxAgeDays)

@@ -21,6 +21,7 @@ public static class ModerationCardBuilder
     public const string ActionCustom = "custom";
     public const string ActionDismiss = "dismiss";
     public const string ActionEvidence = "evidence";
+    public const string ActionCouncil = "council";
     public const string ActionReopen = "reopen";
     public const string ActionRetry = "retry";
     public const string ActionResolve = "resolve";
@@ -33,24 +34,32 @@ public static class ModerationCardBuilder
     /// <summary>管理审批频道卡片（按单据状态原地流转）。</summary>
     public static MessageComponent BuildReviewCard(
         ModerationCase modCase,
-        UserViolationStatus? currentUserStatus)
+        UserViolationStatus? currentUserStatus,
+        ScriptPenaltyStatus? scriptStatus = null)
     {
-        var recommendedTier = currentUserStatus?.RecommendedTier ?? 1;
         var activeCount = currentUserStatus?.ActiveStreakCount ?? 0;
+        var effectiveUserStatus = currentUserStatus ?? new UserViolationStatus
+        {
+            ActiveStreakCount = 0,
+            RecommendedTier = 1,
+            ActiveRecords = [],
+            RecentRecords = [],
+        };
+        var recommendedTier = PunishmentTierTable.ResolveRecommendedTier(modCase, effectiveUserStatus, scriptStatus);
 
         return new ComponentBuilderV2().WithContainer(container =>
         {
             container.WithAccentColor(ResolveColor(modCase.Status));
             container.WithTextDisplay($"## 🛡️ 论坛风控审计 | {modCase}");
             container.WithSeparator();
-            container.WithTextDisplay(BuildHeaderBlock(modCase, activeCount, recommendedTier, currentUserStatus));
+            container.WithTextDisplay(BuildHeaderBlock(modCase, activeCount, recommendedTier, currentUserStatus, scriptStatus));
             container.WithSeparator();
             container.WithTextDisplay(BuildEvidencePreviewBlock(modCase));
 
             if (modCase.Triage is not null)
             {
                 container.WithSeparator();
-                container.WithTextDisplay(BuildTriageBlock(modCase.Triage));
+                container.WithTextDisplay(BuildTriageBlock(modCase.Triage, modCase.IsScriptCase()));
             }
 
             if (modCase.Execution is not null)
@@ -124,7 +133,41 @@ public static class ModerationCardBuilder
                     label: "🔍 完整证据",
                     customId: CustomId.CreateIdString(Scope, ActionEvidence, modCase.CaseId.ToString()),
                     style: ButtonStyle.Secondary);
+
+                if (modCase.Triage?.Council is not null)
+                {
+                    row.WithButton(
+                        label: "合议笔录",
+                        customId: CustomId.CreateIdString(Scope, ActionCouncil, modCase.CaseId.ToString()),
+                        style: ButtonStyle.Secondary,
+                        emote: new Emoji("⚖️"));
+                }
             });
+        }).Build();
+    }
+
+    /// <summary>AI 驳回（Dismiss）后发往管理审批频道的极简跳转短卡片（人工捞回后原地追加状态行）。</summary>
+    public static MessageComponent BuildReviewDismissNoticeCard(ModerationCase modCase, ulong? reopenedByActorId = null)
+    {
+        var isReopened = reopenedByActorId is not null || modCase.Status != ModerationCaseStatus.DismissedByAi;
+        var rulesLabel = FormatRules(modCase.TriggeredRules);
+        var linkLine = modCase.AuditLogChannelId != 0 && modCase.AuditLogMessageId != 0
+            ? $"https://discord.com/channels/{modCase.GuildId}/{modCase.AuditLogChannelId}/{modCase.AuditLogMessageId}"
+            : $"{modCase} · <@{modCase.TargetUserId}>（未配置独立日志频道）";
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(isReopened ? Color.Blue : Color.LightGrey);
+            container.WithTextDisplay($"## [{rulesLabel}] - AI 已驳回触发: 判定为正常互动/误报");
+            container.WithSeparator();
+            container.WithTextDisplay(linkLine);
+
+            if (isReopened)
+            {
+                container.WithSeparator();
+                var actorText = reopenedByActorId is { } actor ? FormatActor(actor) : "管理员";
+                container.WithTextDisplay($"⬆️ 已由 {actorText} 人工捞回转审");
+            }
         }).Build();
     }
 
@@ -156,6 +199,15 @@ public static class ModerationCardBuilder
                     label: "🔍 完整证据",
                     customId: CustomId.CreateIdString(Scope, ActionEvidence, modCase.CaseId.ToString()),
                     style: ButtonStyle.Secondary);
+
+                if (modCase.Triage?.Council is not null)
+                {
+                    row.WithButton(
+                        label: "合议笔录",
+                        customId: CustomId.CreateIdString(Scope, ActionCouncil, modCase.CaseId.ToString()),
+                        style: ButtonStyle.Secondary,
+                        emote: new Emoji("⚖️"));
+                }
             });
         }).Build();
     }
@@ -245,6 +297,96 @@ public static class ModerationCardBuilder
         }).Build();
     }
 
+    /// <summary>ephemeral MAGI 合议庭完整笔录卡片（R1 陈述、声明式补证、R2 交锋/改票、SOLOMON-0 少数派回应）。</summary>
+    public static MessageComponent BuildCouncilTranscriptCard(ModerationCase modCase)
+    {
+        const int maxChars = 3500;
+        var council = modCase.Triage?.Council;
+        if (council is null)
+        {
+            return new ComponentBuilderV2().WithContainer(container =>
+            {
+                container.WithAccentColor(Color.LightGrey);
+                container.WithTextDisplay($"### ⚖️ 合议笔录 | {modCase}");
+                container.WithSeparator();
+                container.WithTextDisplay("本单据不是通过 MAGI 合议庭模式生成的，无合议笔录。");
+            }).Build();
+        }
+
+        var sb = new StringBuilder();
+        var phaseLabel = council.Debated ? "经 1 轮交锋" : "快路径一致跳过交锋";
+        var changedText = council.ChangedMinds.Count > 0 ? $" | 改票: {string.Join("、", council.ChangedMinds)}" : string.Empty;
+        sb.AppendLine($"**票型**：{council.FinalEscalateCount} Escalate : {council.FinalDismissCount} Dismiss（{phaseLabel}{changedText}）");
+
+        sb.AppendLine();
+        sb.AppendLine("**第一轮独立盲审（R1）**");
+        foreach (var member in council.Members)
+        {
+            var flags = new List<string>(2);
+            if (member.ScriptSuspected)
+            {
+                flags.Add("脚本");
+            }
+            else if (member.AntiEvasionSuspected)
+            {
+                flags.Add("反规避");
+            }
+
+            var flagText = flags.Count > 0 ? $" | {string.Join('/', flags)}" : string.Empty;
+            sb.AppendLine($"- **{member.Role}** (`{member.Vote}/{member.Confidence}`{flagText})：{Flatten(member.Statement, 220)}");
+            if (!string.IsNullOrWhiteSpace(member.Challenge))
+            {
+                sb.AppendLine($"  -# 质询：{Flatten(member.Challenge, 130)}");
+            }
+        }
+
+        if (council.Supplements.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"**补充查证（R1 声明式发起，共 {council.Supplements.Count} 项）**");
+            foreach (var supp in council.Supplements)
+            {
+                var target = string.IsNullOrWhiteSpace(supp.AroundMessageId)
+                    ? $"{supp.Tool}({supp.TargetId})"
+                    : $"{supp.Tool}({supp.TargetId}, mid={supp.AroundMessageId})";
+                sb.AppendLine($"- `{supp.RequestedBy}` → `{target}` [{supp.RowCount}行]：{Flatten(supp.Reason, 80)}");
+            }
+        }
+
+        if (council.Debated)
+        {
+            sb.AppendLine();
+            sb.AppendLine("**第二轮交叉交锋（R2）**");
+            foreach (var member in council.Members)
+            {
+                var changedBadge = member.ChangedMind ? " 【改票】" : string.Empty;
+                sb.AppendLine($"- **{member.Role}** (`{member.EffectiveVote}/{member.EffectiveConfidence}`{changedBadge})：{Flatten(member.Rebuttal ?? string.Empty, 180)}");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(council.MinorityResponse))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"**SOLOMON-0 少数派 / 共识回应**：{Flatten(council.MinorityResponse, 320)}");
+        }
+
+        var body = sb.ToString();
+        if (body.Length > maxChars)
+        {
+            body = TruncateSafe(body, maxChars - 20) + "\n-# 笔录已截断";
+        }
+
+        return new ComponentBuilderV2().WithContainer(container =>
+        {
+            container.WithAccentColor(ResolveColor(modCase.Status));
+            container.WithTextDisplay($"### ⚖️ MAGI 合议笔录 | {modCase}");
+            container.WithSeparator();
+            container.WithTextDisplay(body);
+            container.WithSeparator();
+            container.WithTextDisplay($"-# 调用 {council.CallsCount} 次 | 缓存命中 {council.CacheHitPercent:0.0}% | 耗时 {council.WallMilliseconds / 1000.0:0.0}s");
+        }).Build();
+    }
+
     /// <summary>发往用户的温和提醒 DM 卡（第 1~3 档，以系统名义发送，不暴露任何管理员信息）。</summary>
     public static MessageComponent BuildDmReminderCard(DmReminderPayload payload)
     {
@@ -313,11 +455,12 @@ public static class ModerationCardBuilder
         string guildName,
         ulong userId,
         UserViolationStatus status,
-        int cleanResetDays)
+        int cleanResetDays,
+        ScriptPenaltyStatus? scriptStatus = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"- 目标用户: <@{userId}>");
-        sb.AppendLine($"- 当前有效违规次数: **{status.ActiveStreakCount} 次**（下次推荐按 **第 {status.RecommendedTier} 档** 处理）");
+        sb.AppendLine($"- 当前有效违规次数: **{status.ActiveStreakCount} 次**（常规推荐按 **第 {status.RecommendedTier} 档** 处理）");
 
         if (status.LastEffectiveTier is { } lastTier && lastTier > status.ActiveStreakCount)
         {
@@ -331,6 +474,21 @@ public static class ModerationCardBuilder
         if (status.LastManualReset is { } manualReset)
         {
             sb.AppendLine($"- 最近手工清零: <t:{manualReset.ResetAt.ToUnixTimeSeconds()}:R> by {FormatActor(manualReset.ActorId)}（{Flatten(manualReset.Reason, 80)}）");
+        }
+
+        if (scriptStatus is { RecentRecords.Count: > 0 })
+        {
+            var nextScriptTier = PunishmentTierTable.ResolveScriptRecommendedTier(status, scriptStatus);
+            sb.AppendLine();
+            sb.AppendLine($"**脚本处罚档案（永久记录，有效 {scriptStatus.ActiveRecordCount} 条，最高第 {scriptStatus.MaxEffectiveTier} 档，再犯脚本建议第 {nextScriptTier} 档）**：");
+            foreach (var sr in scriptStatus.RecentRecords.Take(6))
+            {
+                var revokedTag = sr.IsRevoked ? " ~~[已撤销]~~" : string.Empty;
+                var caseTag = sr.CaseId is { } scid ? $" ({ModerationCase.FormatId(scid)})" : string.Empty;
+                var ledgerTag = sr.LedgerRecordId is { } lid ? $" / `{ViolationRecord.FormatId(lid)}`" : string.Empty;
+                sb.AppendLine(
+                    $"- `{ScriptPenaltyRecord.FormatId(sr.RecordId)}`{caseTag}{ledgerTag} <t:{sr.ExecutedAt.ToUnixTimeSeconds()}:d> | 第{sr.AppliedTier}档 | {Flatten(sr.Reason, 50)}{revokedTag}");
+            }
         }
 
         sb.AppendLine();
@@ -374,7 +532,8 @@ public static class ModerationCardBuilder
         ModerationCase modCase,
         int activeCount,
         int recommendedTier,
-        UserViolationStatus? status)
+        UserViolationStatus? status,
+        ScriptPenaltyStatus? scriptStatus)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"### {FormatStatusLabel(modCase.Status)}");
@@ -383,9 +542,12 @@ public static class ModerationCardBuilder
         sb.AppendLine($"- 触发规则: {FormatRules(modCase.TriggeredRules)}");
         sb.AppendLine($"- 涉事帖子（{modCase.InvolvedThreadIds.Count}）: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}");
 
-        if (modCase.TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected))
+        if (modCase.IsScriptCase())
         {
-            sb.AppendLine("- 🚨 **疑似脚本顶帖（强制人工复核，可点击「自定义 / 跳级」直接跳级判罚）**");
+            var scriptHint = scriptStatus is { ActiveRecordCount: > 0 }
+                ? $"（永久脚本档案已有 {scriptStatus.ActiveRecordCount} 条，最高第 {scriptStatus.MaxEffectiveTier} 档）"
+                : "（首次检出疑似脚本）";
+            sb.AppendLine($"- 🚨 **疑似脚本顶帖（强制人工复核，永不自动执行；已套用脚本跳级建议：第 {recommendedTier} 档）** {scriptHint}");
         }
 
         if (modCase.Execution is { AutoExecuted: true } autoExec)
@@ -405,7 +567,8 @@ public static class ModerationCardBuilder
                 ? $" + 涉事帖 {PunishmentTierTable.FormatThreadAction(spec.OpThreadAction)} {PunishmentTierTable.FormatDurationOrPermanent(spec.OpThreadDurationMinutes)}"
                 : string.Empty;
 
-            sb.AppendLine($"- 历史有效违规: **{activeCount} 次** → 建议 **第 {recommendedTier} 档**（{userAction}{opExtra}）");
+            var tierLabel = modCase.IsScriptCase() ? $"脚本跳级 **第 {recommendedTier} 档**" : $"**第 {recommendedTier} 档**";
+            sb.AppendLine($"- 历史有效违规: **{activeCount} 次** → 建议 {tierLabel}（{userAction}{opExtra}）");
             if (status?.LastEffectiveTier is { } lastTier && lastTier > activeCount)
             {
                 sb.AppendLine($"- ⚠️ 该用户本周期曾被跳级处罚至第 {lastTier} 档");
@@ -437,7 +600,7 @@ public static class ModerationCardBuilder
         return sb.ToString();
     }
 
-    private static string BuildTriageBlock(TriageSnapshot triage)
+    private static string BuildTriageBlock(TriageSnapshot triage, bool isScriptCase)
     {
         if (triage.AiFallback)
         {
@@ -450,12 +613,36 @@ public static class ModerationCardBuilder
         var sb = new StringBuilder();
         var badge = triage.EscalatedDueToLowConfidence
             ? "⚠️ 低置信度强制转审"
-            : $"置信度 {triage.Confidence}";
+            : triage.Decision == TriageDecision.Dismiss
+                ? (isScriptCase ? "⚠️ 疑似脚本强制转审" : $"原 AI 判定放行 · 置信度 {triage.Confidence}")
+                : $"置信度 {triage.Confidence}";
         var summary = TriageTextSanitizer.NormalizeSummary(triage.Summary);
-        sb.AppendLine($"### 🤖 AI 结论 · {badge}");
-        sb.AppendLine(summary.Length == 0 ? "（空）" : summary);
 
-        if (triage.AntiEvasionSuspected)
+        if (triage.Council is { } council)
+        {
+            var phase = council.Debated
+                ? (council.ChangedMinds.Count > 0 ? $"经交锋·改票:{string.Join('/', council.ChangedMinds)}" : "经交锋")
+                : "快路径";
+            sb.AppendLine($"### ⚖️ MAGI 合议 · {council.FinalEscalateCount}:{council.FinalDismissCount}（{phase}）· {badge}");
+            foreach (var member in council.Members)
+            {
+                var voteLabel = member.EffectiveVote == TriageDecision.Escalate ? "Escalate" : "Dismiss";
+                sb.AppendLine($"- **{member.Role}** (`{voteLabel}`)：{Flatten(member.EffectiveOneLiner, 80)}");
+            }
+
+            sb.AppendLine($"**SOLOMON-0 终审**：{(summary.Length == 0 ? "（空）" : summary)}");
+        }
+        else
+        {
+            sb.AppendLine($"### 🤖 AI 结论 · {badge}");
+            sb.AppendLine(summary.Length == 0 ? "（空）" : summary);
+        }
+
+        if (triage.ScriptSuspected)
+        {
+            sb.AppendLine($"- 🚨 **疑似脚本**：{Flatten(triage.AntiEvasionNote ?? "建议按脚本跳级阶梯核查处罚", 180)}");
+        }
+        else if (triage.AntiEvasionSuspected)
         {
             sb.AppendLine($"- 🚨 **疑似反规避**：{Flatten(triage.AntiEvasionNote ?? "建议管理员核查是否跳级处罚", 180)}");
         }
@@ -504,6 +691,11 @@ public static class ModerationCardBuilder
 
         sb.AppendLine($"- 违规账本: {(exec.LedgerRecordId is { } rid ? $"`{ViolationRecord.FormatId(rid)}`" : "未写入")}");
 
+        if (exec.ScriptPenaltyRecordId is { } spId)
+        {
+            sb.AppendLine($"- 脚本处罚档案: `{ScriptPenaltyRecord.FormatId(spId)}`（永久留存）");
+        }
+
         if (exec.PublicitySent)
         {
             sb.AppendLine("- 处罚公示: ✅ 已发送脱敏公示");
@@ -541,14 +733,18 @@ public static class ModerationCardBuilder
         int recommendedTier)
     {
         var idText = modCase.CaseId.ToString();
+        var hasCouncil = modCase.Triage?.Council is not null;
 
         switch (modCase.Status)
         {
             case ModerationCaseStatus.PendingReview:
                 container.WithActionRow(row =>
                 {
+                    var approveLabel = modCase.IsScriptCase()
+                        ? $"按建议执行（脚本第 {recommendedTier} 档）"
+                        : $"按建议执行（第 {recommendedTier} 档）";
                     row.WithButton(
-                        label: $"按建议执行（第 {recommendedTier} 档）",
+                        label: approveLabel,
                         customId: CustomId.CreateIdString(Scope, ActionApprove, idText),
                         style: ButtonStyle.Success,
                         emote: new Emoji("✅"));
@@ -567,6 +763,14 @@ public static class ModerationCardBuilder
                         customId: CustomId.CreateIdString(Scope, ActionEvidence, idText),
                         style: ButtonStyle.Secondary,
                         emote: new Emoji("🔍"));
+                    if (hasCouncil)
+                    {
+                        row.WithButton(
+                            label: "合议笔录",
+                            customId: CustomId.CreateIdString(Scope, ActionCouncil, idText),
+                            style: ButtonStyle.Secondary,
+                            emote: new Emoji("⚖️"));
+                    }
                 });
                 break;
 
@@ -588,6 +792,14 @@ public static class ModerationCardBuilder
                         customId: CustomId.CreateIdString(Scope, ActionEvidence, idText),
                         style: ButtonStyle.Secondary,
                         emote: new Emoji("🔍"));
+                    if (hasCouncil)
+                    {
+                        row.WithButton(
+                            label: "合议笔录",
+                            customId: CustomId.CreateIdString(Scope, ActionCouncil, idText),
+                            style: ButtonStyle.Secondary,
+                            emote: new Emoji("⚖️"));
+                    }
                 });
                 break;
 
@@ -601,6 +813,14 @@ public static class ModerationCardBuilder
                         customId: CustomId.CreateIdString(Scope, ActionEvidence, idText),
                         style: ButtonStyle.Secondary,
                         emote: new Emoji("🔍"));
+                    if (hasCouncil)
+                    {
+                        row.WithButton(
+                            label: "合议笔录",
+                            customId: CustomId.CreateIdString(Scope, ActionCouncil, idText),
+                            style: ButtonStyle.Secondary,
+                            emote: new Emoji("⚖️"));
+                    }
                 });
                 break;
         }

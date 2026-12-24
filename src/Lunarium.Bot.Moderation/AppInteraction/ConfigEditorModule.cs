@@ -35,8 +35,8 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
     internal const string FieldOpReplyExempt = "opReplyExempt";
     internal const string FieldCleanResetDays = "cleanReset";
 
-    internal const string FieldNonOpFloodWindow = "nonOpFloodWin";
-    internal const string FieldNonOpFloodCount = "nonOpFloodCnt";
+    internal const string FieldNonOpSinglePerHour = "nonOpPerHour";
+    internal const string FieldNonOpSinglePerDay = "nonOpPerDay";
     internal const string FieldCrossThreadWindow = "crossWin";
     internal const string FieldCrossThreadCount = "crossCnt";
 
@@ -152,6 +152,13 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     session.ToggleAutoNotify();
                     track.Info("切换自动提醒草稿: AutoNotify={AutoNotify}, GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
                         session.Snapshot.AutoNotify, session.Context.GuildId, Context.User.Id, session.SessionId);
+                    await UpdatePanelAsync(component, session);
+                    return;
+
+                case ModerationConfigEditorSession.ActionToggleTriageMode:
+                    session.ToggleTriageMode();
+                    track.Info("切换 AI 预审模式草稿: TriageMode={TriageMode}, GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
+                        session.Snapshot.TriageMode, session.Context.GuildId, Context.User.Id, session.SessionId);
                     await UpdatePanelAsync(component, session);
                     return;
 
@@ -332,14 +339,14 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
         var applied = session.BuildConfig();
         track.Info(
-            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode, applied.AutoNotify,
+            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode, applied.TriageMode, applied.AutoNotify,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
 
         _audit.Info(
-            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, applied.Mode, applied.AutoNotify,
+            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, applied.Mode, applied.TriageMode, applied.AutoNotify,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
 
@@ -480,17 +487,23 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
             case ModerationConfigEditorSession.ActionEditNonOp:
             {
-                if (!TryParseInt(data, FieldNonOpFloodWindow, out var floodWin)
-                    || !ModerationThresholdLimits.IsValidNonOpFloodWindowHours(floodWin))
+                if (!TryParseInt(data, FieldNonOpSinglePerHour, out var perHour)
+                    || !ModerationThresholdLimits.IsValidNonOpSingleThreadMaxPerHour(perHour))
                 {
-                    error = $"单帖刷楼窗口必须是 {ModerationThresholdLimits.NonOpFloodWindowHoursMin}–{ModerationThresholdLimits.NonOpFloodWindowHoursMax} 之间的整数（小时）";
+                    error = $"单帖每小时上限必须是 {ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMin}–{ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMax} 之间的整数";
                     return false;
                 }
 
-                if (!TryParseInt(data, FieldNonOpFloodCount, out var floodCnt)
-                    || !ModerationThresholdLimits.IsValidNonOpFloodMinCount(floodCnt))
+                if (!TryParseInt(data, FieldNonOpSinglePerDay, out var perDay)
+                    || !ModerationThresholdLimits.IsValidNonOpSingleThreadMaxPerDay(perDay))
                 {
-                    error = $"单帖刷楼触发条数必须是 {ModerationThresholdLimits.NonOpFloodMinCountMin}–{ModerationThresholdLimits.NonOpFloodMinCountMax} 之间的整数";
+                    error = $"单帖单日上限必须是 {ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMin}–{ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMax} 之间的整数";
+                    return false;
+                }
+
+                if (perHour > perDay)
+                {
+                    error = $"单帖每小时上限（{perHour}）不能大于单日上限（{perDay}）";
                     return false;
                 }
 
@@ -508,7 +521,7 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     return false;
                 }
 
-                session.SetNonOpThresholds(floodWin, floodCnt, crossWin, crossCnt);
+                session.SetNonOpThresholds(perHour, perDay, crossWin, crossCnt);
                 return true;
             }
 
@@ -750,23 +763,23 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
             .WithTitle("编辑非 OP 规则阈值")
             .WithCustomId(customId.ToString())
             .AddTextInput(
-                label: "单帖刷楼窗口（小时）",
-                customId: FieldNonOpFloodWindow,
+                label: "单帖每小时上限（次）",
+                customId: FieldNonOpSinglePerHour,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 2,
                 required: true,
-                value: thresholds.NonOpFloodWindowHours.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.NonOpFloodWindowHoursMin}–{ModerationThresholdLimits.NonOpFloodWindowHoursMax}（默认 24）")
+                value: thresholds.NonOpSingleThreadMaxPerHour.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMin}–{ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMax}（默认 2，按连发合并计次）")
             .AddTextInput(
-                label: "单帖刷楼触发条数",
-                customId: FieldNonOpFloodCount,
+                label: "单帖单日上限（次）",
+                customId: FieldNonOpSinglePerDay,
                 style: TextInputStyle.Short,
                 minLength: 1,
-                maxLength: 2,
+                maxLength: 3,
                 required: true,
-                value: thresholds.NonOpFloodMinCount.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.NonOpFloodMinCountMin}–{ModerationThresholdLimits.NonOpFloodMinCountMax}（默认 4，即超过 3 条）")
+                value: thresholds.NonOpSingleThreadMaxPerDay.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMin}–{ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMax}（默认 12，按连发合并计次）")
             .AddTextInput(
                 label: "跨贴扫版窗口（分钟）",
                 customId: FieldCrossThreadWindow,

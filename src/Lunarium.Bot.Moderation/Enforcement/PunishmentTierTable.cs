@@ -73,6 +73,52 @@ public static class PunishmentTierTable
         };
     }
 
+    /// <summary>
+    /// 计算疑似脚本案件的专属跳级推荐档位（3 → 4 → 6 → 8）：
+    /// <list type="bullet">
+    /// <item>无脚本前科且常规活跃违规 &lt; 3 次：第 3 档（温和提醒满额上限）</item>
+    /// <item>有脚本前科或常规活跃违规 == 3 次：第 4 档（禁言 1h + OP 归档 12h）</item>
+    /// <item>已有最高级别 &gt;= 4（或活跃次数 &gt;= 4）：第 6 档（禁言 12h + OP 归档 48h）</item>
+    /// <item>已有最高级别 &gt;= 6（或活跃次数 &gt;= 6）：第 8 档（禁言 24h + OP 锁帖 72h + 人工复核）</item>
+    /// </list>
+    /// </summary>
+    public static int ResolveScriptRecommendedTier(
+        UserViolationStatus userStatus,
+        ScriptPenaltyStatus? scriptStatus)
+    {
+        var activeMaxTier = userStatus.ActiveRecords.Count > 0
+            ? userStatus.ActiveRecords.Max(r => r.EffectiveTier)
+            : 0;
+        var maxScriptTier = scriptStatus?.MaxEffectiveTier ?? 0;
+        var existingMaxTier = Math.Max(activeMaxTier, maxScriptTier);
+
+        if (existingMaxTier >= 6 || userStatus.ActiveStreakCount >= 6)
+        {
+            return 8;
+        }
+
+        if (existingMaxTier >= 4 || userStatus.ActiveStreakCount >= 4)
+        {
+            return 6;
+        }
+
+        if ((scriptStatus?.ActiveRecordCount ?? 0) > 0 || userStatus.ActiveStreakCount == 3)
+        {
+            return 4;
+        }
+
+        return 3;
+    }
+
+    /// <summary>统一计算单据推荐档位（脚本案件自动走 3→4→6→8 跳级规则）。</summary>
+    public static int ResolveRecommendedTier(
+        ModerationCase modCase,
+        UserViolationStatus userStatus,
+        ScriptPenaltyStatus? scriptStatus = null) =>
+        modCase.IsScriptCase()
+            ? ResolveScriptRecommendedTier(userStatus, scriptStatus)
+            : userStatus.RecommendedTier;
+
     /// <summary>组合档位默认值与管理员可选自定义覆盖，生成最终处罚计划。</summary>
     public static ResolvedPunishmentPlan ResolvePlan(
         int tier,

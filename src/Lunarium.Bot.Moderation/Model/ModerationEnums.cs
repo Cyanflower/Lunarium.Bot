@@ -6,8 +6,8 @@ namespace Lunarium.Bot.Moderation.Model;
 [JsonConverter(typeof(JsonStringEnumConverter<ModerationRuleKind>))]
 public enum ModerationRuleKind
 {
-    /// <summary>非 OP：24 小时内同贴无他人插话且无实质发言，连续发送 ≥ 4 条低信息量消息（已删消息仍计入）。</summary>
-    NonOpSameThreadFlood,
+    /// <summary>非 OP：单帖超频顶帖（不区分新老帖，按 2m burst 合并：1 小时 &gt; 2 次或 24 小时 &gt; 12 次，已删消息仍计入）。</summary>
+    NonOpSingleThreadFreq,
 
     /// <summary>非 OP：10 分钟内在 ≥ 16 个不同帖子发送低信息量消息。</summary>
     NonOpCrossThreadSweep,
@@ -65,7 +65,7 @@ public static class ModerationRuleKindExtensions
     /// <summary>面向管理频道的规则说明。</summary>
     public static string DescribeForStaff(this ModerationRuleKind kind) => kind switch
     {
-        ModerationRuleKind.NonOpSameThreadFlood => "非 OP · 单帖连续刷楼",
+        ModerationRuleKind.NonOpSingleThreadFreq => "非 OP · 单帖超频顶帖",
         ModerationRuleKind.NonOpCrossThreadSweep => "非 OP · 跨贴连续扫版",
         ModerationRuleKind.OpNewThreadFreq => "OP · 新帖单帖超频",
         ModerationRuleKind.OpOldThreadCooldown => "OP · 老帖单帖冷却违规",
@@ -81,7 +81,7 @@ public static class ModerationRuleKindExtensions
     /// <summary>面向对外脱敏处罚公示的违规类型名称。</summary>
     public static string DescribeForPublicity(this ModerationRuleKind kind) => kind switch
     {
-        ModerationRuleKind.NonOpSameThreadFlood => "单帖连续水贴刷楼",
+        ModerationRuleKind.NonOpSingleThreadFreq => "单帖高频纯顶帖",
         ModerationRuleKind.NonOpCrossThreadSweep => "跨贴连续扫版",
         ModerationRuleKind.OpNewThreadFreq => "新帖单帖高频自顶",
         ModerationRuleKind.OpOldThreadCooldown => "老帖单帖高频自顶",
@@ -97,7 +97,7 @@ public static class ModerationRuleKindExtensions
     /// <summary>面向被提醒用户的中性私信说明（不包含内部审单视角措辞或 AI 调查细节）。</summary>
     public static string DescribeForUserNotice(this ModerationRuleKind kind) => kind switch
     {
-        ModerationRuleKind.NonOpSameThreadFlood => "同一帖子内无他人互动连续发送多条无实质内容的纯水消息",
+        ModerationRuleKind.NonOpSingleThreadFreq => "同一帖子内非对话情况下高频发送无实质内容的纯顶帖消息",
         ModerationRuleKind.NonOpCrossThreadSweep => "短时间内在大量不同帖子连续发送无实质内容的纯水回复",
         ModerationRuleKind.OpNewThreadFreq => "30 天内新帖在单帖保护底线外高频纯自顶",
         ModerationRuleKind.OpOldThreadCooldown => "超过 30 天的老帖在同一帖子内纯自顶间隔过短",

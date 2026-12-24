@@ -210,7 +210,7 @@ public sealed class DetectionAndCacheTests
     }
 
     [Fact]
-    public async Task NonOpSameThreadFlood_Uses24hMixedLowInfoRun_KeepsDeleted_AndBreaksOnOtherOrSubstantive()
+    public async Task NonOpSingleThreadFreq_EnforcesHourAndDayLimits_AppliesToNewAndOld_MergesBursts_AndExemptsReplies()
     {
         var dir = CreateTempDir();
         try
@@ -218,51 +218,70 @@ public sealed class DetectionAndCacheTests
             await using var harness = CreateCacheHarness(dir);
             var thresholds = new RuleThresholds();
             var t0 = new DateTimeOffset(2026, 12, 20, 4, 0, 0, TimeSpan.Zero);
-            var meta = MakeMeta(threadId: 500, ownerId: 999, createdAt: t0.AddDays(-10));
+            var newMeta = MakeMeta(threadId: 500, ownerId: 999, createdAt: t0.AddDays(-10));
 
             // 首楼不触发
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 500, 10, "顶", t0));
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 500, 10, "顶", t0));
 
-            // 1. 他人插话打断游程
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 501, 10, "顶", t0));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 502, 10, "<:a:1>", t0.AddHours(1)));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 503, 10, "dd", t0.AddHours(2)));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 504, 20, "谢谢分享", t0.AddHours(3)));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 505, 10, "捞", t0.AddHours(4)));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 506, 10, "👍", t0.AddHours(5)));
+            // 1. 2 分钟 burst 内连发 4 条低信息量消息只计 1 次，不误报；删除后仍计入
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 501, 10, "dd", t0));
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 502, 10, "<:a:1>", t0.AddSeconds(30)));
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 503, 10, "捞", t0.AddSeconds(60)));
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 504, 10, "👍", t0.AddSeconds(90)));
+            harness.Cache.MarkDeleted(GuildId, 501, t0.AddMinutes(2), DeleteActorKind.Self);
 
-            // 2. 自身实质发言打断游程
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 507, 10, "这条卡体验非常棒很喜欢", t0.AddHours(6)));
-
-            // 3. 跨多小时连续 4 条混合低信息量，即使第 1 条已删除仍应计入并触发
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 510, 10, "dd", t0.AddHours(7)));
-            harness.Cache.MarkDeleted(GuildId, 510, t0.AddHours(7).AddMinutes(5), DeleteActorKind.Self);
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 511, 10, "<:kaifan:123>", t0.AddHours(9)));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 512, 10, "顶", t0.AddHours(11)));
-
-            // Reply 他人消息豁免且断开连续纯水游程，先在另一贴验证 Reply 不会计入/触发
-            var metaReply = MakeMeta(threadId: 599, ownerId: 999, createdAt: t0.AddDays(-10));
+            // 2. 紧邻他人发言 ≤ 10 分钟与 Reply 他人消息均豁免，不计入次数
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 505, 20, "谢谢分享", t0.AddMinutes(15)));
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 506, 10, "顶", t0.AddMinutes(20)));
             var replyMsg = MessageAnalyzer.Analyze(new RawMessageInput
             {
-                MessageId = 513,
+                MessageId = 507,
                 GuildId = GuildId,
                 ForumChannelId = ForumId,
-                ThreadId = 599,
+                ThreadId = 500,
                 AuthorId = 10,
                 AuthorDisplayName = "User-10",
-                CreatedAt = t0.AddHours(11).AddMinutes(5),
+                CreatedAt = t0.AddMinutes(28),
                 Content = "顶",
-                ReferencedMessageId = 504,
+                ReferencedMessageId = 505,
                 ReferencedAuthorId = 20,
             });
-            Assert.Null(harness.Engine.EvaluateOnMessage(harness.Cache.RecordMessage(replyMsg, metaReply, thresholds), metaReply, thresholds));
+            Assert.Null(harness.Engine.EvaluateOnMessage(harness.Cache.RecordMessage(replyMsg, newMeta, thresholds), newMeta, thresholds));
 
-            // 第 4 条触发（跨 4+ 小时，混合文本与表情，且含已删消息 510）
-            var trigger = RecordAndEvaluate(harness, meta, thresholds, 514, 10, "👍", t0.AddHours(12));
-            Assert.NotNull(trigger);
-            Assert.False(trigger.IsOpViolation);
-            Assert.Contains(ModerationRuleKind.NonOpSameThreadFlood, trigger.MatchedRules);
-            Assert.Equal([510UL, 511UL, 512UL, 514UL], trigger.EvidenceMessageIds);
+            // 3. 超过他人回复豁免窗口后，第 2 次 burst 仍允许，第 3 次（含已删 burst #1）触发 1h 超频
+            Assert.Null(RecordAndEvaluate(harness, newMeta, thresholds, 508, 10, "捞", t0.AddMinutes(35)));
+            var hourTrigger = RecordAndEvaluate(harness, newMeta, thresholds, 509, 10, "👍", t0.AddMinutes(50));
+            Assert.NotNull(hourTrigger);
+            Assert.False(hourTrigger.IsOpViolation);
+            Assert.Contains(ModerationRuleKind.NonOpSingleThreadFreq, hourTrigger.MatchedRules);
+            Assert.Contains("1 小时", hourTrigger.Summary);
+            Assert.Equal([501UL, 508UL, 509UL], hourTrigger.EvidenceMessageIds);
+
+            // 4. 超过 30 天老帖同样适用 1h ≤ 2 次规则
+            var oldMeta = MakeMeta(threadId: 520, ownerId: 999, createdAt: t0.AddDays(-60));
+            Assert.Null(RecordAndEvaluate(harness, oldMeta, thresholds, 521, 11, "顶", t0));
+            Assert.Null(RecordAndEvaluate(harness, oldMeta, thresholds, 522, 11, "dd", t0.AddMinutes(20)));
+            var oldHourTrigger = RecordAndEvaluate(harness, oldMeta, thresholds, 523, 11, "up", t0.AddMinutes(45));
+            Assert.NotNull(oldHourTrigger);
+            Assert.False(oldHourTrigger.IsOpViolation);
+            Assert.Contains(ModerationRuleKind.NonOpSingleThreadFreq, oldHourTrigger.MatchedRules);
+            Assert.Contains("1 小时", oldHourTrigger.Summary);
+
+            // 5. 24h 单日上限：加自然抖动避开等距脚本规则（不超 1h=2），第 12 次允许，第 13 次触发
+            var dayMeta = MakeMeta(threadId: 530, ownerId: 999, createdAt: t0.AddDays(-45));
+            var dayCursor = t0;
+            int[] jitterMinutes = [95, 108, 121, 99, 114, 103, 126, 97, 111, 120, 104, 115];
+            for (var i = 0; i < 12; i++)
+            {
+                Assert.Null(RecordAndEvaluate(harness, dayMeta, thresholds, (ulong)(540 + i), 12, "up", dayCursor));
+                dayCursor = dayCursor.AddMinutes(jitterMinutes[i]);
+            }
+
+            var dayTrigger = RecordAndEvaluate(harness, dayMeta, thresholds, 552, 12, "up", dayCursor);
+            Assert.NotNull(dayTrigger);
+            Assert.False(dayTrigger.IsOpViolation);
+            Assert.Contains(ModerationRuleKind.NonOpSingleThreadFreq, dayTrigger.MatchedRules);
+            Assert.Contains("24 小时", dayTrigger.Summary);
         }
         finally
         {
@@ -656,7 +675,11 @@ public sealed class DetectionAndCacheTests
             Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9502, 10, "顶", t0.AddMinutes(5)));
             Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9503, 88, "请勿刷屏", t0.AddMinutes(10), isExemptAuthor: true));
             Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9504, 10, "顶", t0.AddMinutes(15)));
-            Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9505, 10, "顶", t0.AddMinutes(20)));
+            // 9503（管理/豁免发言）已写入缓存，因此紧邻其后 5m 的 9504 获对话豁免（返回 null）；
+            // 但 9505 紧邻用户本人而非他人，计为 1h 内第 3 次 burst 并触发单帖超频。
+            var thirdBurstTrigger = RecordAndEvaluate(harness, meta, thresholds, 9505, 10, "顶", t0.AddMinutes(20));
+            Assert.NotNull(thirdBurstTrigger);
+            Assert.Contains(ModerationRuleKind.NonOpSingleThreadFreq, thirdBurstTrigger.MatchedRules);
 
             Assert.Null(RecordAndEvaluate(harness, meta, thresholds, 9506, 88, "这个排版建议调整一下", t0.AddMinutes(25), isExemptAuthor: true));
             Assert.Null(RecordAndEvaluate(harness, staffOpMeta, thresholds, 9511, 88, "顶", t0, isExemptAuthor: true));

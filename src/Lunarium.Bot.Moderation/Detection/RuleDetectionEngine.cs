@@ -22,7 +22,7 @@ public sealed record DetectionTrigger
 /// 论坛防刷屏与顶帖规范（试行版）的纯内存确定性检测引擎。
 /// <para>
 /// 覆盖 6 条规则（已删消息继续留在 24h 滑窗内参与计数）：
-/// 1) 非 OP 单帖连续刷楼（24h 内无他人插话/无实质内容连续 ≥ 4 条低信息量）；
+/// 1) 非 OP 单帖超频顶帖（不区分新老帖，按 2m burst 合并：1h &gt; 2 或 24h &gt; 12）；
 /// 2) 非 OP 跨帖连续扫版（10m 内 ≥ 16 贴）；
 /// 3) OP 30 天内新帖单帖超频（1h &gt; 2 或 24h &gt; 12）；
 /// 4) OP 超过 30 天老帖单帖冷却（&lt; 60m 单次立即触发；60~110m 24h 累计 ≥ 2 次）；
@@ -172,7 +172,7 @@ public sealed class RuleDetectionEngine
 
         if (isNewThread)
         {
-            var bursts = ExtractOpSelfBumpBursts(current.GuildId, current.ThreadId, current.AuthorId, windowCutoff, current.CreatedAt, otherExemptGap, thresholds.BurstMergeMinutes);
+            var bursts = ExtractSingleThreadBumpBursts(current.GuildId, current.ThreadId, current.AuthorId, windowCutoff, current.CreatedAt, otherExemptGap, thresholds.BurstMergeMinutes);
             var currentBurst = bursts.FirstOrDefault(b => b.MessageIds.Contains(current.MessageId));
             if (currentBurst.FirstMessageId == 0)
             {
@@ -209,7 +209,7 @@ public sealed class RuleDetectionEngine
         }
 
         // ── 老帖（超过 NewThreadMaxAgeDays 天）：单帖冷却 + 同大分区多老帖双滑窗 A/B 节奏 ──
-        var currentThreadBursts = ExtractOpSelfBumpBursts(
+        var currentThreadBursts = ExtractSingleThreadBumpBursts(
             current.GuildId, current.ThreadId, current.AuthorId, windowCutoff, current.CreatedAt, otherExemptGap, thresholds.BurstMergeMinutes);
         var currentOldBurstIndex = currentThreadBursts.FindIndex(b => b.FirstMessageId == current.MessageId);
         if (currentOldBurstIndex < 0)
@@ -314,7 +314,7 @@ public sealed class RuleDetectionEngine
         foreach (var tid in oldThreadsInCategory)
         {
             allOldBursts.AddRange(
-                ExtractOpSelfBumpBursts(current.GuildId, tid, current.AuthorId, windowCutoff, current.CreatedAt, otherExemptGap, thresholds.BurstMergeMinutes));
+                ExtractSingleThreadBumpBursts(current.GuildId, tid, current.AuthorId, windowCutoff, current.CreatedAt, otherExemptGap, thresholds.BurstMergeMinutes));
         }
 
         if (allOldBursts.Select(b => b.ThreadId).Distinct().Count() < 2)
@@ -374,51 +374,35 @@ public sealed class RuleDetectionEngine
         List<ulong> evidenceMessages,
         List<string> summaries)
     {
-        // 规则 二.1：单帖防刷楼（24h 内无他人插话且无实质发言，连续 ≥ 4 条低信息量消息；已删消息仍计入）
-        var floodCutoff = current.CreatedAt - TimeSpan.FromHours(thresholds.NonOpFloodWindowHours);
-        var threadMessages = _cache.GetThreadMessages(current.GuildId, current.ThreadId, floodCutoff);
+        // 规则 二.1：单帖超频顶帖（不区分新老帖，与 OP 新帖对齐：按 burst 合并、紧邻他人回复豁免、1h/24h 窗口累计；已删消息仍计入）
+        var windowCutoff = current.CreatedAt - TimeSpan.FromHours(24);
+        var otherExemptGap = TimeSpan.FromMinutes(thresholds.OpOtherReplyExemptMinutes);
+        var bursts = ExtractSingleThreadBumpBursts(
+            current.GuildId, current.ThreadId, current.AuthorId, windowCutoff, current.CreatedAt, otherExemptGap, thresholds.BurstMergeMinutes);
+        var currentBurst = bursts.FirstOrDefault(b => b.MessageIds.Contains(current.MessageId));
 
-        var runMessages = new List<CachedForumMessage>();
-        var reachedCurrent = false;
-
-        for (var i = threadMessages.Count - 1; i >= 0; i--)
+        // 仅在新 burst 开启时评估单帖频率，避免同一 burst 内的后续拆分发言重复触发；切勿 return，需继续评估跨贴扫版。
+        if (currentBurst.FirstMessageId != 0 && currentBurst.FirstMessageId == current.MessageId)
         {
-            var msg = threadMessages[i];
-            if (!reachedCurrent)
+            var hourCutoff = current.CreatedAt - TimeSpan.FromHours(1);
+            var hourBursts = bursts.Where(b => b.FirstAt >= hourCutoff).ToList();
+            var exceedHour = hourBursts.Count > thresholds.NonOpSingleThreadMaxPerHour;
+            var exceedDay = bursts.Count > thresholds.NonOpSingleThreadMaxPerDay;
+
+            if (exceedHour || exceedDay)
             {
-                if (msg.MessageId != current.MessageId)
-                {
-                    continue;
-                }
+                matchedRules.Add(ModerationRuleKind.NonOpSingleThreadFreq);
+                involvedThreads.Add(current.ThreadId);
+                var chosen = exceedDay ? bursts : hourBursts;
+                evidenceMessages.AddRange(chosen.Select(b => b.FirstMessageId));
 
-                reachedCurrent = true;
+                var detail = exceedHour && exceedDay
+                    ? $"1 小时内 {hourBursts.Count} 次（上限 {thresholds.NonOpSingleThreadMaxPerHour}），24 小时内 {bursts.Count} 次（上限 {thresholds.NonOpSingleThreadMaxPerDay}）"
+                    : exceedHour
+                        ? $"1 小时内纯顶帖 {hourBursts.Count} 次（上限 ≤ {thresholds.NonOpSingleThreadMaxPerHour} 次）"
+                        : $"24 小时内纯顶帖 {bursts.Count} 次（上限 ≤ {thresholds.NonOpSingleThreadMaxPerDay} 次）";
+                summaries.Add($"非 OP 单帖超频顶帖：{detail}");
             }
-
-            if (msg.CreatedAt < floodCutoff)
-            {
-                break;
-            }
-
-            // 其他作者发言、本人实质内容（含 2m 合并撤销低信息量与实质附件）或 Reply 他人均断开游程。
-            if (msg.AuthorId != current.AuthorId
-                || msg.MessageId == msg.ThreadId
-                || msg.IsExemptAuthor
-                || msg.IsReplyToOther
-                || !msg.IsEffectiveLowInfo)
-            {
-                break;
-            }
-
-            runMessages.Add(msg);
-        }
-
-        if (runMessages.Count >= thresholds.NonOpFloodMinCount)
-        {
-            runMessages.Reverse();
-            matchedRules.Add(ModerationRuleKind.NonOpSameThreadFlood);
-            involvedThreads.Add(current.ThreadId);
-            evidenceMessages.AddRange(runMessages.Select(m => m.MessageId));
-            summaries.Add($"非 OP 单帖连续刷楼：{thresholds.NonOpFloodWindowHours} 小时内无他人插话连续发送 {runMessages.Count} 条低信息量消息");
         }
 
         // 规则 二.2：跨贴防扫版（10 分钟内在 ≥ 16 个不同非 OP 帖子发送低信息量消息）
@@ -528,7 +512,7 @@ public sealed class RuleDetectionEngine
         }
     }
 
-    private List<LowInfoBurst> ExtractOpSelfBumpBursts(
+    private List<LowInfoBurst> ExtractSingleThreadBumpBursts(
         ulong guildId,
         ulong threadId,
         ulong authorId,

@@ -110,6 +110,7 @@ public sealed class EnforcementExecutor
     private readonly ILogger _audit;
     private readonly ModerationCaseStore _caseStore;
     private readonly ViolationLedgerService _ledger;
+    private readonly ScriptPenaltyService? _scriptPenalties;
     private readonly IArchiveRpcClient _archiveRpc;
     private readonly IDiscordEnforcementGateway _discordGateway;
 
@@ -118,12 +119,14 @@ public sealed class EnforcementExecutor
         ModerationCaseStore caseStore,
         ViolationLedgerService ledger,
         IArchiveRpcClient archiveRpc,
-        IDiscordEnforcementGateway discordGateway)
+        IDiscordEnforcementGateway discordGateway,
+        ScriptPenaltyService? scriptPenalties = null)
     {
         _logger = logger.ForContext("Enforcement.EnforcementExecutor");
         _audit = logger.ForContext("Audit.Enforcement");
         _caseStore = caseStore;
         _ledger = ledger;
+        _scriptPenalties = scriptPenalties;
         _archiveRpc = archiveRpc;
         _discordGateway = discordGateway;
     }
@@ -345,6 +348,27 @@ public sealed class EnforcementExecutor
                 existingRecordId,
                 actualTimeoutMinutes,
                 succeededThreadSummary);
+        }
+
+        // ── Step 3b: 疑似脚本案件写入独立永久脚本处罚档案（每单至多一次，仅审批执行后写入） ──
+        if (_scriptPenalties is not null
+            && current.IsScriptCase()
+            && exec.ScriptPenaltyRecordId is null
+            && exec.LedgerRecordId is not null)
+        {
+            var scriptRecord = await _scriptPenalties.RecordPenaltyAsync(
+                guildId: current.GuildId,
+                userId: current.TargetUserId,
+                caseId: current.CaseId,
+                ledgerRecordId: exec.LedgerRecordId,
+                appliedTier: exec.AppliedTier,
+                primaryRule: primaryRule,
+                reason: exec.EffectiveReason,
+                actorId: actorId,
+                executedAt: DateTimeOffset.UtcNow);
+
+            exec.ScriptPenaltyRecordId = scriptRecord.RecordId;
+            await _caseStore.UpdateCaseAsync(caseId, c => c.Execution = exec.Clone());
         }
 
         // ── Step 4: 第 2 档及以上发送严格脱敏处罚公示（仅在无待重试核心失败步骤后发送，且仅统计实际生效措施） ──

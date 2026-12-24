@@ -121,12 +121,18 @@ public sealed class ModerationBotService : IHostedService
                 typeInfo: ModerationJsonContext.Relaxed.ViolationLedgerDocument,
                 logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "违规账本持久化失败"),
                 allowCorruptRebuild: true))
+            .AddSingleton(provider => new DocumentStore<ScriptPenaltyDocument>(
+                documentName: "ModerationScriptPenalties",
+                typeInfo: ModerationJsonContext.Relaxed.ScriptPenaltyDocument,
+                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "脚本处罚档案持久化失败"),
+                allowCorruptRebuild: true))
             // ==== 检测、预审、执行与工作流 ====
             .AddSingleton<ForumMessageCache>()
             .AddSingleton<RuleDetectionEngine>()
             .AddSingleton<IMessageDeleteAuditor, DiscordAuditLogDeleteAuditor>()
             .AddSingleton<MessageDeleteTracker>()
             .AddSingleton<ViolationLedgerService>()
+            .AddSingleton<ScriptPenaltyService>()
             .AddSingleton<ModerationCaseLocalData>()
             .AddSingleton<ModerationCaseStore>()
             .AddSingleton<IArchiveRpcClient, LocalArchiveRpcClient>()

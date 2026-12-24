@@ -15,8 +15,11 @@ public sealed record TriageVerdict
     /// <summary>给管理员看的简明现场调查结论（中文，不超过 300 字）。</summary>
     public required string Summary { get; init; }
 
-    /// <summary>是否观察到明显反规避特征（刻意卡字数、凑废话打卡、发后秒删等）。</summary>
+    /// <summary>是否观察到明显反规避特征（刻意卡字数、凑废话打卡、双向互顶、发后秒删等）。</summary>
     public bool AntiEvasionSuspected { get; init; }
+
+    /// <summary>是否明确疑似自动化脚本/固定秒删/规律轮巡（不含非脚本双向互顶，驱动脚本专属 3→4→6→8 跳级与档案）。</summary>
+    public bool ScriptSuspected { get; init; }
 
     /// <summary>反规避特征简短说明（无则为 null）。</summary>
     public string? AntiEvasionNote { get; init; }
@@ -26,6 +29,98 @@ public sealed record TriageVerdict
 
     /// <summary>AI 圈定的关键证据消息 ID 列表（服务端会与真实缓存做白名单校验）。</summary>
     public List<ulong> KeyEvidenceMessageIds { get; init; } = [];
+}
+
+// ─────────────────────── MAGI 合议庭 JSON 协议 DTO ───────────────────────
+
+internal sealed record MagiEvidenceRequest
+{
+    [JsonPropertyName("tool")]
+    public string Tool { get; init; } = string.Empty;
+
+    [JsonPropertyName("target_id")]
+    public string TargetId { get; init; } = string.Empty;
+
+    [JsonPropertyName("around_message_id")]
+    public string? AroundMessageId { get; init; }
+
+    [JsonPropertyName("reason")]
+    public string? Reason { get; init; }
+}
+
+internal sealed record MagiMemberR1Output
+{
+    [JsonPropertyName("vote")]
+    public required TriageDecision Vote { get; init; }
+
+    [JsonPropertyName("confidence")]
+    public required TriageConfidence Confidence { get; init; }
+
+    [JsonPropertyName("anti_evasion_suspected")]
+    public bool AntiEvasionSuspected { get; init; }
+
+    [JsonPropertyName("script_suspected")]
+    public bool ScriptSuspected { get; init; }
+
+    [JsonPropertyName("one_liner")]
+    public required string OneLiner { get; init; }
+
+    [JsonPropertyName("statement")]
+    public required string Statement { get; init; }
+
+    [JsonPropertyName("challenge")]
+    public string? Challenge { get; init; }
+
+    [JsonPropertyName("evidence_requests")]
+    public List<MagiEvidenceRequest>? EvidenceRequests { get; init; }
+}
+
+internal sealed record MagiMemberR2Output
+{
+    [JsonPropertyName("revised_vote")]
+    public required TriageDecision RevisedVote { get; init; }
+
+    [JsonPropertyName("revised_confidence")]
+    public required TriageConfidence RevisedConfidence { get; init; }
+
+    [JsonPropertyName("anti_evasion_suspected")]
+    public bool AntiEvasionSuspected { get; init; }
+
+    [JsonPropertyName("script_suspected")]
+    public bool ScriptSuspected { get; init; }
+
+    [JsonPropertyName("changed_mind")]
+    public bool ChangedMind { get; init; }
+
+    [JsonPropertyName("rebuttal")]
+    public required string Rebuttal { get; init; }
+
+    [JsonPropertyName("revised_one_liner")]
+    public required string RevisedOneLiner { get; init; }
+}
+
+internal sealed record MagiSolomonOutput
+{
+    [JsonPropertyName("decision")]
+    public required TriageDecision Decision { get; init; }
+
+    [JsonPropertyName("confidence")]
+    public required TriageConfidence Confidence { get; init; }
+
+    [JsonPropertyName("anti_evasion_suspected")]
+    public bool AntiEvasionSuspected { get; init; }
+
+    [JsonPropertyName("script_suspected")]
+    public bool ScriptSuspected { get; init; }
+
+    [JsonPropertyName("anti_evasion_note")]
+    public string? AntiEvasionNote { get; init; }
+
+    [JsonPropertyName("summary")]
+    public required string Summary { get; init; }
+
+    [JsonPropertyName("minority_response")]
+    public string? MinorityResponse { get; init; }
 }
 
 // ─────────────────────── Agent 只读工具入参 / 出参 ───────────────────────

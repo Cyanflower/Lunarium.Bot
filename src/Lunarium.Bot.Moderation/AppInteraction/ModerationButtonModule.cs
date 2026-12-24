@@ -25,6 +25,7 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
     private readonly ConfigLoader<ModerationConfig> _configLoader;
     private readonly ModerationCaseStore _caseStore;
     private readonly ViolationLedgerService _ledger;
+    private readonly ScriptPenaltyService? _scriptPenalties;
     private readonly ModerationWorkflowService _workflow;
 
     public ModerationButtonModule(
@@ -32,12 +33,14 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         ConfigLoader<ModerationConfig> configLoader,
         ModerationCaseStore caseStore,
         ViolationLedgerService ledger,
-        ModerationWorkflowService workflow)
+        ModerationWorkflowService workflow,
+        ScriptPenaltyService? scriptPenalties = null)
     {
         _logger = logger.ForContext("AppInteraction.ModerationButtonModule");
         _configLoader = configLoader;
         _caseStore = caseStore;
         _ledger = ledger;
+        _scriptPenalties = scriptPenalties;
         _workflow = workflow;
     }
 
@@ -123,7 +126,9 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         }
 
         var userStatus = _ledger.GetUserStatus(modCase.GuildId, modCase.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
-        var modal = ModerationModalBuilder.BuildCustomExecutionModal(modCase, userStatus.RecommendedTier);
+        var scriptStatus = _scriptPenalties?.GetUserStatus(modCase.GuildId, modCase.TargetUserId);
+        var recommendedTier = PunishmentTierTable.ResolveRecommendedTier(modCase, userStatus, scriptStatus);
+        var modal = ModerationModalBuilder.BuildCustomExecutionModal(modCase, recommendedTier);
         await RespondWithModalAsync(modal);
     }
 
@@ -245,6 +250,21 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         }
 
         var card = ModerationCardBuilder.BuildEvidenceDetailCard(modCase);
+        await FollowupAsync(components: card, allowedMentions: AllowedMentions.None, ephemeral: true);
+    }
+
+    [ComponentInteraction("mod:council:*", ignoreGroupNames: true)]
+    public async Task ShowCouncilTranscriptAsync(string caseIdRaw)
+    {
+        await DeferAsync(ephemeral: true);
+
+        var (modCase, _) = await LoadAndAuthorizeAsync(caseIdRaw);
+        if (modCase is null)
+        {
+            return;
+        }
+
+        var card = ModerationCardBuilder.BuildCouncilTranscriptCard(modCase);
         await FollowupAsync(components: card, allowedMentions: AllowedMentions.None, ephemeral: true);
     }
 

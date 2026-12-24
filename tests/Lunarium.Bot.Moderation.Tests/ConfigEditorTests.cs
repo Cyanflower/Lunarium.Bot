@@ -38,8 +38,8 @@ public sealed class ConfigEditorTests
             BurstMergeMinutes = ModerationThresholdLimits.BurstMergeMinutesMin,
             OpOtherReplyExemptMinutes = ModerationThresholdLimits.OpOtherReplyExemptMinutesMin,
             CleanResetDays = ModerationThresholdLimits.CleanResetDaysMin,
-            NonOpFloodWindowHours = ModerationThresholdLimits.NonOpFloodWindowHoursMin,
-            NonOpFloodMinCount = ModerationThresholdLimits.NonOpFloodMinCountMin,
+            NonOpSingleThreadMaxPerHour = ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMin,
+            NonOpSingleThreadMaxPerDay = ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMin,
             CrossThreadWindowMinutes = ModerationThresholdLimits.CrossThreadWindowMinutesMin,
             CrossThreadMinThreads = ModerationThresholdLimits.CrossThreadMinThreadsMin,
             NewThreadMaxAgeDays = ModerationThresholdLimits.NewThreadMaxAgeDaysMin,
@@ -61,8 +61,8 @@ public sealed class ConfigEditorTests
             BurstMergeMinutes = ModerationThresholdLimits.BurstMergeMinutesMax,
             OpOtherReplyExemptMinutes = ModerationThresholdLimits.OpOtherReplyExemptMinutesMax,
             CleanResetDays = ModerationThresholdLimits.CleanResetDaysMax,
-            NonOpFloodWindowHours = ModerationThresholdLimits.NonOpFloodWindowHoursMax,
-            NonOpFloodMinCount = ModerationThresholdLimits.NonOpFloodMinCountMax,
+            NonOpSingleThreadMaxPerHour = ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMax,
+            NonOpSingleThreadMaxPerDay = ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMax,
             CrossThreadWindowMinutes = ModerationThresholdLimits.CrossThreadWindowMinutesMax,
             CrossThreadMinThreads = ModerationThresholdLimits.CrossThreadMinThreadsMax,
             NewThreadMaxAgeDays = ModerationThresholdLimits.NewThreadMaxAgeDaysMax,
@@ -84,8 +84,8 @@ public sealed class ConfigEditorTests
             BurstMergeMinutes = ModerationThresholdLimits.BurstMergeMinutesMax + 1,
             OpOtherReplyExemptMinutes = ModerationThresholdLimits.OpOtherReplyExemptMinutesMin - 1,
             CleanResetDays = ModerationThresholdLimits.CleanResetDaysMax + 1,
-            NonOpFloodWindowHours = ModerationThresholdLimits.NonOpFloodWindowHoursMin - 1,
-            NonOpFloodMinCount = ModerationThresholdLimits.NonOpFloodMinCountMax + 1,
+            NonOpSingleThreadMaxPerHour = ModerationThresholdLimits.NonOpSingleThreadMaxPerHourMax + 1,
+            NonOpSingleThreadMaxPerDay = ModerationThresholdLimits.NonOpSingleThreadMaxPerDayMin - 1,
             CrossThreadWindowMinutes = ModerationThresholdLimits.CrossThreadWindowMinutesMin - 1,
             CrossThreadMinThreads = ModerationThresholdLimits.CrossThreadMinThreadsMax + 1,
             NewThreadMaxAgeDays = ModerationThresholdLimits.NewThreadMaxAgeDaysMin - 1,
@@ -99,10 +99,12 @@ public sealed class ConfigEditorTests
             OldMultiRhythmBWindowMinutes = ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMin - 1,
             OldMultiRhythmBMaxBumps = ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMin - 1,
         };
-        Assert.Equal(22, ConfigValidation.Validate(allOutOfRange).Count);
+        Assert.Equal(23, ConfigValidation.Validate(allOutOfRange).Count);
 
         var crossFieldInvalid = new RuleThresholds
         {
+            NonOpSingleThreadMaxPerHour = 15,
+            NonOpSingleThreadMaxPerDay = 10,
             NewThreadMaxPerHour = 15,
             NewThreadMaxPerDay = 10,
             OldThreadImmediateCooldownMinutes = 120,
@@ -113,6 +115,7 @@ public sealed class ConfigEditorTests
             OldMultiRhythmBMaxBumps = 15,
         };
         var crossErrors = ConfigValidation.Validate(crossFieldInvalid);
+        Assert.Contains(crossErrors, e => e.Contains("NonOpSingleThreadMaxPerHour"));
         Assert.Contains(crossErrors, e => e.Contains("NewThreadMaxPerHour"));
         Assert.Contains(crossErrors, e => e.Contains("OldThreadImmediateCooldownMinutes"));
         Assert.Contains(crossErrors, e => e.Contains("OldMultiRhythmAWindowMinutes"));
@@ -141,14 +144,14 @@ public sealed class ConfigEditorTests
             AllowModify: true);
         var session = context.CreateSession($"{DeployerUserId}|abc1234567", DateTimeOffset.UtcNow.AddHours(1));
 
-        // 1. 活跃态渲染：组件总数不超过 Discord 40 上限，且 14 个按钮齐全（含自动提醒热切换）
+        // 1. 活跃态渲染：组件总数不超过 Discord 40 上限，且 15 个按钮齐全（含自动提醒与 AI 预审模式热切换）
         var activeRendered = session.Render();
         var activeCount = CountAllComponents(activeRendered);
         Assert.True(activeCount <= 40, $"Component count {activeCount} exceeded Discord limit 40");
-        Assert.Equal(28, activeCount);
+        Assert.Equal(29, activeCount);
 
         var activeButtons = CollectButtons(activeRendered);
-        Assert.Equal(14, activeButtons.Count);
+        Assert.Equal(15, activeButtons.Count);
         Assert.All(activeButtons, button =>
         {
             Assert.StartsWith($"{ModerationConfigEditorSession.ScopeName}:", button.CustomId);
@@ -159,20 +162,23 @@ public sealed class ConfigEditorTests
         Assert.Equal(ButtonStyle.Primary, activeModeBtn.Style);
         Assert.All(activeButtons.Where(b => b != activeModeBtn), button => Assert.False(button.IsDisabled));
 
-        // 2. 修改草稿（含模式与 AutoNotify 切换）不污染原始 GuildConfig
+        // 2. 修改草稿（含模式、TriageMode 与 AutoNotify 切换）不污染原始 GuildConfig
         session.SetMode(ModerationMode.ObserveOnly);
         session.ToggleAutoNotify();
+        session.ToggleTriageMode();
         session.SetRoles([61001UL, 61001UL, 0UL], [62001UL]);
         session.SetMonitorForumChannelIds([21001UL, 21002UL, 21001UL]);
         session.SetChannels(41001UL, 0UL, 41003UL, 0UL);
         session.SetBaseThresholds(8, 5, 12, 14);
         Assert.Equal(ModerationMode.Active, original.Mode);
+        Assert.Equal(TriageMode.MagiCouncil, original.TriageMode);
         Assert.False(original.AutoNotify);
         Assert.Equal([StaffRoleId], original.StaffRoleIds);
         Assert.Equal(40001UL, original.ReviewChannelId);
         Assert.Equal(5, original.Thresholds.MinSubstantiveChars);
 
         Assert.Equal(ModerationMode.ObserveOnly, session.Snapshot.Mode);
+        Assert.Equal(TriageMode.Single, session.Snapshot.TriageMode);
         Assert.True(session.Snapshot.AutoNotify);
         Assert.Equal([61001UL], session.Snapshot.StaffRoleIds);
         Assert.Equal([21001UL, 21002UL], session.Snapshot.MonitorForumChannelIds);
@@ -186,6 +192,8 @@ public sealed class ConfigEditorTests
         var autoNotifyBtn = Assert.Single(updatedButtons, b => b.CustomId.Contains($":{ModerationConfigEditorSession.ActionToggleAutoNotify}:"));
         Assert.Equal("自动提醒：开", autoNotifyBtn.Label);
         Assert.Equal(ButtonStyle.Success, autoNotifyBtn.Style);
+        var triageBtn = Assert.Single(updatedButtons, b => b.CustomId.Contains($":{ModerationConfigEditorSession.ActionToggleTriageMode}:"));
+        Assert.Equal("AI：单审", triageBtn.Label);
         Assert.False(Assert.Single(updatedButtons, b => b.CustomId.Contains($":{ModerationConfigEditorSession.ActionSetModeActive}:")).IsDisabled);
 
         var updatedText = CollectAllTextDisplays(updatedRendered);
@@ -196,10 +204,11 @@ public sealed class ConfigEditorTests
         Assert.Contains("<#41001>", updatedText);
         Assert.Contains("**8** 字", updatedText);
 
-        // 3. 恢复默认只重置阈值（保留已切换的运行模式、自动提醒与频道）
+        // 3. 恢复默认只重置阈值（保留已切换的运行模式、自动提醒、AI 模式与频道）
         session.ResetThresholdsToDefault();
         Assert.Equal(5, session.Snapshot.Thresholds.MinSubstantiveChars);
         Assert.Equal(ModerationMode.ObserveOnly, session.Snapshot.Mode);
+        Assert.Equal(TriageMode.Single, session.Snapshot.TriageMode);
         Assert.True(session.Snapshot.AutoNotify);
         Assert.Equal(41001UL, session.Snapshot.ReviewChannelId);
 
@@ -209,7 +218,7 @@ public sealed class ConfigEditorTests
         Assert.True(session.IsCompleted);
         var completedRendered = session.Render();
         var completedButtons = CollectButtons(completedRendered);
-        Assert.Equal(12, completedButtons.Count);
+        Assert.Equal(13, completedButtons.Count);
         Assert.All(completedButtons, button => Assert.True(button.IsDisabled));
         Assert.Contains("配置已应用", CollectAllTextDisplays(completedRendered));
 
@@ -447,18 +456,29 @@ public sealed class ConfigEditorTests
         Assert.Equal(0, session.Snapshot.Thresholds.OpOtherReplyExemptMinutes);
         Assert.Equal(14, session.Snapshot.Thresholds.CleanResetDays);
 
-        // 5. 非 OP 规则阈值
+        // 5. 非 OP 规则阈值（含跨字段校验拒绝）
+        Assert.False(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditNonOp,
+            MakeModalData(
+                (ConfigEditorModule.FieldNonOpSinglePerHour, "15", null),
+                (ConfigEditorModule.FieldNonOpSinglePerDay, "10", null),
+                (ConfigEditorModule.FieldCrossThreadWindow, "15", null),
+                (ConfigEditorModule.FieldCrossThreadCount, "18", null)),
+            session,
+            out var nonOpHourErr));
+        Assert.Contains("单日上限", nonOpHourErr);
+
         Assert.True(ConfigEditorModule.TryApplyModalSubmission(
             ModerationConfigEditorSession.ActionEditNonOp,
             MakeModalData(
-                (ConfigEditorModule.FieldNonOpFloodWindow, "12", null),
-                (ConfigEditorModule.FieldNonOpFloodCount, "5", null),
+                (ConfigEditorModule.FieldNonOpSinglePerHour, "3", null),
+                (ConfigEditorModule.FieldNonOpSinglePerDay, "15", null),
                 (ConfigEditorModule.FieldCrossThreadWindow, "15", null),
                 (ConfigEditorModule.FieldCrossThreadCount, "18", null)),
             session,
             out _));
-        Assert.Equal(12, session.Snapshot.Thresholds.NonOpFloodWindowHours);
-        Assert.Equal(5, session.Snapshot.Thresholds.NonOpFloodMinCount);
+        Assert.Equal(3, session.Snapshot.Thresholds.NonOpSingleThreadMaxPerHour);
+        Assert.Equal(15, session.Snapshot.Thresholds.NonOpSingleThreadMaxPerDay);
         Assert.Equal(15, session.Snapshot.Thresholds.CrossThreadWindowMinutes);
         Assert.Equal(18, session.Snapshot.Thresholds.CrossThreadMinThreads);
 
@@ -647,9 +667,10 @@ public sealed class ConfigEditorTests
             Assert.NotEmpty(failedErrors);
             Assert.False(loader.Value.GuildConfigs.ContainsKey(UnconfiguredGuildId));
 
-            // 2. 补齐 ReviewChannelId、运行模式、AutoNotify 与自定义阈值后再次应用：成功落盘并即时更新内存快照
+            // 2. 补齐 ReviewChannelId、运行模式、TriageMode、AutoNotify 与自定义阈值后再次应用：成功落盘并即时更新内存快照
             newSession.SetMode(ModerationMode.ObserveOnly);
             newSession.ToggleAutoNotify();
+            newSession.ToggleTriageMode();
             newSession.SetRoles([61001UL], [61002UL]);
             newSession.SetMonitorForumChannelIds([22001UL]);
             newSession.SetChannels(42001UL, 42002UL, 0UL, 42004UL);
@@ -661,6 +682,7 @@ public sealed class ConfigEditorTests
             // 内存快照即时生效
             Assert.True(loader.Value.GuildConfigs.TryGetValue(UnconfiguredGuildId, out var saved));
             Assert.Equal(ModerationMode.ObserveOnly, saved.Mode);
+            Assert.Equal(TriageMode.Single, saved.TriageMode);
             Assert.True(saved.AutoNotify);
             Assert.Equal(42001UL, saved.ReviewChannelId);
             Assert.Equal(7, saved.Thresholds.MinSubstantiveChars);
@@ -669,6 +691,7 @@ public sealed class ConfigEditorTests
             // 磁盘 JSON 写为人类可读枚举字符串而非裸整数
             var writtenJson = File.ReadAllText(loader.FilePath);
             Assert.Contains("\"Mode\": \"ObserveOnly\"", writtenJson);
+            Assert.Contains("\"TriageMode\": \"Single\"", writtenJson);
             Assert.Contains("\"AutoNotify\": true", writtenJson);
 
             // 原有服务器配置与其他顶层节完全保留、未被误改

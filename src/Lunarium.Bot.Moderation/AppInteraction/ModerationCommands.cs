@@ -25,17 +25,20 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
     private readonly ILogger _logger;
     private readonly ConfigLoader<ModerationConfig> _configLoader;
     private readonly ViolationLedgerService _ledger;
+    private readonly ScriptPenaltyService? _scriptPenalties;
     private readonly ModerationWorkflowService _workflow;
 
     public ModerationCommands(
         ILogger logger,
         ConfigLoader<ModerationConfig> configLoader,
         ViolationLedgerService ledger,
-        ModerationWorkflowService workflow)
+        ModerationWorkflowService workflow,
+        ScriptPenaltyService? scriptPenalties = null)
     {
         _logger = logger.ForContext("AppInteraction.ModerationCommands");
         _configLoader = configLoader;
         _ledger = ledger;
+        _scriptPenalties = scriptPenalties;
         _workflow = workflow;
     }
 
@@ -58,15 +61,17 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
             user.Id,
             guildConfig.Thresholds.CleanResetDays,
             DateTimeOffset.UtcNow);
+        var scriptStatus = _scriptPenalties?.GetUserStatus(Context.Guild.Id, user.Id);
 
-        track.Info("查询风控档案: GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, Streak={Streak}",
-            Context.Guild.Id, user.Id, Context.User.Id, status.ActiveStreakCount);
+        track.Info("查询风控档案: GuildId={GuildId}, TargetUserId={TargetUserId}, ActorId={ActorId}, Streak={Streak}, ScriptCount={ScriptCount}",
+            Context.Guild.Id, user.Id, Context.User.Id, status.ActiveStreakCount, scriptStatus?.ActiveRecordCount ?? 0);
 
         var card = ModerationCardBuilder.BuildUserQueryCard(
             Context.Guild.Name,
             user.Id,
             status,
-            guildConfig.Thresholds.CleanResetDays);
+            guildConfig.Thresholds.CleanResetDays,
+            scriptStatus);
 
         await FollowupAsync(components: card, allowedMentions: AllowedMentions.None, ephemeral: true);
     }
@@ -263,7 +268,7 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
         sb.AppendLine($"- 重算后有效违规次数: **{updatedStatus.ActiveStreakCount} 次**（下次推荐第 {updatedStatus.RecommendedTier} 档）");
         if (!string.IsNullOrWhiteSpace(timeoutNote))
         {
-            sb.AppendLine($"- 禁言处理: {timeoutNote}");
+            sb.AppendLine($"- 联动处理: {timeoutNote}");
         }
 
         if (!string.IsNullOrWhiteSpace(record.ThreadActionsSummary))
