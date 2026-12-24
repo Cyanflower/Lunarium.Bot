@@ -328,14 +328,14 @@ internal static class ScriptPatternDetector
                     : new ToolScriptSignal(
                         Kind: del.Kind,
                         Strength: "Medium",
-                        Hint: $"疑似固定延时自动删帖：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内（样本 [{sample}]），请结合内容与频次判断是否为自动脚本或人工整理版面。"));
+                        Hint: $"疑似固定延时自动删消息：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内（样本 [{sample}]），请结合内容与频次判断是否为自动脚本或人工整理版面。"));
             }
             else
             {
                 signals.Add(new ToolScriptSignal(
                     Kind: del.Kind,
                     Strength: "Medium",
-                    Hint: $"疑似快速删帖（删除者来源不明，无法确认是否管理员删帖）：近 24h 内 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内（样本 [{sample}]），请结合上下文谨慎判断，勿直接定性为自删脚本。"));
+                    Hint: $"疑似快速删消息（删除者来源不明，无法确认是否管理员删消息）：近 24h 内 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内（样本 [{sample}]），请结合上下文谨慎判断，勿直接定性为自删脚本。"));
             }
         }
 

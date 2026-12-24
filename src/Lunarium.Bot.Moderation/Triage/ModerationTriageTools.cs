@@ -30,7 +30,7 @@ internal static class ModerationTriageTools
         [
             AiToolDefinition.Create(
                 name: "get_thread_context",
-                description: "查询缓存中指定帖子（线程）的近期前后文消息，含时间、作者角色([OP]/[嫌疑人]/[管理/豁免]/[他人])、帖龄/新老帖标记、附件摘要与删帖存活秒数。",
+                description: "查询缓存中指定帖子（线程）的近期前后文消息，含时间、作者角色([OP]/[嫌疑人]/[管理/豁免]/[他人])、帖龄/新老帖标记、附件摘要与删消息存活秒数。",
                 argsTypeInfo: ModerationJsonContext.Relaxed.GetThreadContextArgs,
                 handler: (args, _) =>
                 {
@@ -52,7 +52,7 @@ internal static class ModerationTriageTools
 
             AiToolDefinition.Create(
                 name: "get_user_recent_messages",
-                description: "查询缓存中某用户近 N 小时（默认 24，最大 24）在监控论坛内的全部发言与删帖记录（已删消息仍保留），并附带帖龄/新老帖标记与确定性统计：活动计数(ActivitySummary)、贴主归属集中度(OwnerBreakdown)、双向互顶信号(MutualBumpSignals)、等间隔周期节律(PeriodicIntervalSignals)与疑似脚本线索提示(ScriptSuspectSignals)。StatsTruncated=true 表示统计仅覆盖最近 500 条，可能不完整。",
+                description: "查询缓存中某用户近 N 小时（默认 24，最大 24）在监控论坛内的全部发言与删消息记录（已删消息仍保留），并附带帖龄/新老帖标记与确定性统计：活动计数(ActivitySummary)、贴主归属集中度(OwnerBreakdown)、双向互顶信号(MutualBumpSignals)、等间隔周期节律(PeriodicIntervalSignals)与疑似脚本线索提示(ScriptSuspectSignals)。StatsTruncated=true 表示统计仅覆盖最近 500 条，可能不完整。",
                 argsTypeInfo: ModerationJsonContext.Relaxed.GetUserRecentMessagesArgs,
                 handler: (args, _) =>
                 {

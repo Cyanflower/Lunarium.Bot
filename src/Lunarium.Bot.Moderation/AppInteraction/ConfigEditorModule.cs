@@ -29,6 +29,7 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
     internal const string FieldChannelAuditLog = "chAuditLog";
     internal const string FieldChannelPublicity = "chPublicity";
     internal const string FieldChannelStaffCmd = "chStaffCmd";
+    internal const string FieldChannelAppeal = "chAppeal";
 
     internal const string FieldMinSubstantiveChars = "minChars";
     internal const string FieldBurstMergeMinutes = "burstMerge";
@@ -339,16 +340,16 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
         var applied = session.BuildConfig();
         track.Info(
-            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}, AppealChannel={AppealChannel}",
             guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode, applied.TriageMode, applied.AutoNotify,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
-            applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
+            applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId, applied.AppealChannelId);
 
         _audit.Info(
-            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}, AppealChannel={AppealChannel}",
             guildId, Context.User.Id, session.Context.IsNew, applied.Mode, applied.TriageMode, applied.AutoNotify,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
-            applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
+            applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId, applied.AppealChannelId);
 
         await UpdatePanelAsync(component, session);
     }
@@ -446,8 +447,9 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 var auditLogChannelId = ParseOptionalChannelId(data, FieldChannelAuditLog);
                 var publicityChannelId = ParseOptionalChannelId(data, FieldChannelPublicity);
                 var staffCommandChannelId = ParseOptionalChannelId(data, FieldChannelStaffCmd);
+                var appealChannelId = ParseOptionalChannelId(data, FieldChannelAppeal);
 
-                session.SetChannels(reviewChannelId, auditLogChannelId, publicityChannelId, staffCommandChannelId);
+                session.SetChannels(reviewChannelId, auditLogChannelId, publicityChannelId, staffCommandChannelId, appealChannelId);
                 return true;
             }
 
@@ -714,6 +716,16 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 channelTypes: [ChannelType.Text, ChannelType.News],
                 defaultValues: ToChannelDefault(config.StaffCommandChannelId),
                 description: "限定 /风控 与编辑配置在此频道使用；留空表示不限（0）")
+            .AddSelectMenu(
+                label: "申诉 / 联系管理频道（可选）",
+                customId: FieldChannelAppeal,
+                minValues: 0,
+                maxValues: 1,
+                required: false,
+                type: ComponentType.ChannelSelect,
+                channelTypes: [ChannelType.Text, ChannelType.News],
+                defaultValues: ToChannelDefault(config.AppealChannelId),
+                description: "DM 提醒与处罚公示卡片附带异议申诉入口；留空即关闭（0）")
             .Build();
 
     internal static Modal BuildBaseThresholdsModal(CustomId customId, RuleThresholds thresholds) =>

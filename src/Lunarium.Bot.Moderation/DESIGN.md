@@ -47,7 +47,7 @@ flowchart LR
 | `ViewChannel` / `ReadMessageHistory` | 必须 | 读取白名单论坛帖子及元信息 |
 | `SendMessages` / `SendMessagesInThreads` | 必须 | 发审批卡、审计日志卡、脱敏公示卡 |
 | `ModerateMembers` | 必须 | 执行 / 撤销 Discord 禁言（Timeout） |
-| `ViewAuditLog` | 强烈推荐 | 区分幽灵顶帖是「OP 自删」还是「管理员删帖」；缺省时自动降级并在卡片标注 |
+| `ViewAuditLog` | 强烈推荐 | 区分短时删除消息是「OP 自删」还是「管理员删消息」；缺省时自动降级并在卡片标注 |
 
 ---
 
@@ -224,6 +224,9 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>对外脱敏处罚公示频道（第 4 档及以上推送；0 表示不发送公示）。</summary>
     public ulong PublicityChannelId { get; set; }
 
+    /// <summary>异议申诉 / 联系管理频道（0 表示不附带频道跳转链接）。</summary>
+    public ulong AppealChannelId { get; set; }
+
     /// <summary>/风控 斜杠命令允许使用的管理频道（0 表示不限频道）。</summary>
     public ulong StaffCommandChannelId { get; set; }
 
@@ -288,7 +291,7 @@ public sealed class RuleThresholds : IValidatableObject
   - `UserTimeline`（`Dictionary<ulong, List<CachedForumMessage>>`）：每用户最近 24h 跨帖发言记录。
 - `OwnerId` 获取：优先取 `SocketThreadChannel.OwnerId`；若为 0 则走 `RateLimitedExecutor` + `DiscordRetryPolicy` 调一次 REST 补齐并缓存到 `ThreadMeta`。
 - 维护与落盘：
-  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（30s 防抖）在缓存标脏时自动将近 24h 窗口落盘到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 24h 频率/冷却计数、删帖记录以及 AI 可查上下文；
+  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（30s 防抖）在缓存标脏时自动将近 24h 窗口落盘到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 24h 频率/冷却计数、删消息记录以及 AI 可查上下文；
   - 已删除消息**继续保留**在 24h 滑窗内参与频率/冷却/刷楼与脚本统计（取消旧版“幽灵顶帖”独立规则，避免误伤整理版面删旧顶帖的作者）；
   - 后台周期任务托管于私有容器的 `Lunarium.Scheduler`：`CacheMaintenanceJob`（每 10 分钟清理超过 24h 外加 1h 冗余的历史记录）与 `ModerationCaseArchiveJob`（每 30 分钟归档超过 7 天的终态单据）。
 
@@ -394,12 +397,12 @@ public enum ModerationCaseStatus
 
 关键持久化字段：
 - 基本信息：`CaseId`、`GuildId`、`TargetUserId`、`TargetDisplayName`、`IsOpViolation`、`Source`（`AutoDetected` / `ManualCommand`）、`CreatedAt`、`LastUpdatedAt`
-- 规则与证据：`TriggeredRules`、`InvolvedThreadIds`、`EvidenceSnapshots`（保留消息原文/时间/存活秒数/附件摘要，删帖后仍可查证）
+- 规则与证据：`TriggeredRules`、`InvolvedThreadIds`、`EvidenceSnapshots`（保留消息原文/时间/存活秒数/附件摘要，删除消息后仍可查证）
 - AI 预审快照：`TriageResult`（含 `Verdict`、`AiFallback`、`FallbackReason`、`ToolTraceSummary`、`TokenUsageSummary`）
 - 频道与消息定位快照（防后续改配置找不回旧卡片）：
   - `ReviewChannelId` / `ReviewMessageId`
   - `AuditLogChannelId` / `AuditLogMessageId`
-  - `PublicityChannelId` / `PublicityMessageId`
+  - `PublicityChannelId` / `PublicityMessageId` / `AppealChannelId`
 - 执行计划与断点状态 `CaseExecutionState`：
   - `AppliedTier`（1~6）、`EffectiveReason`、`CustomTimeoutOverride`、`CustomThreadActionOverride`（`None / PriorityArchive / ThreadLock`）、`CustomThreadDurationOverride`
   - `UserActionStep`（状态 + DM 失败警告标志 + 禁言到期时间）
@@ -555,7 +558,7 @@ src/
     │   ├── MessageAnalyzer.cs              # 低信息量、纯 GIF/附件/转发、StrictKey、2 分钟 burst 合并
     │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DirtyDebouncer / DocumentStore 持久化
     │   ├── ScriptPatternDetector.cs        # 确定性脚本节律检测（规则引擎与 AI 工具共用）
-    │   ├── MessageDeleteTracker.cs         # 保留删帖记录 + ≤10s 低信息量短删 AuditLog 与秒删脚本侦测
+    │   ├── MessageDeleteTracker.cs         # 保留删消息记录 + ≤10s 低信息量短删 AuditLog 与秒删脚本侦测
     │   └── RuleDetectionEngine.cs          # 6 条规则 + 全员独立脚本规则
     ├── Jobs/
     │   ├── CacheMaintenanceJob.cs          # Lunarium.Scheduler：每 10 分钟清理滑窗缓存
@@ -607,7 +610,7 @@ src/
    - 补全 `tests/` 单元测试（多轮工具调用、思考模式 `reasoning` 回传、工具异常自恢复、超过 `MaxTurns` 的 `tool_choice="none"` 强制收口、前缀结构校验），确认 `Lunarium.Bot.Ticket` 编译零回归。
 2. **Phase 2 — `Lunarium.Bot.Moderation` 检测与缓存核心**
    - 搭建项目骨架、`ConfigModel`、`MessageAnalyzer`、`ForumMessageCache`、`GhostBumpTracker`、`RuleDetectionEngine`；
-   - 编写覆盖全边界的单元测试（非 GIF 附件/转发豁免、Klipy/Tenor GIF、纯贴纸 `StrictKey`、2 分钟连发回溯撤销、10 分钟冷场自顶、30m 删帖 + 10m 补发豁免、Pending 单合并去重）。
+   - 编写覆盖全边界的单元测试（非 GIF 附件/转发豁免、Klipy/Tenor GIF、纯贴纸 `StrictKey`、2 分钟连发回溯撤销、10 分钟冷场自顶、30m 删消息 + 10m 补发豁免、Pending 单合并去重）。
 3. **Phase 3 — AI 预审、账本与幂等执行器**
    - 实现 4 个纯缓存工具、`ModerationTriageService`、`ViolationLedgerService`（7 天清零 & 撤销重算）、`ArchiveRpcClient`、`ModerationCaseStore` 与 `EnforcementExecutor`；
    - 端到端冒烟验证：AI 降级、`PartialFailed` 复用同一 `SequenceId` 幂等重试、对接真实 `ArchiveRpcServer` 联调。

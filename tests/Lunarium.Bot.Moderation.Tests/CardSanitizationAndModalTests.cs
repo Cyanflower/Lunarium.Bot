@@ -37,6 +37,70 @@ public sealed class CardSanitizationAndModalTests
         Assert.DoesNotContain("操作人", rendered);
         Assert.DoesNotContain("审批人", rendered);
         Assert.DoesNotContain("管理员", rendered);
+        Assert.Empty(CollectButtons(component));
+    }
+
+    [Fact]
+    public void DmAndPublicityCards_RenderAppealChannelLinkAndButton_OnlyWhenConfigured()
+    {
+        const ulong guildId = 1291925535324110879UL;
+        const ulong appealChannelId = 1374608096076500992UL;
+        var expectedUrl = $"https://discord.com/channels/{guildId}/{appealChannelId}";
+
+        // 未配置时保持兜底且不生成链接按钮
+        var dmDefault = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
+            GuildId: guildId,
+            UserId: 777,
+            AppliedTier: 1,
+            PrimaryRule: ModerationRuleKind.OpNewThreadFreq,
+            Reason: "新帖超频",
+            ThreadPenaltySummary: null,
+            NextEscalationHint: "第 1/3 次温和提醒",
+            CleanResetDays: 7));
+        Assert.Contains("如有异议请通过社区工单申诉", CollectAllTextDisplays(dmDefault));
+        Assert.Empty(CollectButtons(dmDefault));
+
+        // 已配置时 DM 与公示卡均渲染 <#{appealChannelId}> 与 Link 按钮
+        var dmWithAppeal = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
+            GuildId: guildId,
+            UserId: 777,
+            AppliedTier: 1,
+            PrimaryRule: ModerationRuleKind.OpNewThreadFreq,
+            Reason: "新帖超频",
+            ThreadPenaltySummary: null,
+            NextEscalationHint: "第 1/3 次温和提醒",
+            CleanResetDays: 7,
+            AppealChannelId: appealChannelId));
+        var dmText = CollectAllTextDisplays(dmWithAppeal);
+        Assert.Contains($"如果对该结果有异议，请前往 <#{appealChannelId}> 联系管理。", dmText);
+        var dmBtn = Assert.Single(CollectButtons(dmWithAppeal));
+        Assert.Equal(ButtonStyle.Link, dmBtn.Style);
+        Assert.Equal("联系管理", dmBtn.Label);
+        Assert.Equal(expectedUrl, dmBtn.Url);
+
+        var pubWithAppeal = ModerationCardBuilder.BuildPublicityCard(new PublicityPayload(
+            GuildId: guildId,
+            UserId: 424242,
+            PrimaryRule: ModerationRuleKind.OpOldMultiThreadRhythm,
+            EffectiveTier: 5,
+            ActiveStreakCount: 5,
+            TimeoutMinutes: 360,
+            ThreadAction: ThreadEnforcementAction.PriorityArchive,
+            AffectedThreadCount: 3,
+            ThreadDurationMinutes: 1440,
+            NextEscalationHint: "下次违规将禁言 12 小时",
+            CleanResetDays: 7,
+            AppealChannelId: appealChannelId));
+        var pubText = CollectAllTextDisplays(pubWithAppeal);
+        Assert.Contains($"如果对该结果有异议，请前往 <#{appealChannelId}> 联系管理。", pubText);
+        Assert.DoesNotContain("Mod-", pubText);
+        Assert.DoesNotContain("操作人", pubText);
+        Assert.DoesNotContain("审批人", pubText);
+        Assert.DoesNotContain("管理员", pubText);
+        var pubBtn = Assert.Single(CollectButtons(pubWithAppeal));
+        Assert.Equal(ButtonStyle.Link, pubBtn.Style);
+        Assert.Equal("联系管理", pubBtn.Label);
+        Assert.Equal(expectedUrl, pubBtn.Url);
     }
 
     [Fact]
@@ -369,6 +433,32 @@ public sealed class CardSanitizationAndModalTests
                     break;
                 case SectionComponent section:
                     Walk(section.Components, sink);
+                    break;
+            }
+        }
+    }
+
+    private static List<ButtonComponent> CollectButtons(MessageComponent component)
+    {
+        var buttons = new List<ButtonComponent>();
+        WalkButtons(component.Components, buttons);
+        return buttons;
+    }
+
+    private static void WalkButtons(IEnumerable<IMessageComponent> components, List<ButtonComponent> sink)
+    {
+        foreach (var item in components)
+        {
+            switch (item)
+            {
+                case ButtonComponent button:
+                    sink.Add(button);
+                    break;
+                case ContainerComponent container:
+                    WalkButtons(container.Components, sink);
+                    break;
+                case ActionRowComponent row:
+                    WalkButtons(row.Components, sink);
                     break;
             }
         }

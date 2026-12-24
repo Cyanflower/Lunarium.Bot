@@ -256,9 +256,14 @@ public sealed class RuleDetectionEngine
                 evidenceMessages.Add(prev.FirstMessageId);
                 evidenceMessages.Add(curr.FirstMessageId);
 
+                var gapSeconds = Math.Max(0, (int)Math.Round((curr.FirstAt - prev.LastAt).TotalSeconds));
+                var gapText = gapMinutes < 10
+                    ? $"{gapSeconds / 60} 分 {gapSeconds % 60} 秒"
+                    : $"{(int)Math.Round(gapMinutes)} 分钟";
+
                 summaries.Add(immediateHit
-                    ? $"OP 老帖单帖冷却违规：距上次纯自顶仅 {(int)Math.Round(gapMinutes)} 分钟（立即触发线 {thresholds.OldThreadImmediateCooldownMinutes} 分钟，常规间隔 2 小时）"
-                    : $"OP 老帖单帖多次踩线：24 小时内累计 {softViolationCount} 次间隔不足 {thresholds.OldThreadSoftCooldownMinutes} 分钟（本次间隔 {(int)Math.Round(gapMinutes)} 分钟）");
+                    ? $"OP 老帖单帖冷却违规：距上次纯自顶仅 {gapText}（立即触发线 {thresholds.OldThreadImmediateCooldownMinutes} 分钟，常规间隔 2 小时）"
+                    : $"OP 老帖单帖多次踩线：24 小时内累计 {softViolationCount} 次间隔不足 {thresholds.OldThreadSoftCooldownMinutes} 分钟（本次间隔 {gapText}）");
             }
         }
 

@@ -401,6 +401,13 @@ public sealed class DetectionAndCacheTests
             Assert.Contains(ModerationRuleKind.OpOldThreadCooldown, imm.MatchedRules);
             Assert.Contains("立即触发线", imm.Summary);
 
+            // 1b. < 10 分钟间隔应精确显示分与秒（如 2 分 9 秒）
+            var oldEdge = MakeMeta(904, ownerId: 53, createdAt: t0.AddDays(-41));
+            Assert.Null(RecordAndEvaluate(harness, oldEdge, thresholds, 9110, 53, "顶", t0));
+            var edgeTrigger = RecordAndEvaluate(harness, oldEdge, thresholds, 9111, 53, "顶", t0.AddSeconds(129));
+            Assert.NotNull(edgeTrigger);
+            Assert.Contains("2 分 9 秒", edgeTrigger.Summary);
+
             // 2. 60~110m 轻度踩线：第 1 次放行，24h 内第 2 次触发
             var old2 = MakeMeta(902, ownerId: 51, createdAt: t0.AddDays(-45));
             Assert.Null(RecordAndEvaluate(harness, old2, thresholds, 9201, 51, "顶", t0));

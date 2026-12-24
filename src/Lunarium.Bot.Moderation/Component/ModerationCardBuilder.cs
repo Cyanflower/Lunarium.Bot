@@ -403,6 +403,11 @@ public static class ModerationCardBuilder
         sb.AppendLine($"- 升级提示: {payload.NextEscalationHint}");
         sb.AppendLine($"- 清零机制: 自本次记录起连续 {payload.CleanResetDays} 天无新违规，违规次数将自动清零。");
 
+        var hasAppealChannel = payload.AppealChannelId != 0;
+        var footerText = hasAppealChannel
+            ? $"-# 本消息由社区风控系统自动发送；如果对该结果有异议，请前往 <#{payload.AppealChannelId}> 联系管理。"
+            : "-# 本消息由社区风控系统自动发送；如有异议请通过社区工单申诉。";
+
         return new ComponentBuilderV2().WithContainer(container =>
         {
             container.WithAccentColor(Color.Gold);
@@ -410,7 +415,19 @@ public static class ModerationCardBuilder
             container.WithSeparator();
             container.WithTextDisplay(sb.ToString());
             container.WithSeparator();
-            container.WithTextDisplay("-# 本消息由社区风控系统自动发送；如有异议请通过社区工单申诉。");
+            container.WithTextDisplay(footerText);
+
+            if (hasAppealChannel && payload.GuildId != 0)
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "联系管理",
+                        style: ButtonStyle.Link,
+                        emote: new Emoji("📝"),
+                        url: $"https://discord.com/channels/{payload.GuildId}/{payload.AppealChannelId}");
+                });
+            }
         }).Build();
     }
 
@@ -439,6 +456,11 @@ public static class ModerationCardBuilder
         sb.AppendLine($"- 处罚措施: {(penalties.Count == 0 ? "违规记录" : string.Join("；", penalties))}");
         sb.AppendLine($"- 累计情况: 当前周期内第 {payload.ActiveStreakCount} 次违规（{payload.NextEscalationHint}）");
 
+        var hasAppealChannel = payload.AppealChannelId != 0;
+        var footerText = hasAppealChannel
+            ? $"-# 连续 {payload.CleanResetDays} 天无新违规后违规次数自动清零；如果对该结果有异议，请前往 <#{payload.AppealChannelId}> 联系管理。"
+            : $"-# 连续 {payload.CleanResetDays} 天无新违规后违规次数自动清零。";
+
         return new ComponentBuilderV2().WithContainer(container =>
         {
             container.WithAccentColor(Color.Orange);
@@ -446,7 +468,19 @@ public static class ModerationCardBuilder
             container.WithSeparator();
             container.WithTextDisplay(sb.ToString());
             container.WithSeparator();
-            container.WithTextDisplay($"-# 连续 {payload.CleanResetDays} 天无新违规后违规次数自动清零。");
+            container.WithTextDisplay(footerText);
+
+            if (hasAppealChannel && payload.GuildId != 0)
+            {
+                container.WithActionRow(row =>
+                {
+                    row.WithButton(
+                        label: "联系管理",
+                        style: ButtonStyle.Link,
+                        emote: new Emoji("📝"),
+                        url: $"https://discord.com/channels/{payload.GuildId}/{payload.AppealChannelId}");
+                });
+            }
         }).Build();
     }
 

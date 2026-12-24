@@ -12,7 +12,7 @@ using Polly.Retry;
 namespace Lunarium.Bot.Moderation.Detection;
 
 /// <summary>
-/// 判定删除动作是作者自删还是管理员删帖的抽象（便于单元测试隔离 Discord Audit Log）。
+/// 判定删除动作是作者自删还是管理员删消息的抽象（便于单元测试隔离 Discord Audit Log）。
 /// </summary>
 public interface IMessageDeleteAuditor
 {
@@ -25,10 +25,10 @@ public interface IMessageDeleteAuditor
 }
 
 /// <summary>
-/// 基于 Discord Audit Log（<see cref="ActionType.MessageDeleted"/>）的删帖来源判定器。
+/// 基于 Discord Audit Log（<see cref="ActionType.MessageDeleted"/>）的删消息来源判定器。
 /// <para>
 /// 若 Bot 缺少 <c>ViewAuditLog</c> 权限（403）或发生异常，自动降级返回 <see cref="DeleteActorKind.Unknown"/>，
-/// 绝不抛出阻断删帖标记或脚本识别。
+/// 绝不抛出阻断删消息标记或脚本识别。
 /// </para>
 /// </summary>
 public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
@@ -99,7 +99,7 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
         }
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
         {
-            _logger.Warning("缺少 ViewAuditLog 权限，无法区分自删与管理删帖，已降级为 Unknown: GuildId={GuildId}", guildId);
+            _logger.Warning("缺少 ViewAuditLog 权限，无法区分自删与管理删消息，已降级为 Unknown: GuildId={GuildId}", guildId);
             return DeleteActorKind.Unknown;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -108,7 +108,7 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
         }
         catch (Exception ex)
         {
-            _logger.Warning(ex, "查询删帖 Audit Log 失败，已降级为 Unknown: GuildId={GuildId}, ThreadId={ThreadId}",
+            _logger.Warning(ex, "查询删消息 Audit Log 失败，已降级为 Unknown: GuildId={GuildId}, ThreadId={ThreadId}",
                 guildId, threadId);
             return DeleteActorKind.Unknown;
         }
@@ -116,7 +116,7 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
 }
 
 /// <summary>
-/// 消息删除追踪器：保留已删除消息在 24h 滑窗内的完整记录（删帖不影响频率/冷却/刷楼统计）；
+/// 消息删除追踪器：保留已删除消息在 24h 滑窗内的完整记录（删消息不影响频率/冷却/刷楼统计）；
 /// 仅对存活 ≤ 10s 的低信息量非 Reply 删除补查 Audit Log，用于在高频固定延时自删时触发疑似脚本预审。
 /// </summary>
 public sealed class MessageDeleteTracker

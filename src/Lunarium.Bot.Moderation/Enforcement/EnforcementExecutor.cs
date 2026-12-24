@@ -15,7 +15,8 @@ public sealed record DmReminderPayload(
     string Reason,
     string? ThreadPenaltySummary,
     string NextEscalationHint,
-    int CleanResetDays);
+    int CleanResetDays,
+    ulong AppealChannelId = 0);
 
 /// <summary>
 /// 发往公示频道的脱敏公示内容。
@@ -34,7 +35,8 @@ public sealed record PublicityPayload(
     int AffectedThreadCount,
     int? ThreadDurationMinutes,
     string NextEscalationHint,
-    int CleanResetDays);
+    int CleanResetDays,
+    ulong AppealChannelId = 0);
 
 /// <summary>执行器所需的 Discord 写操作抽象（便于单元测试隔离 Discord REST）。</summary>
 public interface IDiscordEnforcementGateway
@@ -93,6 +95,7 @@ public sealed record CaseExecutionInput
     public int? CustomThreadDurationMinutes { get; init; }
     public bool CustomThreadPermanent { get; init; }
     public ulong PublicityChannelId { get; init; }
+    public ulong AppealChannelId { get; init; }
     public int CleanResetDays { get; init; } = 7;
 }
 
@@ -187,6 +190,7 @@ public sealed class EnforcementExecutor
             {
                 c.Status = ModerationCaseStatus.Executing;
                 c.PublicityChannelId = input.PublicityChannelId;
+                c.AppealChannelId = input.AppealChannelId;
                 c.Execution = execution;
                 c.OperationLogs.Add(new CaseOperationLog
                 {
@@ -248,7 +252,8 @@ public sealed class EnforcementExecutor
                         Reason: ResolveDmNoticeReason(current, exec),
                         ThreadPenaltySummary: threadSummary,
                         NextEscalationHint: plan.NextEscalationHint,
-                        CleanResetDays: cleanResetDays),
+                        CleanResetDays: cleanResetDays,
+                        AppealChannelId: current.AppealChannelId),
                     cancellationToken);
 
                 if (dmResult.Sent)
@@ -395,7 +400,8 @@ public sealed class EnforcementExecutor
                 AffectedThreadCount: succeededThreadSteps.Count,
                 ThreadDurationMinutes: firstSucceededThreadStep?.DurationMinutes,
                 NextEscalationHint: plan.NextEscalationHint,
-                CleanResetDays: cleanResetDays);
+                CleanResetDays: cleanResetDays,
+                AppealChannelId: current.AppealChannelId);
 
             var (pubMessageId, pubError) = await _discordGateway.SendPublicityAsync(
                 current.PublicityChannelId,

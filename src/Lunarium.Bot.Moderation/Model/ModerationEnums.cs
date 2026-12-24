@@ -44,7 +44,7 @@ public enum DeleteActorKind
     /// <summary>未开启 ViewAuditLog、非短命删除或未能确定删除者。</summary>
     Unknown,
 
-    /// <summary>审计日志中无管理员删帖记录，推断为作者自行删除。</summary>
+    /// <summary>审计日志中无管理员删消息记录，推断为作者自行删除。</summary>
     Self,
 
     /// <summary>审计日志命中他人（管理员/其他 Bot）删除。</summary>

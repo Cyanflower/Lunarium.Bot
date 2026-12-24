@@ -349,7 +349,7 @@ public sealed class ConfigEditorTests
 
             var channelsModal = ConfigEditorModule.BuildChannelsModal(id, cfg);
             Assert.Equal("编辑管理与输出频道", channelsModal.Title);
-            Assert.Equal(4, channelsModal.Component.Components.Count);
+            Assert.Equal(5, channelsModal.Component.Components.Count);
 
             var baseModal = ConfigEditorModule.BuildBaseThresholdsModal(id, cfg.Thresholds);
             Assert.Equal(4, baseModal.Component.Components.Count);
@@ -414,20 +414,35 @@ public sealed class ConfigEditorTests
         Assert.Equal(40001UL, session.Snapshot.ReviewChannelId);
         Assert.Equal(0UL, session.Snapshot.AuditLogChannelId);
 
-        // 频道合法提交（可选频道留空置 0）
+        // 频道合法提交（含 AppealChannelId 设置与清空）
         Assert.True(ConfigEditorModule.TryApplyModalSubmission(
             ModerationConfigEditorSession.ActionEditChannels,
             MakeModalData(
                 (ConfigEditorModule.FieldChannelReview, null, ["41001"]),
                 (ConfigEditorModule.FieldChannelAuditLog, null, ["41002"]),
                 (ConfigEditorModule.FieldChannelPublicity, null, []),
-                (ConfigEditorModule.FieldChannelStaffCmd, null, ["41004"])),
+                (ConfigEditorModule.FieldChannelStaffCmd, null, ["41004"]),
+                (ConfigEditorModule.FieldChannelAppeal, null, ["41005"])),
             session,
             out _));
         Assert.Equal(41001UL, session.Snapshot.ReviewChannelId);
         Assert.Equal(41002UL, session.Snapshot.AuditLogChannelId);
         Assert.Equal(0UL, session.Snapshot.PublicityChannelId);
         Assert.Equal(41004UL, session.Snapshot.StaffCommandChannelId);
+        Assert.Equal(41005UL, session.Snapshot.AppealChannelId);
+
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditChannels,
+            MakeModalData(
+                (ConfigEditorModule.FieldChannelReview, null, ["41001"]),
+                (ConfigEditorModule.FieldChannelAuditLog, null, ["41002"]),
+                (ConfigEditorModule.FieldChannelPublicity, null, []),
+                (ConfigEditorModule.FieldChannelStaffCmd, null, ["41004"]),
+                (ConfigEditorModule.FieldChannelAppeal, null, [])),
+            session,
+            out _));
+        Assert.Equal(0UL, session.Snapshot.AppealChannelId);
+        Assert.True(CountAllComponents(session.Render()) <= 40);
 
         // 4. 基础阈值：支持首尾空白；某项越界时原子失败，不半改其他字段
         Assert.False(ConfigEditorModule.TryApplyModalSubmission(

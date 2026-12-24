@@ -149,7 +149,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
         }
     }
 
-    /// <summary>按全局唯一的 Discord 消息 ID 跨服务器反查缓存消息快照（用于删帖事件未命中线程缓存时定位）。</summary>
+    /// <summary>按全局唯一的 Discord 消息 ID 跨服务器反查缓存消息快照（用于删消息事件未命中线程缓存时定位）。</summary>
     public CachedForumMessage? FindMessageById(ulong messageId)
     {
         lock (_gate)

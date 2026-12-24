@@ -371,6 +371,7 @@ public sealed class ModerationCase
     public ulong AuditLogMessageId { get; set; }
     public ulong PublicityChannelId { get; set; }
     public ulong PublicityMessageId { get; set; }
+    public ulong AppealChannelId { get; set; }
 
     public CaseExecutionState? Execution { get; set; }
     public List<CaseOperationLog> OperationLogs { get; set; } = [];
@@ -409,6 +410,7 @@ public sealed class ModerationCase
         AuditLogMessageId = AuditLogMessageId,
         PublicityChannelId = PublicityChannelId,
         PublicityMessageId = PublicityMessageId,
+        AppealChannelId = AppealChannelId,
         Execution = Execution?.Clone(),
         OperationLogs = OperationLogs.Select(l => l.Clone()).ToList(),
     };

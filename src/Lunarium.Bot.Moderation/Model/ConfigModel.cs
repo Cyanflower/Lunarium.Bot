@@ -141,6 +141,9 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>对外脱敏处罚公示频道（0 表示不发送公示）。</summary>
     public ulong PublicityChannelId { get; set; }
 
+    /// <summary>异议申诉 / 联系管理频道（0 表示不附带频道跳转链接）。</summary>
+    public ulong AppealChannelId { get; set; }
+
     /// <summary>/风控 斜杠命令所在管理频道（0 表示不限频道）。</summary>
     public ulong StaffCommandChannelId { get; set; }
 
@@ -157,6 +160,7 @@ public sealed class GuildConfig : IValidatableObject
         ReviewChannelId = ReviewChannelId,
         AuditLogChannelId = AuditLogChannelId,
         PublicityChannelId = PublicityChannelId,
+        AppealChannelId = AppealChannelId,
         StaffCommandChannelId = StaffCommandChannelId,
         Thresholds = Thresholds.GetDeepCopy(),
     };

@@ -248,7 +248,8 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
         ulong reviewChannelId,
         ulong auditLogChannelId,
         ulong publicityChannelId,
-        ulong staffCommandChannelId)
+        ulong staffCommandChannelId,
+        ulong appealChannelId = 0)
     {
         lock (_sync)
         {
@@ -256,6 +257,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             _guildConfig.AuditLogChannelId = auditLogChannelId;
             _guildConfig.PublicityChannelId = publicityChannelId;
             _guildConfig.StaffCommandChannelId = staffCommandChannelId;
+            _guildConfig.AppealChannelId = appealChannelId;
         }
     }
 
@@ -427,6 +429,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                 - 管理待审频道（必填）: {FormatChannel(config.ReviewChannelId, "⚠️ 未设置（应用前必填）")}
                 - 全量审计日志频道: {FormatChannel(config.AuditLogChannelId, "已关闭（0）")}
                 - 对外脱敏公示频道: {FormatChannel(config.PublicityChannelId, "已关闭（0）")}
+                - 异议申诉 / 联系管理频道: {FormatChannel(config.AppealChannelId, "已关闭（0）")}
                 - `/风控` 命令频道收窄: {FormatChannel(config.StaffCommandChannelId, "不限频道（0）")}
                 """);
             if (interactive)

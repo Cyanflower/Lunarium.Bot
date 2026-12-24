@@ -237,7 +237,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    /// <summary>处理消息删除事件：保留删帖记录于滑窗缓存，仅对短命低信息量自删补查 Audit Log 并侦测秒删脚本。</summary>
+    /// <summary>处理消息删除事件：保留删消息记录于滑窗缓存，仅对短命低信息量自删补查 Audit Log 并侦测秒删脚本。</summary>
     public Task HandleMessageDeletedAsync(
         Cacheable<IMessage, ulong> cachedMessage,
         Cacheable<IMessageChannel, ulong> cachedChannel)
@@ -279,14 +279,14 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
-                    _logger.Error(ex, "处理删帖追踪与脚本检测异常: GuildId={GuildId}, MessageId={MessageId}",
+                    _logger.Error(ex, "处理删消息追踪与脚本检测异常: GuildId={GuildId}, MessageId={MessageId}",
                         guildId, cachedMessage.Id);
                 }
             }, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "派发删帖事件失败: MessageId={MessageId}", cachedMessage.Id);
+            _logger.Error(ex, "派发删消息事件失败: MessageId={MessageId}", cachedMessage.Id);
         }
 
         return Task.CompletedTask;
@@ -302,7 +302,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         guildConfig = null!;
 
         // 直接从本地 24h 滑窗缓存按全局唯一消息 ID 反查：
-        // 1) 即使老活跃帖或重连后尚未进入 Discord.Net Socket 线程缓存，依然可正常命中删帖与幽灵顶帖追踪；
+        // 1) 即使老活跃帖或重连后尚未进入 Discord.Net Socket 线程缓存，依然可正常命中删消息与秒删脚本追踪；
         // 2) 非监控频道或未缓存消息零开销直接跳过，避免无意义派发后台任务。
         var cached = _cache.FindMessageById(messageId);
         if (cached is null || (channelId != 0 && cached.ThreadId != channelId))
@@ -380,6 +380,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 EffectiveReason = defaultReason,
                 DmNoticeReason = null,
                 PublicityChannelId = guildConfig.PublicityChannelId,
+                AppealChannelId = guildConfig.AppealChannelId,
                 CleanResetDays = guildConfig.Thresholds.CleanResetDays,
             },
             actorId,
@@ -440,6 +441,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 CustomThreadDurationMinutes = customThreadDurationMinutes,
                 CustomThreadPermanent = customThreadPermanent,
                 PublicityChannelId = guildConfig.PublicityChannelId,
+                AppealChannelId = guildConfig.AppealChannelId,
                 CleanResetDays = guildConfig.Thresholds.CleanResetDays,
             },
             actorId,
@@ -696,6 +698,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             ReviewChannelId = guildConfig.ReviewChannelId,
             AuditLogChannelId = guildConfig.AuditLogChannelId,
             PublicityChannelId = guildConfig.PublicityChannelId,
+            AppealChannelId = guildConfig.AppealChannelId,
             OperationLogs =
             [
                 new CaseOperationLog
@@ -722,6 +725,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 CustomThreadDurationMinutes = customThreadDurationMinutes,
                 CustomThreadPermanent = customThreadPermanent,
                 PublicityChannelId = guildConfig.PublicityChannelId,
+                AppealChannelId = guildConfig.AppealChannelId,
                 CleanResetDays = guildConfig.Thresholds.CleanResetDays,
             },
             actorId,
@@ -1177,6 +1181,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                         DmNoticeReason = null,
                         AutoExecuted = true,
                         PublicityChannelId = guildConfig.PublicityChannelId,
+                        AppealChannelId = guildConfig.AppealChannelId,
                         CleanResetDays = guildConfig.Thresholds.CleanResetDays,
                     },
                     actorId: 0,
@@ -1506,6 +1511,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         ReviewChannelId = guildConfig.ReviewChannelId,
         AuditLogChannelId = guildConfig.AuditLogChannelId,
         PublicityChannelId = guildConfig.PublicityChannelId,
+        AppealChannelId = guildConfig.AppealChannelId,
         OperationLogs =
         [
             new CaseOperationLog
