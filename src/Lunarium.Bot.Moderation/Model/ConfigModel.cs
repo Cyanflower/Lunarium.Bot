@@ -105,8 +105,8 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>当前服务器的风控运行模式（默认 <see cref="ModerationMode.Active"/>；支持通过 /维护 编辑配置 热切换）。</summary>
     public ModerationMode Mode { get; set; } = ModerationMode.Active;
 
-    /// <summary>首次违规且 AI 预审为 High 置信度 Escalate 时，是否自动执行第 1 档处罚（默认关闭）。</summary>
-    public bool AutoExecuteTier1 { get; set; }
+    /// <summary>前 3 次温和提醒档（第 1~3 档）且 AI 预审为 High 置信度 Escalate、非疑似脚本/反规避时，自动发送提醒并记账（需 Active 模式，默认关闭）。</summary>
+    public bool AutoNotify { get; set; }
 
     /// <summary>监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
     public List<ulong> MonitorForumChannelIds { get; set; } = [];
@@ -135,7 +135,7 @@ public sealed class GuildConfig : IValidatableObject
     public GuildConfig GetDeepCopy() => new()
     {
         Mode = Mode,
-        AutoExecuteTier1 = AutoExecuteTier1,
+        AutoNotify = AutoNotify,
         MonitorForumChannelIds = [.. MonitorForumChannelIds],
         StaffRoleIds = [.. StaffRoleIds],
         ExemptRoleIds = [.. ExemptRoleIds],
@@ -188,91 +188,119 @@ public static class ModerationThresholdLimits
     public const int BurstMergeMinutesMin = 1;
     public const int BurstMergeMinutesMax = 30;
 
-    public const int NonOpRepeatWindowMinutesMin = 1;
-    public const int NonOpRepeatWindowMinutesMax = 1440;
+    public const int OpOtherReplyExemptMinutesMin = 0;
+    public const int OpOtherReplyExemptMinutesMax = 1440;
 
-    public const int NonOpRepeatMinCountMin = 2;
-    public const int NonOpRepeatMinCountMax = 50;
+    public const int CleanResetDaysMin = 1;
+    public const int CleanResetDaysMax = 365;
+
+    public const int NonOpFloodWindowHoursMin = 1;
+    public const int NonOpFloodWindowHoursMax = 24;
+
+    public const int NonOpFloodMinCountMin = 2;
+    public const int NonOpFloodMinCountMax = 50;
 
     public const int CrossThreadWindowMinutesMin = 1;
     public const int CrossThreadWindowMinutesMax = 180;
 
     public const int CrossThreadMinThreadsMin = 2;
-    public const int CrossThreadMinThreadsMax = 50;
+    public const int CrossThreadMinThreadsMax = 100;
 
-    public const int OpSelfBumpWindowHoursMin = 1;
-    public const int OpSelfBumpWindowHoursMax = 168;
+    public const int NewThreadMaxAgeDaysMin = 1;
+    public const int NewThreadMaxAgeDaysMax = 365;
 
-    public const int OpSelfBumpMinCountMin = 2;
-    public const int OpSelfBumpMinCountMax = 50;
+    public const int NewThreadMaxPerHourMin = 1;
+    public const int NewThreadMaxPerHourMax = 20;
 
-    public const int OpOtherReplyExemptMinutesMin = 0;
-    public const int OpOtherReplyExemptMinutesMax = 1440;
+    public const int NewThreadMaxPerDayMin = 1;
+    public const int NewThreadMaxPerDayMax = 100;
 
-    public const int GhostDeleteMaxAgeMinutesMin = 1;
-    public const int GhostDeleteMaxAgeMinutesMax = 180;
+    public const int OldThreadImmediateCooldownMinutesMin = 5;
+    public const int OldThreadImmediateCooldownMinutesMax = 720;
 
-    public const int GhostFollowupWaitMinutesMin = 1;
-    public const int GhostFollowupWaitMinutesMax = 60;
+    public const int OldThreadSoftCooldownMinutesMin = 10;
+    public const int OldThreadSoftCooldownMinutesMax = 1440;
 
-    public const int GhostBumpWindowHoursMin = 1;
-    public const int GhostBumpWindowHoursMax = 168;
+    public const int OldThreadSoftViolationMinCountMin = 1;
+    public const int OldThreadSoftViolationMinCountMax = 20;
 
-    public const int GhostBumpMinCountMin = 1;
-    public const int GhostBumpMinCountMax = 20;
+    public const int OldMultiRhythmAWindowMinutesMin = 10;
+    public const int OldMultiRhythmAWindowMinutesMax = 720;
 
-    public const int CleanResetDaysMin = 1;
-    public const int CleanResetDaysMax = 365;
+    public const int OldMultiRhythmAMaxBumpsMin = 1;
+    public const int OldMultiRhythmAMaxBumpsMax = 50;
+
+    public const int OldMultiRhythmBWindowMinutesMin = 30;
+    public const int OldMultiRhythmBWindowMinutesMax = 1440;
+
+    public const int OldMultiRhythmBMaxBumpsMin = 2;
+    public const int OldMultiRhythmBMaxBumpsMax = 100;
 
     public static bool IsValidMinSubstantiveChars(int value) => value is >= MinSubstantiveCharsMin and <= MinSubstantiveCharsMax;
     public static bool IsValidBurstMergeMinutes(int value) => value is >= BurstMergeMinutesMin and <= BurstMergeMinutesMax;
-    public static bool IsValidNonOpRepeatWindowMinutes(int value) => value is >= NonOpRepeatWindowMinutesMin and <= NonOpRepeatWindowMinutesMax;
-    public static bool IsValidNonOpRepeatMinCount(int value) => value is >= NonOpRepeatMinCountMin and <= NonOpRepeatMinCountMax;
+    public static bool IsValidOpOtherReplyExemptMinutes(int value) => value is >= OpOtherReplyExemptMinutesMin and <= OpOtherReplyExemptMinutesMax;
+    public static bool IsValidCleanResetDays(int value) => value is >= CleanResetDaysMin and <= CleanResetDaysMax;
+    public static bool IsValidNonOpFloodWindowHours(int value) => value is >= NonOpFloodWindowHoursMin and <= NonOpFloodWindowHoursMax;
+    public static bool IsValidNonOpFloodMinCount(int value) => value is >= NonOpFloodMinCountMin and <= NonOpFloodMinCountMax;
     public static bool IsValidCrossThreadWindowMinutes(int value) => value is >= CrossThreadWindowMinutesMin and <= CrossThreadWindowMinutesMax;
     public static bool IsValidCrossThreadMinThreads(int value) => value is >= CrossThreadMinThreadsMin and <= CrossThreadMinThreadsMax;
-    public static bool IsValidOpSelfBumpWindowHours(int value) => value is >= OpSelfBumpWindowHoursMin and <= OpSelfBumpWindowHoursMax;
-    public static bool IsValidOpSelfBumpMinCount(int value) => value is >= OpSelfBumpMinCountMin and <= OpSelfBumpMinCountMax;
-    public static bool IsValidOpOtherReplyExemptMinutes(int value) => value is >= OpOtherReplyExemptMinutesMin and <= OpOtherReplyExemptMinutesMax;
-    public static bool IsValidGhostDeleteMaxAgeMinutes(int value) => value is >= GhostDeleteMaxAgeMinutesMin and <= GhostDeleteMaxAgeMinutesMax;
-    public static bool IsValidGhostFollowupWaitMinutes(int value) => value is >= GhostFollowupWaitMinutesMin and <= GhostFollowupWaitMinutesMax;
-    public static bool IsValidGhostBumpWindowHours(int value) => value is >= GhostBumpWindowHoursMin and <= GhostBumpWindowHoursMax;
-    public static bool IsValidGhostBumpMinCount(int value) => value is >= GhostBumpMinCountMin and <= GhostBumpMinCountMax;
-    public static bool IsValidCleanResetDays(int value) => value is >= CleanResetDaysMin and <= CleanResetDaysMax;
+    public static bool IsValidNewThreadMaxAgeDays(int value) => value is >= NewThreadMaxAgeDaysMin and <= NewThreadMaxAgeDaysMax;
+    public static bool IsValidNewThreadMaxPerHour(int value) => value is >= NewThreadMaxPerHourMin and <= NewThreadMaxPerHourMax;
+    public static bool IsValidNewThreadMaxPerDay(int value) => value is >= NewThreadMaxPerDayMin and <= NewThreadMaxPerDayMax;
+    public static bool IsValidOldThreadImmediateCooldownMinutes(int value) => value is >= OldThreadImmediateCooldownMinutesMin and <= OldThreadImmediateCooldownMinutesMax;
+    public static bool IsValidOldThreadSoftCooldownMinutes(int value) => value is >= OldThreadSoftCooldownMinutesMin and <= OldThreadSoftCooldownMinutesMax;
+    public static bool IsValidOldThreadSoftViolationMinCount(int value) => value is >= OldThreadSoftViolationMinCountMin and <= OldThreadSoftViolationMinCountMax;
+    public static bool IsValidOldMultiRhythmAWindowMinutes(int value) => value is >= OldMultiRhythmAWindowMinutesMin and <= OldMultiRhythmAWindowMinutesMax;
+    public static bool IsValidOldMultiRhythmAMaxBumps(int value) => value is >= OldMultiRhythmAMaxBumpsMin and <= OldMultiRhythmAMaxBumpsMax;
+    public static bool IsValidOldMultiRhythmBWindowMinutes(int value) => value is >= OldMultiRhythmBWindowMinutesMin and <= OldMultiRhythmBWindowMinutesMax;
+    public static bool IsValidOldMultiRhythmBMaxBumps(int value) => value is >= OldMultiRhythmBMaxBumpsMin and <= OldMultiRhythmBMaxBumpsMax;
 }
 
 public sealed class RuleThresholds : IValidatableObject
 {
     public int MinSubstantiveChars { get; set; } = 5;
     public int BurstMergeMinutes { get; set; } = 2;
-    public int NonOpRepeatWindowMinutes { get; set; } = 60;
-    public int NonOpRepeatMinCount { get; set; } = 3;
-    public int CrossThreadWindowMinutes { get; set; } = 10;
-    public int CrossThreadMinThreads { get; set; } = 4;
-    public int OpSelfBumpWindowHours { get; set; } = 24;
-    public int OpSelfBumpMinCount { get; set; } = 5;
     public int OpOtherReplyExemptMinutes { get; set; } = 10;
-    public int GhostDeleteMaxAgeMinutes { get; set; } = 30;
-    public int GhostFollowupWaitMinutes { get; set; } = 10;
-    public int GhostBumpWindowHours { get; set; } = 24;
-    public int GhostBumpMinCount { get; set; } = 2;
     public int CleanResetDays { get; set; } = 7;
+
+    public int NonOpFloodWindowHours { get; set; } = 24;
+    public int NonOpFloodMinCount { get; set; } = 4;
+    public int CrossThreadWindowMinutes { get; set; } = 10;
+    public int CrossThreadMinThreads { get; set; } = 16;
+
+    public int NewThreadMaxAgeDays { get; set; } = 30;
+    public int NewThreadMaxPerHour { get; set; } = 2;
+    public int NewThreadMaxPerDay { get; set; } = 12;
+
+    public int OldThreadImmediateCooldownMinutes { get; set; } = 60;
+    public int OldThreadSoftCooldownMinutes { get; set; } = 110;
+    public int OldThreadSoftViolationMinCount { get; set; } = 2;
+
+    public int OldMultiRhythmAWindowMinutes { get; set; } = 110;
+    public int OldMultiRhythmAMaxBumps { get; set; } = 5;
+    public int OldMultiRhythmBWindowMinutes { get; set; } = 345;
+    public int OldMultiRhythmBMaxBumps { get; set; } = 15;
 
     public RuleThresholds GetDeepCopy() => new()
     {
         MinSubstantiveChars = MinSubstantiveChars,
         BurstMergeMinutes = BurstMergeMinutes,
-        NonOpRepeatWindowMinutes = NonOpRepeatWindowMinutes,
-        NonOpRepeatMinCount = NonOpRepeatMinCount,
+        OpOtherReplyExemptMinutes = OpOtherReplyExemptMinutes,
+        CleanResetDays = CleanResetDays,
+        NonOpFloodWindowHours = NonOpFloodWindowHours,
+        NonOpFloodMinCount = NonOpFloodMinCount,
         CrossThreadWindowMinutes = CrossThreadWindowMinutes,
         CrossThreadMinThreads = CrossThreadMinThreads,
-        OpSelfBumpWindowHours = OpSelfBumpWindowHours,
-        OpSelfBumpMinCount = OpSelfBumpMinCount,
-        OpOtherReplyExemptMinutes = OpOtherReplyExemptMinutes,
-        GhostDeleteMaxAgeMinutes = GhostDeleteMaxAgeMinutes,
-        GhostFollowupWaitMinutes = GhostFollowupWaitMinutes,
-        GhostBumpWindowHours = GhostBumpWindowHours,
-        GhostBumpMinCount = GhostBumpMinCount,
-        CleanResetDays = CleanResetDays,
+        NewThreadMaxAgeDays = NewThreadMaxAgeDays,
+        NewThreadMaxPerHour = NewThreadMaxPerHour,
+        NewThreadMaxPerDay = NewThreadMaxPerDay,
+        OldThreadImmediateCooldownMinutes = OldThreadImmediateCooldownMinutes,
+        OldThreadSoftCooldownMinutes = OldThreadSoftCooldownMinutes,
+        OldThreadSoftViolationMinCount = OldThreadSoftViolationMinCount,
+        OldMultiRhythmAWindowMinutes = OldMultiRhythmAWindowMinutes,
+        OldMultiRhythmAMaxBumps = OldMultiRhythmAMaxBumps,
+        OldMultiRhythmBWindowMinutes = OldMultiRhythmBWindowMinutes,
+        OldMultiRhythmBMaxBumps = OldMultiRhythmBMaxBumps,
     };
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
@@ -291,18 +319,32 @@ public sealed class RuleThresholds : IValidatableObject
                 [nameof(BurstMergeMinutes)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidNonOpRepeatWindowMinutes(NonOpRepeatWindowMinutes))
+        if (!ModerationThresholdLimits.IsValidOpOtherReplyExemptMinutes(OpOtherReplyExemptMinutes))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.NonOpRepeatWindowMinutesMin} 到 {ModerationThresholdLimits.NonOpRepeatWindowMinutesMax} 之间",
-                [nameof(NonOpRepeatWindowMinutes)]);
+                $"必须在 {ModerationThresholdLimits.OpOtherReplyExemptMinutesMin} 到 {ModerationThresholdLimits.OpOtherReplyExemptMinutesMax} 之间",
+                [nameof(OpOtherReplyExemptMinutes)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidNonOpRepeatMinCount(NonOpRepeatMinCount))
+        if (!ModerationThresholdLimits.IsValidCleanResetDays(CleanResetDays))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.NonOpRepeatMinCountMin} 到 {ModerationThresholdLimits.NonOpRepeatMinCountMax} 之间",
-                [nameof(NonOpRepeatMinCount)]);
+                $"必须在 {ModerationThresholdLimits.CleanResetDaysMin} 到 {ModerationThresholdLimits.CleanResetDaysMax} 之间",
+                [nameof(CleanResetDays)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidNonOpFloodWindowHours(NonOpFloodWindowHours))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.NonOpFloodWindowHoursMin} 到 {ModerationThresholdLimits.NonOpFloodWindowHoursMax} 之间",
+                [nameof(NonOpFloodWindowHours)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidNonOpFloodMinCount(NonOpFloodMinCount))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.NonOpFloodMinCountMin} 到 {ModerationThresholdLimits.NonOpFloodMinCountMax} 之间",
+                [nameof(NonOpFloodMinCount)]);
         }
 
         if (!ModerationThresholdLimits.IsValidCrossThreadWindowMinutes(CrossThreadWindowMinutes))
@@ -319,60 +361,102 @@ public sealed class RuleThresholds : IValidatableObject
                 [nameof(CrossThreadMinThreads)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidOpSelfBumpWindowHours(OpSelfBumpWindowHours))
+        if (!ModerationThresholdLimits.IsValidNewThreadMaxAgeDays(NewThreadMaxAgeDays))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.OpSelfBumpWindowHoursMin} 到 {ModerationThresholdLimits.OpSelfBumpWindowHoursMax} 之间",
-                [nameof(OpSelfBumpWindowHours)]);
+                $"必须在 {ModerationThresholdLimits.NewThreadMaxAgeDaysMin} 到 {ModerationThresholdLimits.NewThreadMaxAgeDaysMax} 之间",
+                [nameof(NewThreadMaxAgeDays)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidOpSelfBumpMinCount(OpSelfBumpMinCount))
+        if (!ModerationThresholdLimits.IsValidNewThreadMaxPerHour(NewThreadMaxPerHour))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.OpSelfBumpMinCountMin} 到 {ModerationThresholdLimits.OpSelfBumpMinCountMax} 之间",
-                [nameof(OpSelfBumpMinCount)]);
+                $"必须在 {ModerationThresholdLimits.NewThreadMaxPerHourMin} 到 {ModerationThresholdLimits.NewThreadMaxPerHourMax} 之间",
+                [nameof(NewThreadMaxPerHour)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidOpOtherReplyExemptMinutes(OpOtherReplyExemptMinutes))
+        if (!ModerationThresholdLimits.IsValidNewThreadMaxPerDay(NewThreadMaxPerDay))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.OpOtherReplyExemptMinutesMin} 到 {ModerationThresholdLimits.OpOtherReplyExemptMinutesMax} 之间",
-                [nameof(OpOtherReplyExemptMinutes)]);
+                $"必须在 {ModerationThresholdLimits.NewThreadMaxPerDayMin} 到 {ModerationThresholdLimits.NewThreadMaxPerDayMax} 之间",
+                [nameof(NewThreadMaxPerDay)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidGhostDeleteMaxAgeMinutes(GhostDeleteMaxAgeMinutes))
+        if (NewThreadMaxPerHour > NewThreadMaxPerDay)
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMin} 到 {ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMax} 之间",
-                [nameof(GhostDeleteMaxAgeMinutes)]);
+                $"不能大于 {nameof(NewThreadMaxPerDay)}（{NewThreadMaxPerDay}）",
+                [nameof(NewThreadMaxPerHour)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidGhostFollowupWaitMinutes(GhostFollowupWaitMinutes))
+        if (!ModerationThresholdLimits.IsValidOldThreadImmediateCooldownMinutes(OldThreadImmediateCooldownMinutes))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.GhostFollowupWaitMinutesMin} 到 {ModerationThresholdLimits.GhostFollowupWaitMinutesMax} 之间",
-                [nameof(GhostFollowupWaitMinutes)]);
+                $"必须在 {ModerationThresholdLimits.OldThreadImmediateCooldownMinutesMin} 到 {ModerationThresholdLimits.OldThreadImmediateCooldownMinutesMax} 之间",
+                [nameof(OldThreadImmediateCooldownMinutes)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidGhostBumpWindowHours(GhostBumpWindowHours))
+        if (!ModerationThresholdLimits.IsValidOldThreadSoftCooldownMinutes(OldThreadSoftCooldownMinutes))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.GhostBumpWindowHoursMin} 到 {ModerationThresholdLimits.GhostBumpWindowHoursMax} 之间",
-                [nameof(GhostBumpWindowHours)]);
+                $"必须在 {ModerationThresholdLimits.OldThreadSoftCooldownMinutesMin} 到 {ModerationThresholdLimits.OldThreadSoftCooldownMinutesMax} 之间",
+                [nameof(OldThreadSoftCooldownMinutes)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidGhostBumpMinCount(GhostBumpMinCount))
+        if (OldThreadImmediateCooldownMinutes > OldThreadSoftCooldownMinutes)
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.GhostBumpMinCountMin} 到 {ModerationThresholdLimits.GhostBumpMinCountMax} 之间",
-                [nameof(GhostBumpMinCount)]);
+                $"不能大于 {nameof(OldThreadSoftCooldownMinutes)}（{OldThreadSoftCooldownMinutes}）",
+                [nameof(OldThreadImmediateCooldownMinutes)]);
         }
 
-        if (!ModerationThresholdLimits.IsValidCleanResetDays(CleanResetDays))
+        if (!ModerationThresholdLimits.IsValidOldThreadSoftViolationMinCount(OldThreadSoftViolationMinCount))
         {
             yield return new ValidationResult(
-                $"必须在 {ModerationThresholdLimits.CleanResetDaysMin} 到 {ModerationThresholdLimits.CleanResetDaysMax} 之间",
-                [nameof(CleanResetDays)]);
+                $"必须在 {ModerationThresholdLimits.OldThreadSoftViolationMinCountMin} 到 {ModerationThresholdLimits.OldThreadSoftViolationMinCountMax} 之间",
+                [nameof(OldThreadSoftViolationMinCount)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidOldMultiRhythmAWindowMinutes(OldMultiRhythmAWindowMinutes))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OldMultiRhythmAWindowMinutesMin} 到 {ModerationThresholdLimits.OldMultiRhythmAWindowMinutesMax} 之间",
+                [nameof(OldMultiRhythmAWindowMinutes)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidOldMultiRhythmAMaxBumps(OldMultiRhythmAMaxBumps))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OldMultiRhythmAMaxBumpsMin} 到 {ModerationThresholdLimits.OldMultiRhythmAMaxBumpsMax} 之间",
+                [nameof(OldMultiRhythmAMaxBumps)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidOldMultiRhythmBWindowMinutes(OldMultiRhythmBWindowMinutes))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMin} 到 {ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMax} 之间",
+                [nameof(OldMultiRhythmBWindowMinutes)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidOldMultiRhythmBMaxBumps(OldMultiRhythmBMaxBumps))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMin} 到 {ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMax} 之间",
+                [nameof(OldMultiRhythmBMaxBumps)]);
+        }
+
+        if (OldMultiRhythmAWindowMinutes >= OldMultiRhythmBWindowMinutes)
+        {
+            yield return new ValidationResult(
+                $"必须小于 {nameof(OldMultiRhythmBWindowMinutes)}（{OldMultiRhythmBWindowMinutes}）",
+                [nameof(OldMultiRhythmAWindowMinutes)]);
+        }
+
+        if (OldMultiRhythmAMaxBumps >= OldMultiRhythmBMaxBumps)
+        {
+            yield return new ValidationResult(
+                $"必须小于 {nameof(OldMultiRhythmBMaxBumps)}（{OldMultiRhythmBMaxBumps}）",
+                [nameof(OldMultiRhythmAMaxBumps)]);
         }
     }
 }

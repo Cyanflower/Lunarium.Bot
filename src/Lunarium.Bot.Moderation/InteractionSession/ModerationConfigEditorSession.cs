@@ -34,13 +34,14 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
     public const string ActionSetModeActive = "modeActive";
     public const string ActionSetModeObserve = "modeObserve";
     public const string ActionSetModeReadOnly = "modeReadOnly";
+    public const string ActionToggleAutoNotify = "toggleAutoNotify";
     public const string ActionEditRoles = "editRoles";
     public const string ActionEditForums = "editForums";
     public const string ActionEditChannels = "editChannels";
     public const string ActionEditBase = "editBase";
     public const string ActionEditNonOp = "editNonOp";
-    public const string ActionEditOpBump = "editOpBump";
-    public const string ActionEditGhost = "editGhost";
+    public const string ActionEditOpSingle = "editOpSingle";
+    public const string ActionEditOpRhythm = "editOpRhythm";
     public const string ActionResetDefaults = "resetDefaults";
     public const string ActionApply = "apply";
     public const string ActionCancel = "cancel";
@@ -202,6 +203,14 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
         }
     }
 
+    public void ToggleAutoNotify()
+    {
+        lock (_sync)
+        {
+            _guildConfig.AutoNotify = !_guildConfig.AutoNotify;
+        }
+    }
+
     public void SetRoles(IReadOnlyList<ulong> staffRoleIds, IReadOnlyList<ulong> exemptRoleIds)
     {
         ArgumentNullException.ThrowIfNull(staffRoleIds);
@@ -239,53 +248,65 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
         }
     }
 
-    public void SetBaseThresholds(int minSubstantiveChars, int burstMergeMinutes, int cleanResetDays)
+    public void SetBaseThresholds(
+        int minSubstantiveChars,
+        int burstMergeMinutes,
+        int opOtherReplyExemptMinutes,
+        int cleanResetDays)
     {
         lock (_sync)
         {
             _guildConfig.Thresholds.MinSubstantiveChars = minSubstantiveChars;
             _guildConfig.Thresholds.BurstMergeMinutes = burstMergeMinutes;
+            _guildConfig.Thresholds.OpOtherReplyExemptMinutes = opOtherReplyExemptMinutes;
             _guildConfig.Thresholds.CleanResetDays = cleanResetDays;
         }
     }
 
     public void SetNonOpThresholds(
-        int repeatWindowMinutes,
-        int repeatMinCount,
+        int floodWindowHours,
+        int floodMinCount,
         int crossThreadWindowMinutes,
         int crossThreadMinThreads)
     {
         lock (_sync)
         {
-            _guildConfig.Thresholds.NonOpRepeatWindowMinutes = repeatWindowMinutes;
-            _guildConfig.Thresholds.NonOpRepeatMinCount = repeatMinCount;
+            _guildConfig.Thresholds.NonOpFloodWindowHours = floodWindowHours;
+            _guildConfig.Thresholds.NonOpFloodMinCount = floodMinCount;
             _guildConfig.Thresholds.CrossThreadWindowMinutes = crossThreadWindowMinutes;
             _guildConfig.Thresholds.CrossThreadMinThreads = crossThreadMinThreads;
         }
     }
 
-    public void SetOpSelfBumpThresholds(int windowHours, int minCount, int otherReplyExemptMinutes)
+    public void SetOpSingleThresholds(
+        int newThreadMaxAgeDays,
+        int newThreadMaxPerHour,
+        int newThreadMaxPerDay,
+        int oldThreadImmediateCooldownMinutes,
+        int oldThreadSoftCooldownMinutes)
     {
         lock (_sync)
         {
-            _guildConfig.Thresholds.OpSelfBumpWindowHours = windowHours;
-            _guildConfig.Thresholds.OpSelfBumpMinCount = minCount;
-            _guildConfig.Thresholds.OpOtherReplyExemptMinutes = otherReplyExemptMinutes;
+            _guildConfig.Thresholds.NewThreadMaxAgeDays = newThreadMaxAgeDays;
+            _guildConfig.Thresholds.NewThreadMaxPerHour = newThreadMaxPerHour;
+            _guildConfig.Thresholds.NewThreadMaxPerDay = newThreadMaxPerDay;
+            _guildConfig.Thresholds.OldThreadImmediateCooldownMinutes = oldThreadImmediateCooldownMinutes;
+            _guildConfig.Thresholds.OldThreadSoftCooldownMinutes = oldThreadSoftCooldownMinutes;
         }
     }
 
-    public void SetGhostBumpThresholds(
-        int deleteMaxAgeMinutes,
-        int followupWaitMinutes,
-        int windowHours,
-        int minCount)
+    public void SetOpRhythmThresholds(
+        int rhythmAWindowMinutes,
+        int rhythmAMaxBumps,
+        int rhythmBWindowMinutes,
+        int rhythmBMaxBumps)
     {
         lock (_sync)
         {
-            _guildConfig.Thresholds.GhostDeleteMaxAgeMinutes = deleteMaxAgeMinutes;
-            _guildConfig.Thresholds.GhostFollowupWaitMinutes = followupWaitMinutes;
-            _guildConfig.Thresholds.GhostBumpWindowHours = windowHours;
-            _guildConfig.Thresholds.GhostBumpMinCount = minCount;
+            _guildConfig.Thresholds.OldMultiRhythmAWindowMinutes = rhythmAWindowMinutes;
+            _guildConfig.Thresholds.OldMultiRhythmAMaxBumps = rhythmAMaxBumps;
+            _guildConfig.Thresholds.OldMultiRhythmBWindowMinutes = rhythmBWindowMinutes;
+            _guildConfig.Thresholds.OldMultiRhythmBMaxBumps = rhythmBMaxBumps;
         }
     }
 
@@ -327,7 +348,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                 {title}
                 - 服务器: {context.GuildName} (`{context.GuildId}`)
                 - 运行模式: {FormatMode(config.Mode)}
-                - 首次第 1 档自动执行: {(config.AutoExecuteTier1 ? "已开启（需 Active 模式）" : "已关闭")}
+                - 自动提醒（前 3 次）: {(config.AutoNotify ? "已开启（需 Active 模式 + AI High + 非疑似脚本）" : "已关闭")}
                 """);
             if (interactive)
             {
@@ -351,6 +372,12 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                         style: config.Mode == ModerationMode.ReadOnly ? ButtonStyle.Primary : ButtonStyle.Secondary,
                         emote: new Emoji("🔒"),
                         disabled: disabled || config.Mode == ModerationMode.ReadOnly);
+                    row.WithButton(
+                        label: config.AutoNotify ? "自动提醒：开" : "自动提醒：关",
+                        customId: customIdFactory!(ActionToggleAutoNotify),
+                        style: config.AutoNotify ? ButtonStyle.Success : ButtonStyle.Secondary,
+                        emote: new Emoji(config.AutoNotify ? "⚡" : "🔕"),
+                        disabled: disabled);
                 });
             }
 
@@ -407,10 +434,10 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             container.WithSeparator();
             container.WithTextDisplay($"""
                 ### 规则阈值
-                - 基础与清零: 有效字数 ≥ **{thresholds.MinSubstantiveChars}** 字 · 连发合并 **{thresholds.BurstMergeMinutes}** 分钟 · 无违规清零 **{thresholds.CleanResetDays}** 天
-                - 非 OP 规则: 同贴重复 **{thresholds.NonOpRepeatWindowMinutes}** 分钟内 ≥ **{thresholds.NonOpRepeatMinCount}** 条 · 跨贴扫楼 **{thresholds.CrossThreadWindowMinutes}** 分钟内 ≥ **{thresholds.CrossThreadMinThreads}** 帖
-                - OP 自顶: **{thresholds.OpSelfBumpWindowHours}** 小时内 ≥ **{thresholds.OpSelfBumpMinCount}** 次 · 他人回复豁免 **{thresholds.OpOtherReplyExemptMinutes}** 分钟
-                - 幽灵顶帖: **{thresholds.GhostDeleteMaxAgeMinutes}** 分钟内删帖 · 补发等待 **{thresholds.GhostFollowupWaitMinutes}** 分钟 · **{thresholds.GhostBumpWindowHours}** 小时内 ≥ **{thresholds.GhostBumpMinCount}** 次
+                - 基础与豁免: 有效字数 ≥ **{thresholds.MinSubstantiveChars}** 字 · 连发合并 **{thresholds.BurstMergeMinutes}** 分钟 · 他人回复豁免 **{thresholds.OpOtherReplyExemptMinutes}** 分钟 · 清零 **{thresholds.CleanResetDays}** 天
+                - 非 OP 规则: 单帖刷楼 **{thresholds.NonOpFloodWindowHours}** 小时内连续 ≥ **{thresholds.NonOpFloodMinCount}** 条 · 跨贴扫版 **{thresholds.CrossThreadWindowMinutes}** 分钟内 ≥ **{thresholds.CrossThreadMinThreads}** 帖
+                - OP 单帖: ≤ **{thresholds.NewThreadMaxAgeDays}** 天新帖（1h ≤ **{thresholds.NewThreadMaxPerHour}** 次 / 24h ≤ **{thresholds.NewThreadMaxPerDay}** 次）· 老帖冷却（&lt; **{thresholds.OldThreadImmediateCooldownMinutes}** 分钟即触发 / &lt; **{thresholds.OldThreadSoftCooldownMinutes}** 分钟累计 ≥ **{thresholds.OldThreadSoftViolationMinCount}** 次）
+                - 老帖 A/B 节奏: A 窗 **{thresholds.OldMultiRhythmAWindowMinutes}** 分钟 ≤ **{thresholds.OldMultiRhythmAMaxBumps}** 次 · B 窗 **{thresholds.OldMultiRhythmBWindowMinutes}** 分钟 ≤ **{thresholds.OldMultiRhythmBMaxBumps}** 次
                 """);
             if (interactive)
             {
@@ -427,13 +454,13 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                         style: ButtonStyle.Secondary,
                         disabled: disabled);
                     row.WithButton(
-                        label: "OP 自顶",
-                        customId: customIdFactory!(ActionEditOpBump),
+                        label: "OP 单帖",
+                        customId: customIdFactory!(ActionEditOpSingle),
                         style: ButtonStyle.Secondary,
                         disabled: disabled);
                     row.WithButton(
-                        label: "幽灵顶帖",
-                        customId: customIdFactory!(ActionEditGhost),
+                        label: "老帖 A/B",
+                        customId: customIdFactory!(ActionEditOpRhythm),
                         style: ButtonStyle.Secondary,
                         disabled: disabled);
                     row.WithButton(
@@ -482,7 +509,7 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             }
         });
 
-        // 交互态总组件数 27（Discord Component V2 上限 40），为后续字段留出充足余量。
+        // 交互态总组件数 28（Discord Component V2 上限 40），为后续字段留出充足余量。
         return component.Build();
     }
 

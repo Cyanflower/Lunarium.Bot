@@ -200,6 +200,9 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>运行模式（Active 正常 / ObserveOnly 仅观察不出手 / ReadOnly 只读不触发新卡片，支持 /维护 编辑配置 热切换）。</summary>
     public ModerationMode Mode { get; set; } = ModerationMode.Active;
 
+    /// <summary>前 3 次温和提醒档（第 1~3 档）且 AI High 置信度 Escalate、非疑似脚本/反规避时自动提醒并记账（支持热切换，默认关闭）。</summary>
+    public bool AutoNotify { get; set; }
+
     /// <summary>需要监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
     public List<ulong> MonitorForumChannelIds { get; set; } = [];
 
@@ -218,13 +221,13 @@ public sealed class GuildConfig : IValidatableObject
     /// </summary>
     public ulong AuditLogChannelId { get; set; }
 
-    /// <summary>对外脱敏处罚公示频道（第 2 档及以上推送；0 表示不发送公示）。</summary>
+    /// <summary>对外脱敏处罚公示频道（第 4 档及以上推送；0 表示不发送公示）。</summary>
     public ulong PublicityChannelId { get; set; }
 
     /// <summary>/风控 斜杠命令允许使用的管理频道（0 表示不限频道）。</summary>
     public ulong StaffCommandChannelId { get; set; }
 
-    /// <summary>规则参数（均有默认值，对齐规则文档）。</summary>
+    /// <summary>规则参数（均有默认值，对齐《帖区顶帖与捞帖规范（试行版）》）。</summary>
     public RuleThresholds Thresholds { get; set; } = new();
 }
 
@@ -232,19 +235,26 @@ public sealed class RuleThresholds : IValidatableObject
 {
     public int MinSubstantiveChars { get; set; } = 5;
     public int BurstMergeMinutes { get; set; } = 2;
-    public int NonOpRepeatWindowMinutes { get; set; } = 60;
-    public int NonOpRepeatMinCount { get; set; } = 3;
-    public int CrossThreadWindowMinutes { get; set; } = 10;
-    public int CrossThreadMinThreads { get; set; } = 4;
-    public int OpSelfBumpWindowHours { get; set; } = 24;
-    public int OpSelfBumpMinCount { get; set; } = 5;
-    /// <summary>OP 自顶中「前一条是他人发言」视为对话豁免的时间窗口（分钟），默认 10。</summary>
     public int OpOtherReplyExemptMinutes { get; set; } = 10;
-    public int GhostDeleteMaxAgeMinutes { get; set; } = 30;
-    public int GhostFollowupWaitMinutes { get; set; } = 10;
-    public int GhostBumpWindowHours { get; set; } = 24;
-    public int GhostBumpMinCount { get; set; } = 2;
     public int CleanResetDays { get; set; } = 7;
+
+    public int NonOpFloodWindowHours { get; set; } = 24;
+    public int NonOpFloodMinCount { get; set; } = 4;
+    public int CrossThreadWindowMinutes { get; set; } = 10;
+    public int CrossThreadMinThreads { get; set; } = 16;
+
+    public int NewThreadMaxAgeDays { get; set; } = 30;
+    public int NewThreadMaxPerHour { get; set; } = 2;
+    public int NewThreadMaxPerDay { get; set; } = 12;
+
+    public int OldThreadImmediateCooldownMinutes { get; set; } = 60;
+    public int OldThreadSoftCooldownMinutes { get; set; } = 110;
+    public int OldThreadSoftViolationMinCount { get; set; } = 2;
+
+    public int OldMultiRhythmAWindowMinutes { get; set; } = 110;
+    public int OldMultiRhythmAMaxBumps { get; set; } = 5;
+    public int OldMultiRhythmBWindowMinutes { get; set; } = 345;
+    public int OldMultiRhythmBMaxBumps { get; set; } = 15;
 }
 ```
 
@@ -278,21 +288,30 @@ public sealed class RuleThresholds : IValidatableObject
   - `UserTimeline`（`Dictionary<ulong, List<CachedForumMessage>>`）：每用户最近 24h 跨帖发言记录。
 - `OwnerId` 获取：优先取 `SocketThreadChannel.OwnerId`；若为 0 则走 `RateLimitedExecutor` + `DiscordRetryPolicy` 调一次 REST 补齐并缓存到 `ThreadMeta`。
 - 维护与落盘：
-  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（30s 防抖）在缓存标脏时自动将近 24h 窗口落盘到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 OP 24h 计数、正在等待的 10 分钟幽灵观察以及 AI 可查上下文；
-  - 后台周期任务托管于私有容器的 `Lunarium.Scheduler`：`CacheMaintenanceJob`（每 10 分钟清理超过 24h 外加 1h 冗余的历史记录与过期幽灵任务）与 `GhostBumpScanJob`（每 1 分钟扫描到期幽灵观察并触发核验）。
+  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（30s 防抖）在缓存标脏时自动将近 24h 窗口落盘到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 24h 频率/冷却计数、删帖记录以及 AI 可查上下文；
+  - 已删除消息**继续保留**在 24h 滑窗内参与频率/冷却/刷楼与脚本统计（取消旧版“幽灵顶帖”独立规则，避免误伤整理版面删旧顶帖的作者）；
+  - 后台周期任务托管于私有容器的 `Lunarium.Scheduler`：`CacheMaintenanceJob`（每 10 分钟清理超过 24h 外加 1h 冗余的历史记录）与 `ModerationCaseArchiveJob`（每 30 分钟归档超过 7 天的终态单据）。
 
 ---
 
-### 3.3 四条检测规则与防抖合并（`Detection/RuleDetectionEngine.cs`）
+### 3.3 六条检测规则、独立脚本侦测与防抖合并（`Detection/RuleDetectionEngine.cs` & `Detection/ScriptPatternDetector.cs`）
 
 | 规则枚举 | 适用身份 | 触发条件 | 关键边界处理 |
 |---|---|---|---|
-| `NonOpSameThreadRepeat` | 非 OP | 同帖 1h 内，连续（中间无他人发言）、非 Reply 他人、非实质附件，同一 `StrictKey` 累计 **≥ 3 条** | 只要帖内出现其他作者消息，游程立即断开重新起算 |
-| `NonOpCrossThreadSweep` | 非 OP | 10 分钟内，在 **≥ 4 个不同帖子**发送低信息量消息（非 Reply 他人） | 同贴连发只记 1 个帖子；触发时收集窗口内全部涉事帖与消息 |
-| `OpHighFreqSelfBump` | OP | 名下相同大分区（Category）内多帖合并，24h 内在无他人回复插入的情况下，累计 **≥ 5 次**低信息量顶帖（不同大分区独立统计） | ① 同帖内前一条是他人发言且距今 ≤ 10 分钟时该条豁免，超过 10 分钟冷场后再自顶计入；② 同帖从 burst 首条起 2 分钟内的连续发言合并为 1 个 burst，超过 2 分钟的后续消息另起 burst，若合并后有效字数 ≥ 5（或含实质附件）则**撤销**该 burst 的低信息量计数；③ 触发前对同帖 2 分钟活跃 burst 可设短等待或直接把最新完整上下文交给 LLM 复核 |
-| `OpGhostBump` | OP | 在名下帖子发消息后 **≤ 30 分钟内**删除，且删除后 **10 分钟内**未在同帖补发实质更新（有效字数 ≥ 5 或非 GIF 附件且未被删），24h 内累计 **≥ 2 次** | ① `MessageDeleted` 命中缓存中的 30m 内 OP 消息后，延迟 1.5s 查 Discord Audit Log（`ActionType.MessageDeleted`）确认非管理员删帖（无 `ViewAuditLog` 权限则记为 `DeleteActor = Unknown`）；② 注册持久化 `PendingGhostCheck(Deadline = DeletedAt + 10m)`；③ 期间同帖收到 OP 实质内容立即取消；④ 到期后确认记 1 次幽灵顶帖，窗口达 2 次即触发 |
+| `NonOpSameThreadFlood` | 非 OP | 同帖 24h 内无他人插话且无实质内容，连续发送 **≥ 4 条**低信息量消息（已删消息仍计入） | 出现其他作者、自身实质内容（含 2m 合并撤销）或 Reply 他人即断开游程 |
+| `NonOpCrossThreadSweep` | 非 OP | 10 分钟内，在 **≥ 16 个不同帖子**发送低信息量消息（非 Reply 他人） | 同贴连发只记 1 个帖子；触发时收集窗口内全部涉事帖与消息 |
+| `OpNewThreadFreq` | OP（≤ 30d 新帖） | 保护期单帖底线：同新帖 1h 内纯自顶 **> 2 次**，或 24h 内 **> 12 次** | 帖龄优先取 `CreatedAt`，缺失时由 Discord Snowflake 离线反推；新帖**不进入**老帖多作品 A/B 统计 |
+| `OpOldThreadCooldown` | OP（> 30d 老帖） | 同老帖纯自顶相邻间隔 **< 60m** 单次立即触发；**60~110m** 轻度踩线在 24h 内累计 **≥ 2 次**触发 | ≥ 110m（2h 减 10m 容差）放行；同 2m burst 内拆分发言不重复触发冷却 |
+| `OpOldMultiThreadRhythm` | OP（> 30d 老帖） | 同一大分区（Category）内 24h 涉及 ≥ 2 篇老帖时，采用**双滑窗预算模型**：A（110m 内 ≤ 5 次）与 B（345m 内 ≤ 15 次）均不满足且当前消息落在超标窗口内触发 | 无需显式分批 `BatchGap`，避免“散装 1+1”误杀与串联绕过；不同大分区独立统计 |
+| `ScriptPatternSuspected` | 全员 | ① 单帖 2m burst 去重后连续子段 ≥ 5 次高度等距（跨度 ≥ 15m，最小间隔 ≥ 60s，极差 ≤ `min(max(5s, avg*1%), 15s)`）；② 已确认自删（`Self`）的 ≤ 10s 短删 ≥ 5 次且 ≥ 80% 集中于 `[中位数±1s]`；③ 固定顺序 2~4 帖多轮循环且轮次间隔规律 | 仅 ≤ 10s 低信息量短删补查 Audit Log 区分 `Self`/`Moderator`/`Unknown`；命中本规则强制转人工审单，永不自动提醒 |
 
-**首次第 1 档自动执行**：当 `GuildConfig.AutoExecuteTier1=true`、服务器处于 `Active` 模式、AI 预审为 `Escalate + High` 且非降级、用户账本 `ActiveStreakCount=0` / `RecommendedTier=1` 时，规则触发后直接复用 `EnforcementExecutor` 立即执行第 1 档（DM 提醒 + 记账 + OP 优先归档），不再等待管理员审批；后续触发按第 2 档进入人工待审。执行详情标记 `AutoExecuted=true`，管理卡注明系统自动执行与 `/风控 撤销` 复核提示。已处理单据（`Executed` / `PartialFailed` / `DismissedByStaff`）后 10 分钟内，若新触发证据与近期单据存在消息 ID 重叠，则视为同一次连续事件并合并回原单，不重复调用 AI、不重复记账或新开审批卡。
+> 历史枚举 `NonOpSameThreadRepeat`、`OpHighFreqSelfBump`、`OpGhostBump` 仅保留用于反序列化旧单据与账本，不再由规则引擎产出。
+
+**8 档阶梯处罚与 `AutoNotify` 自动提醒**：
+- 第 1~3 档：OP 与非 OP 均为温和 DM 提醒 + 记账，**不附加帖子归档/锁帖、不进入处罚公示**；
+- 第 4~8 档：禁言 `1h / 6h / 12h / 18h / 24h` + OP 涉事帖 `优先归档 12h / 24h / 48h`、`归档并锁帖 24h / 72h` + 进入脱敏处罚公示区（第 8 档附人工复核提示）。
+- 当 `GuildConfig.AutoNotify=true`、服务器处于 `Active` 模式、AI 预审为 `Escalate + High` 且非降级/非反规避、未命中 `ScriptPatternSuspected`、且用户当前推荐档位为 **1~3 档**时，系统自动发送温和提醒并记账；第 4 档起或疑似脚本/反规避一律转人工审单。
+- **防竞态调度与合并窗口**：`_inFlightUsers` 与 `_deferredQueues` 由短临界区锁统一保护并配合 `BoundedChannelFullMode.Wait`，确保在途触发零丢失；已处理单据的 10 分钟同事件合并窗口锚定首次结案/创建时间 `ClosedAt`（不再被 `LastUpdatedAt` 无限续期），且新脚本触发或已执行 OP 单据带入新涉事帖时独立开单。
 
 **防抖与去重（防止扫楼/连刷轰炸 LLM 与管理频道）**：
 1. 若同 `(GuildId, UserId)` **已存在 `PendingReview` 状态的 `ModerationCase`**：
@@ -535,21 +554,21 @@ src/
     ├── Detection/
     │   ├── MessageAnalyzer.cs              # 低信息量、纯 GIF/附件/转发、StrictKey、2 分钟 burst 合并
     │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DirtyDebouncer / DocumentStore 持久化
-    │   ├── GhostBumpTracker.cs             # 30m 删除捕获 + AuditLog 校验 + 10m 持久化观察器
-    │   └── RuleDetectionEngine.cs          # 4 条规则 + 防抖/Pending 合并
+    │   ├── ScriptPatternDetector.cs        # 确定性脚本节律检测（规则引擎与 AI 工具共用）
+    │   ├── MessageDeleteTracker.cs         # 保留删帖记录 + ≤10s 低信息量短删 AuditLog 与秒删脚本侦测
+    │   └── RuleDetectionEngine.cs          # 6 条规则 + 全员独立脚本规则
     ├── Jobs/
     │   ├── CacheMaintenanceJob.cs          # Lunarium.Scheduler：每 10 分钟清理滑窗缓存
-    │   ├── GhostBumpScanJob.cs             # Lunarium.Scheduler：每 1 分钟扫描到期幽灵观察
     │   └── ModerationCaseArchiveJob.cs     # Lunarium.Scheduler：每 30 分钟归档超 7 天终态单据
     ├── Triage/
-    │   ├── ModerationTriagePrompts.cs      # 恒定系统指令（含规则全文）
+    │   ├── ModerationTriagePrompts.cs      # 恒定系统指令（含新试行规范全文）
     │   ├── ModerationTriageTools.cs        # 4 个纯缓存只读工具
     │   ├── TriageVerdict.cs                # 结构化裁决模型
     │   └── ModerationTriageService.cs      # 有界队列 Worker + AI 调用 + 降级兜底
     ├── Workflow/
-    │   └── ModerationWorkflowService.cs    # 规则触发 -> Triage -> 卡片流转与合并编排
+    │   └── ModerationWorkflowService.cs    # 规则触发 -> Triage -> AutoNotify / 卡片流转与合并编排
     ├── Enforcement/
-    │   ├── PunishmentTierTable.cs          # 6 档处罚阶梯映射与自定义覆盖解析
+    │   ├── PunishmentTierTable.cs          # 8 档处罚阶梯映射与自定义覆盖解析
     │   ├── ArchiveRpcClient.cs             # 封装 LocalHttpClient + RpcConfig.Remote["Archive"]
     │   ├── DiscordEnforcementGateway.cs    # Discord REST 提醒/禁言/公示隔离接口与实现
     │   ├── ViolationLedgerService.cs       # 违规账本 + 7 天清零纯函数重算

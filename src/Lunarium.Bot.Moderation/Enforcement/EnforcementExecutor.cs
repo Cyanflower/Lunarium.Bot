@@ -6,10 +6,11 @@ using Lunarium.Logging;
 
 namespace Lunarium.Bot.Moderation.Enforcement;
 
-/// <summary>发往用户的第 1 档 DM 提醒内容（不暴露操作管理员）。</summary>
+/// <summary>发往用户的温和提醒 DM 内容（第 1~3 档，不暴露操作管理员）。</summary>
 public sealed record DmReminderPayload(
     ulong GuildId,
     ulong UserId,
+    int AppliedTier,
     ModerationRuleKind PrimaryRule,
     string Reason,
     string? ThreadPenaltySummary,
@@ -82,7 +83,7 @@ public sealed record CaseExecutionInput
     public required int Tier { get; init; }
     public required bool ApplyOpThreadPenalty { get; init; }
     public required string EffectiveReason { get; init; }
-    /// <summary>是否为首次违规 + AI High 置信度触发的第 1 档自动执行。</summary>
+    /// <summary>是否为前 3 次提醒档 + AI High 置信度触发的自动温和提醒。</summary>
     public bool AutoExecuted { get; init; }
     /// <summary>可选：面向用户私信提醒的中性说明（留空时由触发规则生成，避免直接发送内部 AI 审单摘要）。</summary>
     public string? DmNoticeReason { get; init; }
@@ -97,10 +98,10 @@ public sealed record CaseExecutionInput
 
 /// <summary>
 /// 步骤级幂等处罚执行器：
-/// 1) 用户侧动作（第 1 档 DM 提醒，失败仅标注警告；第 2~6 档禁言）
+/// 1) 用户侧动作（第 1~3 档温和 DM 提醒，失败仅标注警告；第 4~8 档禁言）
 /// 2) 涉事帖 Archive RPC（每帖固定确定性 <c>SequenceId = mod-{CaseId}-t-{ThreadId}</c>）
 /// 3) 写入违规账本（不因重试重复记账）
-/// 4) 第 2 档及以上发送严格脱敏处罚公示（无管理/操作人、无内部单号、无帖子链接）
+/// 4) 第 4 档及以上发送严格脱敏处罚公示（无管理/操作人、无内部单号、无帖子链接）
 /// 任一可重试步骤失败进入 <see cref="ModerationCaseStatus.PartialFailed"/>，支持安全断点续跑。
 /// </summary>
 public sealed class EnforcementExecutor
@@ -188,9 +189,9 @@ public sealed class EnforcementExecutor
                 {
                     Timestamp = now,
                     ActorId = actorId,
-                    Action = input.AutoExecuted ? "自动执行第1档" : "审批执行",
+                    Action = input.AutoExecuted ? $"自动提醒第{plan.Tier}档" : "审批执行",
                     Detail = input.AutoExecuted
-                        ? "首次违规 + AI High 置信度 Escalate，系统自动按第 1 档执行"
+                        ? $"前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + AI High 置信度 Escalate，系统自动发送提醒并记账"
                         : $"按第 {plan.Tier} 档开始执行" + (plan.CustomOverrideNote is null ? string.Empty : $"（{plan.CustomOverrideNote}）"),
                 });
             }))!;
@@ -229,7 +230,7 @@ public sealed class EnforcementExecutor
         var exec = current.Execution!;
         var primaryRule = current.TriggeredRules.FirstOrDefault(ModerationRuleKind.ManualAntiEvasion);
 
-        // ── Step 1: 用户侧动作（第 1 档 DM 提醒 / 第 2~6 档禁言） ──
+        // ── Step 1: 用户侧动作（第 1~3 档温和 DM 提醒 / 第 4~8 档禁言） ──
         if (exec.UserStep.Status is ExecutionStepStatus.Pending or ExecutionStepStatus.Failed)
         {
             if (exec.UserStep.IsReminderOnly)
@@ -239,6 +240,7 @@ public sealed class EnforcementExecutor
                     new DmReminderPayload(
                         GuildId: current.GuildId,
                         UserId: current.TargetUserId,
+                        AppliedTier: exec.AppliedTier,
                         PrimaryRule: primaryRule,
                         Reason: ResolveDmNoticeReason(current, exec),
                         ThreadPenaltySummary: threadSummary,
@@ -409,6 +411,7 @@ public sealed class EnforcementExecutor
         var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
         {
             c.Status = finalStatus;
+            c.ClosedAt ??= DateTimeOffset.UtcNow;
             c.Execution = exec.Clone();
             c.OperationLogs.Add(new CaseOperationLog
             {

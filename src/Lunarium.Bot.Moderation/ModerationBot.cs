@@ -124,8 +124,8 @@ public sealed class ModerationBotService : IHostedService
             // ==== 检测、预审、执行与工作流 ====
             .AddSingleton<ForumMessageCache>()
             .AddSingleton<RuleDetectionEngine>()
-            .AddSingleton<IGhostDeleteAuditor, DiscordAuditLogDeleteAuditor>()
-            .AddSingleton<GhostBumpTracker>()
+            .AddSingleton<IMessageDeleteAuditor, DiscordAuditLogDeleteAuditor>()
+            .AddSingleton<MessageDeleteTracker>()
             .AddSingleton<ViolationLedgerService>()
             .AddSingleton<ModerationCaseLocalData>()
             .AddSingleton<ModerationCaseStore>()
@@ -136,7 +136,6 @@ public sealed class ModerationBotService : IHostedService
             .AddSingleton<EnforcementExecutor>()
             .AddSingleton<ModerationWorkflowService>()
             // ==== 定时调度任务（Lunarium.Scheduler） ====
-            .AddSingleton<GhostBumpScanJob>()
             .AddSingleton<CacheMaintenanceJob>()
             .AddSingleton<ModerationCaseArchiveJob>()
             .AddSingleton<LunariumScheduler>(provider =>
@@ -210,7 +209,6 @@ public sealed class ModerationBotService : IHostedService
 
                 var timeZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
                 _scheduler
-                    .ScheduleInterval<GhostBumpScanJob>(intervalMinutes: 1, name: "幽灵顶帖巡检", timeZone: timeZone)
                     .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: timeZone)
                     .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 30, name: "历史单据归档", timeZone: timeZone);
                 _scheduler.Start();

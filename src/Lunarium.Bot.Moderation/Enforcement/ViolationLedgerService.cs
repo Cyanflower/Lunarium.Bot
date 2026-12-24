@@ -281,7 +281,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         return new UserViolationStatus
         {
             ActiveStreakCount = activeCount,
-            RecommendedTier = Math.Min(6, activeCount + 1),
+            RecommendedTier = Math.Min(PunishmentTierTable.MaxTier, activeCount + 1),
             LastEffectiveTier = lastActive?.EffectiveTier,
             LastViolationAt = lastActive?.ExecutedAt,
             ResetsAt = lastActive is null ? null : lastActive.ExecutedAt + resetSpan,

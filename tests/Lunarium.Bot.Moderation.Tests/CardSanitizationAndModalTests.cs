@@ -13,9 +13,9 @@ public sealed class CardSanitizationAndModalTests
         var payload = new PublicityPayload(
             GuildId: 10001,
             UserId: 424242,
-            PrimaryRule: ModerationRuleKind.OpHighFreqSelfBump,
-            EffectiveTier: 3,
-            ActiveStreakCount: 3,
+            PrimaryRule: ModerationRuleKind.OpOldMultiThreadRhythm,
+            EffectiveTier: 5,
+            ActiveStreakCount: 5,
             TimeoutMinutes: 360,
             ThreadAction: ThreadEnforcementAction.PriorityArchive,
             AffectedThreadCount: 3,
@@ -27,7 +27,7 @@ public sealed class CardSanitizationAndModalTests
         var rendered = CollectAllTextDisplays(component);
 
         Assert.Contains("<@424242>", rendered);
-        Assert.Contains("高频恶意自顶", rendered);
+        Assert.Contains("老帖多作品集中超频捞帖", rendered);
         Assert.Contains("禁言 6 小时", rendered);
         Assert.Contains("涉事帖子（3 个）已优先归档 1 天", rendered);
 
@@ -54,8 +54,8 @@ public sealed class CardSanitizationAndModalTests
             Status = ModerationCaseStatus.PendingReview,
             CreatedAt = now.AddMinutes(-10),
             LastUpdatedAt = now,
-            TriggeredRules = [ModerationRuleKind.OpGhostBump],
-            TriggerSummary = "24 小时内触发 2 次幽灵顶帖",
+            TriggeredRules = [ModerationRuleKind.ScriptPatternSuspected],
+            TriggerSummary = "24 小时内命中疑似自动秒删脚本",
             InvolvedThreadIds = [5001, 5002],
             EvidenceSnapshots =
             [
@@ -86,9 +86,9 @@ public sealed class CardSanitizationAndModalTests
             },
             Execution = new CaseExecutionState
             {
-                AppliedTier = 6,
+                AppliedTier = 8,
                 ApplyOpThreadPenalty = true,
-                EffectiveReason = "多次幽灵顶帖",
+                EffectiveReason = "疑似脚本顶帖跳级",
                 UserStep = new UserExecutionStep
                 {
                     IsReminderOnly = false,
@@ -133,8 +133,8 @@ public sealed class CardSanitizationAndModalTests
 
         var userStatus = new UserViolationStatus
         {
-            ActiveStreakCount = 5,
-            RecommendedTier = 6,
+            ActiveStreakCount = 7,
+            RecommendedTier = 8,
             ActiveRecords = [],
             RecentRecords = [],
         };
@@ -146,6 +146,37 @@ public sealed class CardSanitizationAndModalTests
             Assert.NotNull(card);
         }
 
+        // 第 8 档应展示人工复核提示，脚本规则应展示强制人工复核提示
+        modCase.Status = ModerationCaseStatus.Executed;
+        var tier8Text = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(modCase, userStatus));
+        Assert.Contains("第 8 档人工复核提醒", tier8Text);
+        Assert.Contains("疑似脚本顶帖（强制人工复核", tier8Text);
+
+        // OP 在第 1~3 档提醒期间，待审卡片不得出现「涉事帖 不处理」
+        var opTier1Case = new ModerationCase
+        {
+            CaseId = 13,
+            GuildId = 10001,
+            TargetUserId = 778,
+            TargetDisplayName = "OpUser",
+            IsOpViolation = true,
+            Source = ModerationCaseSource.AutoDetected,
+            Status = ModerationCaseStatus.PendingReview,
+            CreatedAt = now,
+            LastUpdatedAt = now,
+            TriggeredRules = [ModerationRuleKind.OpNewThreadFreq],
+            TriggerSummary = "新帖单帖超频",
+            InvolvedThreadIds = [5001],
+        };
+        var opTier1Text = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(opTier1Case, new UserViolationStatus
+        {
+            ActiveStreakCount = 0,
+            RecommendedTier = 1,
+            ActiveRecords = [],
+            RecentRecords = [],
+        }));
+        Assert.DoesNotContain("不处理", opTier1Text);
+
         Assert.NotNull(ModerationCardBuilder.BuildAiDismissedLogCard(modCase));
         Assert.NotNull(ModerationCardBuilder.BuildAuditStatusCard(modCase));
         Assert.NotNull(ModerationCardBuilder.BuildEvidenceDetailCard(modCase));
@@ -153,26 +184,27 @@ public sealed class CardSanitizationAndModalTests
         var dmCard = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
             GuildId: 10001,
             UserId: 777,
+            AppliedTier: 2,
             PrimaryRule: ModerationRuleKind.NonOpCrossThreadSweep,
-            Reason: "短时间内在多个不同帖子连续发送低信息量回复",
+            Reason: "短时间内在大量不同帖子连续发送无实质内容的纯水回复",
             ThreadPenaltySummary: null,
-            NextEscalationHint: "下次违规将禁言 1 小时",
+            NextEscalationHint: "第 2/3 次温和提醒；再有 1 次提醒后再犯将禁言 1 小时",
             CleanResetDays: 7));
         var dmText = CollectAllTextDisplays(dmCard);
-        Assert.Contains("第 1 档", dmText);
+        Assert.Contains("第 2 / 3 次提醒", dmText);
         Assert.DoesNotContain("嫌疑人", dmText);
 
         var queryStatus = new UserViolationStatus
         {
-            ActiveStreakCount = 2,
-            RecommendedTier = 3,
+            ActiveStreakCount = 4,
+            RecommendedTier = 5,
             ActiveRecords = [],
             RecentRecords =
             [
                 new ViolationRecord
                 {
                     RecordId = 2,
-                    EffectiveTier = 3,
+                    EffectiveTier = 5,
                     TimeoutMinutes = null,
                     Reason = "高档未禁言记录",
                     ExecutedAt = now,
@@ -180,19 +212,30 @@ public sealed class CardSanitizationAndModalTests
                 new ViolationRecord
                 {
                     RecordId = 1,
-                    EffectiveTier = 1,
+                    EffectiveTier = 3,
                     TimeoutMinutes = null,
-                    Reason = "第1档提醒记录",
+                    Reason = "第3档提醒记录",
                     ExecutedAt = now.AddMinutes(-5),
                 },
             ],
         };
         var queryText = CollectAllTextDisplays(ModerationCardBuilder.BuildUserQueryCard("TestGuild", 777, queryStatus, 7));
-        Assert.Contains("第3档 (未禁言)", queryText);
-        Assert.Contains("第1档 (仅提醒)", queryText);
+        Assert.Contains("第5档 (未禁言)", queryText);
+        Assert.Contains("第3档 (仅提醒)", queryText);
 
-        var modal = ModerationModalBuilder.BuildCustomExecutionModal(modCase, 6);
+        var modal = ModerationModalBuilder.BuildCustomExecutionModal(modCase, 8);
         Assert.Equal("mod:custom_submit:12", modal.CustomId);
+        var tierInput = modal.Component.Components
+            .OfType<LabelComponent>()
+            .Select(l => l.Component)
+            .OfType<TextInputComponent>()
+            .SingleOrDefault(c => c.CustomId == "tier")
+            ?? modal.Component.Components
+                .OfType<ActionRowComponent>()
+                .SelectMany(r => r.Components)
+                .OfType<TextInputComponent>()
+                .Single(c => c.CustomId == "tier");
+        Assert.Equal("8", tierInput.Value);
     }
 
     [Fact]
@@ -298,7 +341,7 @@ public sealed class CardSanitizationAndModalTests
             ActiveRecords = [],
             RecentRecords = [],
         }));
-        Assert.Contains("系统自动执行第 1 档", autoExecutedText, StringComparison.Ordinal);
+        Assert.Contains("系统自动提醒（第 1 档）", autoExecutedText, StringComparison.Ordinal);
         Assert.Contains("/风控 撤销 V-00007", autoExecutedText, StringComparison.Ordinal);
     }
 

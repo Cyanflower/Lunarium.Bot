@@ -74,7 +74,7 @@ public sealed class ModerationCommands : InteractionModuleBase<SocketInteraction
     [SlashCommand("处罚", "手动发起风控处罚（支持反规避跳级与自定义禁言/归档/锁帖时长）")]
     public async Task PunishAsync(
         [Summary("用户", "目标用户")] IUser user,
-        [Summary("档位", "处罚档位（1~6）"), MinValue(1), MaxValue(6)] int tier,
+        [Summary("档位", "处罚档位（1~8）"), MinValue(1), MaxValue(PunishmentTierTable.MaxTier)] int tier,
         [Summary("原因", "处罚原因（不超过 200 字）")] string reason,
         [Summary("涉事帖子", "可选，多个帖子用空格或逗号分隔（支持 ID、提及或链接）")] string? threads = null,
         [Summary("op附加处罚", "是否按 OP 档位对涉事帖子施加优先归档或锁帖（默认否）")] bool applyOpThreadPenalty = false,

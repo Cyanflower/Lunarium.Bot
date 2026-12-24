@@ -245,6 +245,8 @@ public sealed class ModerationCase
 
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset LastUpdatedAt { get; set; }
+    /// <summary>首次进入已执行 / 部分失败 / 误报忽略的时间（用于锚定 10 分钟同事件合并窗口，防止合并刷新无限续期）。</summary>
+    public DateTimeOffset? ClosedAt { get; set; }
 
     public List<ModerationRuleKind> TriggeredRules { get; set; } = [];
     public string TriggerSummary { get; set; } = string.Empty;
@@ -281,6 +283,7 @@ public sealed class ModerationCase
         Status = Status,
         CreatedAt = CreatedAt,
         LastUpdatedAt = LastUpdatedAt,
+        ClosedAt = ClosedAt,
         TriggeredRules = [.. TriggeredRules],
         TriggerSummary = TriggerSummary,
         TriggerSummaries = TriggerSummaries.Select(s => s.Clone()).ToList(),

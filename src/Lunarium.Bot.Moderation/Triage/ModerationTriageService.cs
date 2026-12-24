@@ -50,8 +50,10 @@ public sealed class ModerationTriageService
     public Task<TriageOutcome> EvaluateAsync(
         DetectionTrigger trigger,
         int cleanResetDays,
-        CancellationToken cancellationToken) =>
-        EvaluateAsync(trigger, cleanResetDays, snapshotCutoff: null, cancellationToken);
+        CancellationToken cancellationToken,
+        int newThreadMaxAgeDays = 30,
+        int burstMergeMinutes = 2) =>
+        EvaluateAsync(trigger, cleanResetDays, snapshotCutoff: null, cancellationToken, newThreadMaxAgeDays, burstMergeMinutes);
 
     /// <summary>
     /// 执行 AI 预审（支持传入 <paramref name="snapshotCutoff"/> 用于按历史触发时刻做离线回放评测）。
@@ -60,7 +62,9 @@ public sealed class ModerationTriageService
         DetectionTrigger trigger,
         int cleanResetDays,
         DateTimeOffset? snapshotCutoff,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int newThreadMaxAgeDays = 30,
+        int burstMergeMinutes = 2)
     {
         var aiConfig = _configLoader.Value.AiConfig;
         if (!aiConfig.Enabled)
@@ -82,7 +86,9 @@ public sealed class ModerationTriageService
             _cache,
             _ledger,
             referenceTime: trigger.DetectedAt,
-            snapshotCutoff: snapshotCutoff);
+            snapshotCutoff: snapshotCutoff,
+            newThreadMaxAgeDays: newThreadMaxAgeDays,
+            burstMergeMinutes: burstMergeMinutes);
 
         var totalTimeout = TimeSpan.FromSeconds(Math.Max((int)TriageTotalTimeout.TotalSeconds, aiConfig.RequestTimeoutSeconds));
 

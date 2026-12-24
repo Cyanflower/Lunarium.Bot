@@ -215,7 +215,11 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
         }
     }
 
-    /// <summary>原地编辑指定频道内的既有卡片消息。</summary>
+    /// <summary>判断 Discord API 异常是否为 50083（Thread is archived）。</summary>
+    internal static bool IsArchivedThreadException(HttpException ex) =>
+        (int?)ex.DiscordCode == 50083;
+
+    /// <summary>原地编辑指定频道内的既有卡片消息（遇 50083 归档帖子时尝试解档后重试一次）。</summary>
     public async Task<bool> EditCardAsync(
         ulong channelId,
         ulong messageId,
@@ -227,24 +231,88 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
             return false;
         }
 
+        IMessageChannel? channel = null;
         try
         {
-            var channel = await GetMessageChannelAsync(channelId, cancellationToken);
+            channel = await GetMessageChannelAsync(channelId, cancellationToken);
             if (channel is null)
             {
                 return false;
             }
 
+            await ModifyCardMessageAsync(channel, messageId, card, cancellationToken);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpException ex) when (channel is not null && IsArchivedThreadException(ex))
+        {
+            return await TryUnarchiveAndEditCardAsync(channel, channelId, messageId, card, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "原地更新卡片失败: ChannelId={ChannelId}, MessageId={MessageId}", channelId, messageId);
+            return false;
+        }
+    }
+
+    private Task ModifyCardMessageAsync(
+        IMessageChannel channel,
+        ulong messageId,
+        MessageComponent card,
+        CancellationToken cancellationToken) =>
+        _httpRetryPolicy.ExecuteAsync(
+            token => _rateLimiter.WriteAndWaitAsync(
+                async _ => await channel.ModifyMessageAsync(messageId, props =>
+                {
+                    props.Components = card;
+                    props.AllowedMentions = AllowedMentions.None;
+                }),
+                token),
+            cancellationToken);
+
+    private async Task<bool> TryUnarchiveAndEditCardAsync(
+        IMessageChannel channel,
+        ulong channelId,
+        ulong messageId,
+        MessageComponent card,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var thread = channel as IThreadChannel;
+            if (thread is null)
+            {
+                var rest = await _httpRetryPolicy.ExecuteAsync(
+                    token => _rateLimiter.WriteAndWaitAsync<RestChannel?>(
+                        async _ => await _client.Rest.GetChannelAsync(channelId),
+                        token),
+                    cancellationToken);
+                thread = rest as IThreadChannel;
+            }
+
+            if (thread is null)
+            {
+                _logger.Warning("原地更新卡片命中 50083 但目标频道不是帖子: ChannelId={ChannelId}, MessageId={MessageId}", channelId, messageId);
+                return false;
+            }
+
+            if (thread.IsLocked)
+            {
+                _logger.Info("目标帖子已锁定，跳过自动解档与卡片编辑: ChannelId={ChannelId}, MessageId={MessageId}", channelId, messageId);
+                return false;
+            }
+
             await _httpRetryPolicy.ExecuteAsync(
                 token => _rateLimiter.WriteAndWaitAsync(
-                    async _ => await channel.ModifyMessageAsync(messageId, props =>
-                    {
-                        props.Components = card;
-                        props.AllowedMentions = AllowedMentions.None;
-                    }),
+                    async _ => await thread.ModifyAsync(props => props.Archived = false),
                     token),
                 cancellationToken);
 
+            await ModifyCardMessageAsync(channel, messageId, card, cancellationToken);
+            _logger.Info("目标帖子已自动解档并完成卡片原地更新: ChannelId={ChannelId}, MessageId={MessageId}", channelId, messageId);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -253,7 +321,7 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
         }
         catch (Exception ex)
         {
-            _logger.Warning(ex, "原地更新卡片失败: ChannelId={ChannelId}, MessageId={MessageId}", channelId, messageId);
+            _logger.Warning(ex, "帖子自动解档并重试更新卡片失败: ChannelId={ChannelId}, MessageId={MessageId}", channelId, messageId);
             return false;
         }
     }

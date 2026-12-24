@@ -1,3 +1,5 @@
+using Discord;
+
 namespace Lunarium.Bot.Moderation.Model;
 
 /// <summary>缓存中的单条论坛帖子消息（用于规则检测、2 分钟连发合并、幽灵顶帖与 AI 调查工具）。</summary>
@@ -90,6 +92,26 @@ public sealed class CachedThreadMeta
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset UpdatedAt { get; set; }
 
+    /// <summary>
+    /// 获取有效的帖子创建时间：优先采用非默认的 <see cref="CreatedAt"/>，
+    /// 若缺失则对真实 Discord Snowflake 离线反推时间戳。
+    /// </summary>
+    public DateTimeOffset GetEffectiveCreatedAt()
+    {
+        if (CreatedAt > DateTimeOffset.UnixEpoch)
+        {
+            return CreatedAt;
+        }
+
+        // Discord Snowflake 左移 22 位为时间戳偏移，小于 2^22 的 ID 视为测试伪 ID。
+        if (ThreadId >= (1UL << 22))
+        {
+            return SnowflakeUtils.FromSnowflake(ThreadId);
+        }
+
+        return DateTimeOffset.MinValue;
+    }
+
     public CachedThreadMeta Clone() => new()
     {
         ThreadId = ThreadId,
@@ -104,82 +126,12 @@ public sealed class CachedThreadMeta
     };
 }
 
-/// <summary>等待 10 分钟观察期确认是否补发实质更新的幽灵顶帖候选。</summary>
-public sealed class PendingGhostCheck
-{
-    public ulong MessageId { get; init; }
-    public ulong GuildId { get; init; }
-    public ulong ForumChannelId { get; init; }
-    public ulong ThreadId { get; init; }
-    public ulong AuthorId { get; init; }
-    public string AuthorDisplayName { get; init; } = string.Empty;
-    public DateTimeOffset CreatedAt { get; init; }
-    public DateTimeOffset DeletedAt { get; init; }
-    public int LifeSeconds { get; init; }
-    public DateTimeOffset Deadline { get; init; }
-    public string ContentSnapshot { get; init; } = string.Empty;
-    public string? MediaSummary { get; init; }
-    public DeleteActorKind DeleteActorKind { get; init; }
-
-    public PendingGhostCheck Clone() => new()
-    {
-        MessageId = MessageId,
-        GuildId = GuildId,
-        ForumChannelId = ForumChannelId,
-        ThreadId = ThreadId,
-        AuthorId = AuthorId,
-        AuthorDisplayName = AuthorDisplayName,
-        CreatedAt = CreatedAt,
-        DeletedAt = DeletedAt,
-        LifeSeconds = LifeSeconds,
-        Deadline = Deadline,
-        ContentSnapshot = ContentSnapshot,
-        MediaSummary = MediaSummary,
-        DeleteActorKind = DeleteActorKind,
-    };
-}
-
-/// <summary>已度过 10 分钟观察期未补发实质更新的确认幽灵顶帖事件。</summary>
-public sealed class ConfirmedGhostBump
-{
-    public ulong MessageId { get; init; }
-    public ulong GuildId { get; init; }
-    public ulong ThreadId { get; init; }
-    public ulong AuthorId { get; init; }
-    public string AuthorDisplayName { get; init; } = string.Empty;
-    public DateTimeOffset CreatedAt { get; init; }
-    public DateTimeOffset DeletedAt { get; init; }
-    public DateTimeOffset ConfirmedAt { get; init; }
-    public int LifeSeconds { get; init; }
-    public string ContentSnapshot { get; init; } = string.Empty;
-    public string? MediaSummary { get; init; }
-    public DeleteActorKind DeleteActorKind { get; init; }
-
-    public ConfirmedGhostBump Clone() => new()
-    {
-        MessageId = MessageId,
-        GuildId = GuildId,
-        ThreadId = ThreadId,
-        AuthorId = AuthorId,
-        AuthorDisplayName = AuthorDisplayName,
-        CreatedAt = CreatedAt,
-        DeletedAt = DeletedAt,
-        ConfirmedAt = ConfirmedAt,
-        LifeSeconds = LifeSeconds,
-        ContentSnapshot = ContentSnapshot,
-        MediaSummary = MediaSummary,
-        DeleteActorKind = DeleteActorKind,
-    };
-}
-
 /// <summary>单个服务器的 24h 缓存持久化快照。</summary>
 public sealed class MessageWindowGuildBucket
 {
     public ulong GuildId { get; set; }
     public List<CachedThreadMeta> Threads { get; set; } = [];
     public List<CachedForumMessage> Messages { get; set; } = [];
-    public List<PendingGhostCheck> PendingGhostChecks { get; set; } = [];
-    public List<ConfirmedGhostBump> ConfirmedGhostBumps { get; set; } = [];
 }
 
 /// <summary>24h 滑动消息窗口的持久化根文档（<c>DocumentStore</c>）。</summary>

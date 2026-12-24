@@ -19,6 +19,7 @@ namespace Lunarium.Bot.Moderation.Workflow;
 public sealed class ModerationWorkflowService : IAsyncDisposable
 {
     private const int TriageWorkerCount = 3;
+    private const int MaxDeferredTriggersPerUser = 32;
     private static readonly TimeSpan AiDismissCooldown = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan RecentCaseMergeWindow = TimeSpan.FromMinutes(10);
 
@@ -27,7 +28,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     private readonly ConfigLoader<ModerationConfig> _configLoader;
     private readonly ForumMessageCache _cache;
     private readonly RuleDetectionEngine _ruleEngine;
-    private readonly GhostBumpTracker _ghostTracker;
+    private readonly MessageDeleteTracker _deleteTracker;
     private readonly ModerationTriageService _triageService;
     private readonly ViolationLedgerService _ledger;
     private readonly ModerationCaseStore _caseStore;
@@ -37,13 +38,14 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     private readonly Channel<DetectionTrigger> _triageChannel = Channel.CreateBounded<DetectionTrigger>(
         new BoundedChannelOptions(512)
         {
-            FullMode = BoundedChannelFullMode.DropOldest,
+            FullMode = BoundedChannelFullMode.Wait,
             SingleReader = false,
             SingleWriter = false,
         });
 
-    private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), byte> _inFlightTriage = new();
-    private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), ConcurrentQueue<DetectionTrigger>> _deferredTriggers = new();
+    private readonly object _dispatchLock = new();
+    private readonly HashSet<(ulong GuildId, ulong UserId)> _inFlightUsers = [];
+    private readonly Dictionary<(ulong GuildId, ulong UserId), Queue<DetectionTrigger>> _deferredQueues = new();
     private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId, ModerationRuleKind Rule), DateTimeOffset> _dismissCooldowns = new();
     private readonly ConcurrentDictionary<(ulong GuildId, ulong UserId), SemaphoreSlim> _userGates = new();
 
@@ -56,7 +58,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         ConfigLoader<ModerationConfig> configLoader,
         ForumMessageCache cache,
         RuleDetectionEngine ruleEngine,
-        GhostBumpTracker ghostTracker,
+        MessageDeleteTracker deleteTracker,
         ModerationTriageService triageService,
         ViolationLedgerService ledger,
         ModerationCaseStore caseStore,
@@ -68,7 +70,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         _configLoader = configLoader;
         _cache = cache;
         _ruleEngine = ruleEngine;
-        _ghostTracker = ghostTracker;
+        _deleteTracker = deleteTracker;
         _triageService = triageService;
         _ledger = ledger;
         _caseStore = caseStore;
@@ -106,6 +108,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
 
         _triageChannel.Writer.TryComplete();
+        lock (_dispatchLock)
+        {
+            _deferredQueues.Clear();
+        }
         if (_runCts is not null)
         {
             await _runCts.CancelAsync();
@@ -228,7 +234,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    /// <summary>处理消息删除事件，异步交由幽灵顶帖追踪器校验 Audit Log 并登记 10 分钟观察期。</summary>
+    /// <summary>处理消息删除事件：保留删帖记录于滑窗缓存，仅对短命低信息量自删补查 Audit Log 并侦测秒删脚本。</summary>
     public Task HandleMessageDeletedAsync(
         Cacheable<IMessage, ulong> cachedMessage,
         Cacheable<IMessageChannel, ulong> cachedChannel)
@@ -242,31 +248,35 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
             if (!guildConfig.Mode.AllowsDetection())
             {
-                // 只读模式下仅保留本地滑窗删除标记，不查 Discord Audit Log，也不登记幽灵顶帖观察。
+                // 只读模式下仅保留本地滑窗删除标记，不查 Discord Audit Log，也不触发脚本检测。
                 _cache.MarkDeleted(guildId, cachedMessage.Id, DateTimeOffset.UtcNow, DeleteActorKind.Unknown);
                 return Task.CompletedTask;
             }
 
             var thresholds = guildConfig.Thresholds;
             var token = _runCts?.Token ?? CancellationToken.None;
-            // 不阻塞 Gateway：后台异步执行 1.5s Audit Log 延迟校验与登记。
+            // 不阻塞 Gateway：后台异步执行短删 Audit Log 校验。
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await _ghostTracker.HandleMessageDeletedAsync(
+                    var trigger = await _deleteTracker.HandleMessageDeletedAsync(
                         guildId,
                         cachedMessage.Id,
                         DateTimeOffset.UtcNow,
                         thresholds,
                         token);
+                    if (trigger is not null)
+                    {
+                        EnqueueOrMergeTrigger(trigger);
+                    }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                 }
                 catch (Exception ex)
                 {
-                    _logger.Error(ex, "处理删帖幽灵顶帖追踪异常: GuildId={GuildId}, MessageId={MessageId}",
+                    _logger.Error(ex, "处理删帖追踪与脚本检测异常: GuildId={GuildId}, MessageId={MessageId}",
                         guildId, cachedMessage.Id);
                 }
             }, CancellationToken.None);
@@ -308,7 +318,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         return true;
     }
 
-    internal async Task<bool> HandleMessageDeletedForTestAsync(
+    internal async Task<DetectionTrigger?> HandleMessageDeletedForTestAsync(
         ulong messageId,
         ulong channelId,
         DateTimeOffset deletedAt,
@@ -316,17 +326,16 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     {
         if (!TryResolveDeletedMessageTarget(messageId, channelId, out var guildId, out var guildConfig))
         {
-            return false;
+            return null;
         }
 
         if (!guildConfig.Mode.AllowsDetection())
         {
             _cache.MarkDeleted(guildId, messageId, deletedAt, DeleteActorKind.Unknown);
-            return false;
+            return null;
         }
 
-        await _ghostTracker.HandleMessageDeletedAsync(guildId, messageId, deletedAt, guildConfig.Thresholds, cancellationToken);
-        return true;
+        return await _deleteTracker.HandleMessageDeletedAsync(guildId, messageId, deletedAt, guildConfig.Thresholds, cancellationToken);
     }
 
     #endregion
@@ -470,10 +479,12 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
         {
+            var now = DateTimeOffset.UtcNow;
             c.Status = ModerationCaseStatus.DismissedByStaff;
+            c.ClosedAt ??= now;
             c.OperationLogs.Add(new CaseOperationLog
             {
-                Timestamp = DateTimeOffset.UtcNow,
+                Timestamp = now,
                 ActorId = actorId,
                 Action = "判定误报忽略",
                 Detail = "管理员人工复核后判定不构成违规，不计入账本",
@@ -826,6 +837,18 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         return await ProcessSingleTriggerAsync(trigger, cancellationToken);
     }
 
+    internal void EnqueueTriggerForTest(DetectionTrigger trigger) => EnqueueOrMergeTrigger(trigger);
+
+    internal bool HasPendingDispatchForTest(ulong guildId, ulong userId)
+    {
+        lock (_dispatchLock)
+        {
+            var key = (guildId, userId);
+            return _inFlightUsers.Contains(key)
+                   || (_deferredQueues.TryGetValue(key, out var queue) && queue.Count > 0);
+        }
+    }
+
     private void EnqueueOrMergeTrigger(DetectionTrigger trigger)
     {
         var key = (trigger.GuildId, trigger.UserId);
@@ -836,18 +859,35 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             return;
         }
 
-        // 2. 若已在 AI 预审队列执行中，暂存该触发，待当前预审结束后按顺序继续处理，避免丢失证据
-        if (!_inFlightTriage.TryAdd(key, 0))
+        // 2. 使用短临界区锁同步维护在途集合与待办队列，避免 Worker 完成瞬间丢失触发或滞留。
+        lock (_dispatchLock)
         {
-            _deferredTriggers.GetOrAdd(key, static _ => new ConcurrentQueue<DetectionTrigger>()).Enqueue(trigger);
-            _logger.Debug("同用户已有预审在途，暂存触发待本轮结束后处理: GuildId={GuildId}, UserId={UserId}",
-                trigger.GuildId, trigger.UserId);
-            return;
-        }
+            if (_inFlightUsers.Contains(key))
+            {
+                if (!_deferredQueues.TryGetValue(key, out var queue))
+                {
+                    queue = new Queue<DetectionTrigger>();
+                    _deferredQueues[key] = queue;
+                }
 
-        if (!_triageChannel.Writer.TryWrite(trigger))
-        {
-            _inFlightTriage.TryRemove(key, out _);
+                if (queue.Count >= MaxDeferredTriggersPerUser)
+                {
+                    queue.Dequeue();
+                    _logger.Warning("同用户暂存触发已达上限 {Limit}，丢弃最早一条: GuildId={GuildId}, UserId={UserId}",
+                        MaxDeferredTriggersPerUser, trigger.GuildId, trigger.UserId);
+                }
+
+                queue.Enqueue(trigger);
+                return;
+            }
+
+            _inFlightUsers.Add(key);
+            if (!_triageChannel.Writer.TryWrite(trigger))
+            {
+                _inFlightUsers.Remove(key);
+                _logger.Warning("AI 预审队列已满或已关闭，本次触发未入队: GuildId={GuildId}, UserId={UserId}, Rules={Rules}",
+                    trigger.GuildId, trigger.UserId, string.Join(',', trigger.MatchedRules));
+            }
         }
     }
 
@@ -873,8 +913,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 }
                 finally
                 {
-                    _inFlightTriage.TryRemove(key, out _);
-                    DrainDeferredTriggers(key);
+                    CompleteInFlightAndDispatchNext(key);
                 }
             }
         }
@@ -883,16 +922,43 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    private void DrainDeferredTriggers((ulong GuildId, ulong UserId) key)
+    private void CompleteInFlightAndDispatchNext((ulong GuildId, ulong UserId) key)
     {
-        if (!_deferredTriggers.TryRemove(key, out var deferred))
+        lock (_dispatchLock)
         {
-            return;
-        }
+            if (_deferredQueues.TryGetValue(key, out var queue))
+            {
+                while (queue.Count > 0)
+                {
+                    var next = queue.Dequeue();
+                    if (ShouldSuppressByCooldown(next))
+                    {
+                        continue;
+                    }
 
-        while (deferred.TryDequeue(out var trigger))
-        {
-            EnqueueOrMergeTrigger(trigger);
+                    if (_triageChannel.Writer.TryWrite(next))
+                    {
+                        if (queue.Count == 0)
+                        {
+                            _deferredQueues.Remove(key);
+                        }
+
+                        // 保持 _inFlightUsers 占用，确保同一用户严格串行出队。
+                        return;
+                    }
+
+                    _logger.Warning("AI 预审队列已满或已关闭，暂存触发重新回队失败: GuildId={GuildId}, UserId={UserId}, Rules={Rules}",
+                        next.GuildId, next.UserId, string.Join(',', next.MatchedRules));
+                    break;
+                }
+
+                if (queue.Count == 0)
+                {
+                    _deferredQueues.Remove(key);
+                }
+            }
+
+            _inFlightUsers.Remove(key);
         }
     }
 
@@ -954,7 +1020,9 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             var outcome = await _triageService.EvaluateAsync(
                 trigger,
                 guildConfig.Thresholds.CleanResetDays,
-                cancellationToken);
+                cancellationToken,
+                newThreadMaxAgeDays: guildConfig.Thresholds.NewThreadMaxAgeDays,
+                burstMergeMinutes: guildConfig.Thresholds.BurstMergeMinutes);
 
             var snapshots = _triageService.BuildEvidenceSnapshots(trigger.GuildId, outcome.VerifiedEvidenceMessageIds);
             var now = DateTimeOffset.UtcNow;
@@ -1021,9 +1089,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 guildConfig.Thresholds.CleanResetDays,
                 now);
 
-            // 首次违规 + AI High 置信度 Escalate + Active 模式 + 开关开启：立即自动执行第 1 档，不再等待管理审核
-            if (ShouldAutoExecuteTier1(guildConfig, outcome, userStatus))
+            // 前 3 次提醒档 + AI High 置信度 Escalate + 非疑似脚本/反规避 + Active 模式 + 开关开启：自动发送提醒并记账
+            if (ShouldAutoNotify(guildConfig, trigger, outcome, userStatus))
             {
+                var autoTier = userStatus.RecommendedTier;
                 var autoCase = await _caseStore.CreateCaseAsync(id => BuildPendingCase(
                     id,
                     trigger,
@@ -1038,8 +1107,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     autoCase.CaseId,
                     new CaseExecutionInput
                     {
-                        Tier = 1,
-                        ApplyOpThreadPenalty = autoCase.IsOpViolation,
+                        Tier = autoTier,
+                        ApplyOpThreadPenalty = false,
                         EffectiveReason = BuildDefaultEffectiveReason(autoCase),
                         DmNoticeReason = null,
                         AutoExecuted = true,
@@ -1052,15 +1121,16 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 var finalCase = autoResult.Case ?? _caseStore.GetCase(autoCase.CaseId) ?? autoCase;
                 if (!autoResult.Accepted)
                 {
-                    _logger.Error("首次违规自动执行第1档未被接受: Case={Case}, Error={Error}", autoCase, autoResult.Error);
+                    _logger.Error("自动提醒第 {Tier} 档未被接受: Case={Case}, Error={Error}", autoTier, autoCase, autoResult.Error);
                 }
 
                 await PostOrSyncTerminalCardsAsync(finalCase, guildConfig, cancellationToken);
                 _audit.Info(
-                    "首次违规自动执行第1档: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Status={Status}, LedgerRecord={RecordId}",
+                    "系统自动发送提醒: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, Tier={Tier}, Status={Status}, LedgerRecord={RecordId}",
                     finalCase,
                     trigger.GuildId,
                     trigger.UserId,
+                    autoTier,
                     finalCase.Status,
                     finalCase.Execution?.LedgerRecordId);
                 return true;
@@ -1121,6 +1191,24 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
     private static bool IsRelatedToRecentCase(ModerationCase recentCase, DetectionTrigger trigger)
     {
+        // 新命中脚本侦测且原单不含脚本规则时，不允许吞并，必须独立开单人工复核。
+        if (trigger.MatchedRules.Contains(ModerationRuleKind.ScriptPatternSuspected)
+            && !recentCase.TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected))
+        {
+            return false;
+        }
+
+        // 若原单已执行 OP 帖子处罚，且新触发带入了未处理过的新涉事帖，则独立开单避免漏归档/漏锁帖。
+        if (recentCase.Status == ModerationCaseStatus.Executed
+            && recentCase.Execution is { ApplyOpThreadPenalty: true, ThreadSteps.Count: > 0 })
+        {
+            var handledThreads = recentCase.InvolvedThreadIds.ToHashSet();
+            if (trigger.InvolvedThreadIds.Any(tid => !handledThreads.Contains(tid)))
+            {
+                return false;
+            }
+        }
+
         var existingIds = recentCase.EvidenceSnapshots.Select(e => e.MessageId).ToHashSet();
         return trigger.EvidenceMessageIds.Any(existingIds.Contains);
     }
@@ -1193,24 +1281,6 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         {
             await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
         }
-    }
-
-    /// <summary>执行一次幽灵顶帖到期候选扫描（由 <c>GhostBumpScanJob</c> 定时调度）。</summary>
-    public int RunGhostScanOnce(DateTimeOffset? now = null)
-    {
-        var triggers = _ghostTracker.ProcessDueChecks(
-            now ?? DateTimeOffset.UtcNow,
-            guildId => _configLoader.Value.GuildConfigs.TryGetValue(guildId, out var cfg)
-                       && cfg.Mode.AllowsDetection()
-                ? cfg.Thresholds
-                : null);
-
-        foreach (var trigger in triggers)
-        {
-            EnqueueOrMergeTrigger(trigger);
-        }
-
-        return triggers.Count;
     }
 
     /// <summary>执行一次过期消息缓存与 AI 放行冷却清理（由 <c>CacheMaintenanceJob</c> 定时调度）。</summary>
@@ -1314,21 +1384,24 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         return false;
     }
 
-    private static bool ShouldAutoExecuteTier1(
+    private static bool ShouldAutoNotify(
         GuildConfig guildConfig,
+        DetectionTrigger trigger,
         TriageOutcome outcome,
         UserViolationStatus userStatus) =>
-        guildConfig.AutoExecuteTier1
+        guildConfig.AutoNotify
         && guildConfig.Mode.AllowsWriteActions()
+        && !trigger.MatchedRules.Contains(ModerationRuleKind.ScriptPatternSuspected)
         && outcome.Snapshot is
         {
             AiFallback: false,
             Decision: TriageDecision.Escalate,
             Confidence: TriageConfidence.High,
             EscalatedDueToLowConfidence: false,
+            AntiEvasionSuspected: false,
         }
-        && userStatus.ActiveStreakCount == 0
-        && userStatus.RecommendedTier == 1;
+        && userStatus.ActiveStreakCount < PunishmentTierTable.ReminderOnlyMaxTier
+        && userStatus.RecommendedTier <= PunishmentTierTable.ReminderOnlyMaxTier;
 
     private static ModerationCase BuildPendingCase(
         int id,

@@ -107,17 +107,6 @@ public sealed class ForumMessageCache : IAsyncDisposable
                 }
             }
 
-            // 2. 若本条（或合并后）为实质内容，取消同帖同作者正在等待补发的幽灵顶帖候选
-            var isSubstantiveNow = !message.IsEffectiveLowInfo;
-            if (isSubstantiveNow && guildState.PendingGhostChecks.Count > 0)
-            {
-                guildState.PendingGhostChecks.RemoveAll(check =>
-                    check.ThreadId == message.ThreadId
-                    && check.AuthorId == message.AuthorId
-                    && message.CreatedAt > check.DeletedAt
-                    && message.CreatedAt <= check.Deadline);
-            }
-
             MarkDirty();
             return message.Clone();
         }
@@ -174,119 +163,6 @@ public sealed class ForumMessageCache : IAsyncDisposable
             }
 
             return null;
-        }
-    }
-
-    /// <summary>登记一条待观察 10 分钟补发的幽灵顶帖候选。</summary>
-    public void AddPendingGhostCheck(PendingGhostCheck check)
-    {
-        lock (_gate)
-        {
-            var guildState = GetOrCreateGuildLocked(check.GuildId);
-            if (guildState.PendingGhostChecks.Any(existing => existing.MessageId == check.MessageId))
-            {
-                return;
-            }
-
-            // 若在延迟查 AuditLog 的短短几秒内 OP 已经补发了未删除的实质消息，则无需登记。
-            if (guildState.MessagesByThread.TryGetValue(check.ThreadId, out var threadMsgs)
-                && threadMsgs.Any(m =>
-                    m.AuthorId == check.AuthorId
-                    && m.DeletedAt is null
-                    && m.CreatedAt > check.DeletedAt
-                    && m.CreatedAt <= check.Deadline
-                    && !m.IsEffectiveLowInfo))
-            {
-                return;
-            }
-
-            guildState.PendingGhostChecks.Add(check);
-            MarkDirty();
-        }
-    }
-
-    /// <summary>取出所有已到观察截止时间（且尚未补发实质更新）的幽灵顶帖候选，并从待观察队列移除。</summary>
-    public IReadOnlyList<PendingGhostCheck> TakeDueGhostChecks(DateTimeOffset now)
-    {
-        lock (_gate)
-        {
-            var due = new List<PendingGhostCheck>();
-
-            foreach (var guildState in _guilds.Values)
-            {
-                if (guildState.PendingGhostChecks.Count == 0)
-                {
-                    continue;
-                }
-
-                for (var i = guildState.PendingGhostChecks.Count - 1; i >= 0; i--)
-                {
-                    var check = guildState.PendingGhostChecks[i];
-                    if (check.Deadline > now)
-                    {
-                        continue;
-                    }
-
-                    guildState.PendingGhostChecks.RemoveAt(i);
-                    MarkDirty();
-
-                    // 二次确认观察期内无未删除的实质补发
-                    var recovered = guildState.MessagesByThread.TryGetValue(check.ThreadId, out var threadMsgs)
-                                    && threadMsgs.Any(m =>
-                                        m.AuthorId == check.AuthorId
-                                        && m.DeletedAt is null
-                                        && m.CreatedAt > check.DeletedAt
-                                        && m.CreatedAt <= check.Deadline
-                                        && !m.IsEffectiveLowInfo);
-
-                    if (!recovered)
-                    {
-                        due.Add(check.Clone());
-                    }
-                }
-            }
-
-            return due;
-        }
-    }
-
-    /// <summary>记录一条已确认的幽灵顶帖事件。</summary>
-    public void AddConfirmedGhostBump(ConfirmedGhostBump confirmed)
-    {
-        lock (_gate)
-        {
-            var guildState = GetOrCreateGuildLocked(confirmed.GuildId);
-            if (guildState.ConfirmedGhostBumps.Any(x => x.MessageId == confirmed.MessageId))
-            {
-                return;
-            }
-
-            guildState.ConfirmedGhostBumps.Add(confirmed);
-            MarkDirty();
-        }
-    }
-
-    /// <summary>获取某用户指定时间窗内的已确认幽灵顶帖列表（可选截止时间用于历史切片回放）。</summary>
-    public IReadOnlyList<ConfirmedGhostBump> GetRecentGhostBumps(
-        ulong guildId,
-        ulong authorId,
-        DateTimeOffset since,
-        DateTimeOffset? until = null)
-    {
-        lock (_gate)
-        {
-            if (!_guilds.TryGetValue(guildId, out var guildState))
-            {
-                return [];
-            }
-
-            return guildState.ConfirmedGhostBumps
-                .Where(g => g.AuthorId == authorId
-                            && g.DeletedAt >= since
-                            && (until is null || g.ConfirmedAt <= until.Value))
-                .OrderBy(g => g.DeletedAt)
-                .Select(g => g.Clone())
-                .ToList();
         }
     }
 
@@ -484,9 +360,6 @@ public sealed class ForumMessageCache : IAsyncDisposable
                         guildState.Threads.Remove(threadId);
                     }
                 }
-
-                guildState.ConfirmedGhostBumps.RemoveAll(g => g.DeletedAt < cutoff);
-                guildState.PendingGhostChecks.RemoveAll(p => p.Deadline < cutoff);
             }
 
             if (removedCount > 0)
@@ -538,7 +411,6 @@ public sealed class ForumMessageCache : IAsyncDisposable
     {
         var doc = _store.Read();
         var loadedMessages = 0;
-        var loadedPendingGhosts = 0;
 
         lock (_gate)
         {
@@ -560,17 +432,6 @@ public sealed class ForumMessageCache : IAsyncDisposable
                         loadedMessages++;
                     }
                 }
-
-                foreach (var pending in bucket.PendingGhostChecks ?? [])
-                {
-                    state.PendingGhostChecks.Add(pending);
-                    loadedPendingGhosts++;
-                }
-
-                foreach (var confirmed in bucket.ConfirmedGhostBumps ?? [])
-                {
-                    state.ConfirmedGhostBumps.Add(confirmed);
-                }
             }
         }
 
@@ -580,8 +441,8 @@ public sealed class ForumMessageCache : IAsyncDisposable
         }
 
         _logger.Info(
-            "论坛消息滑窗缓存已加载: {GuildCount} 个服务器, {MessageCount} 条消息, {PendingGhosts} 个待观察幽灵顶帖",
-            _guilds.Count, loadedMessages, loadedPendingGhosts);
+            "论坛消息滑窗缓存已加载: {GuildCount} 个服务器, {MessageCount} 条消息",
+            _guilds.Count, loadedMessages);
     }
 
     private void MarkDirty()
@@ -624,8 +485,6 @@ public sealed class ForumMessageCache : IAsyncDisposable
                 .ThenBy(m => m.MessageId)
                 .Select(m => m.Clone())
                 .ToList(),
-            PendingGhostChecks = pair.Value.PendingGhostChecks.Select(p => p.Clone()).ToList(),
-            ConfirmedGhostBumps = pair.Value.ConfirmedGhostBumps.Select(g => g.Clone()).ToList(),
         }).ToList(),
     };
 
@@ -758,7 +617,5 @@ public sealed class ForumMessageCache : IAsyncDisposable
         public Dictionary<ulong, List<CachedForumMessage>> MessagesByThread { get; } = new();
         public Dictionary<ulong, List<CachedForumMessage>> MessagesByUser { get; } = new();
         public Dictionary<ulong, CachedForumMessage> MessagesById { get; } = new();
-        public List<PendingGhostCheck> PendingGhostChecks { get; } = [];
-        public List<ConfirmedGhostBump> ConfirmedGhostBumps { get; } = [];
     }
 }

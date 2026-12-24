@@ -52,6 +52,8 @@ public sealed record ToolMessageItem(
     ulong ThreadId,
     ulong ThreadOwnerId,
     string? ForumName,
+    int? ThreadAgeDays,
+    bool? IsNewThread,
     ulong AuthorId,
     string RoleTag,
     string CreatedAtUtc,
@@ -126,7 +128,6 @@ public sealed record GetUserRecentMessagesResult(
     int WindowHours,
     int TotalMessages,
     int DistinctThreads,
-    int ConfirmedGhostBumps24h,
     bool StatsTruncated,
     ToolActivitySummary ActivitySummary,
     IReadOnlyList<ToolOwnerConcentrationItem> OwnerBreakdown,
@@ -139,10 +140,13 @@ public sealed record GetThreadMetaResult(
     bool Found,
     ulong ThreadId,
     ulong ForumChannelId,
+    ulong CategoryId,
     string? ForumName,
     string? Title,
     ulong OwnerId,
-    string? CreatedAtUtc);
+    string? CreatedAtUtc,
+    int ThreadAgeDays,
+    bool IsNewThread);
 
 public sealed record ToolViolationRecordItem(
     string RecordId,

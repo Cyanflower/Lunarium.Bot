@@ -30,10 +30,16 @@ public sealed record ResolvedPunishmentPlan
 }
 
 /// <summary>
-/// 6 档处罚阶梯映射、自定义时长/帖子动作解析与多帖子目标解析。
+/// 8 档处罚阶梯映射、自定义时长/帖子动作解析与多帖子目标解析。
 /// </summary>
 public static class PunishmentTierTable
 {
+    /// <summary>处罚阶梯最高档位（第 8 档及以上按第 8 档处理）。</summary>
+    public const int MaxTier = 8;
+
+    /// <summary>仅发送温和提醒并记账（不禁言、不归档、不公示）的最高档位（第 1~3 档）。</summary>
+    public const int ReminderOnlyMaxTier = 3;
+
     /// <summary>Discord 原生 Timeout 最大上限（28 天）。</summary>
     public const int MaxDiscordTimeoutMinutes = 28 * 24 * 60;
 
@@ -50,18 +56,20 @@ public static class PunishmentTierTable
         @"(?<value>\d+)(?<unit>[mhdw])",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    /// <summary>根据档位（超出 6 按第 6 档）返回规则文档默认规格。</summary>
+    /// <summary>根据档位（超出 8 按第 8 档）返回新试行规范默认规格。</summary>
     public static TierSpec GetSpec(int tier)
     {
-        var clamped = Math.Clamp(tier, 1, 6);
+        var clamped = Math.Clamp(tier, 1, MaxTier);
         return clamped switch
         {
-            1 => new TierSpec(1, null, ThreadEnforcementAction.PriorityArchive, 6 * 60, false, "下次违规将禁言 1 小时", false),
-            2 => new TierSpec(2, 1 * 60, ThreadEnforcementAction.PriorityArchive, 12 * 60, true, "下次违规将禁言 6 小时", false),
-            3 => new TierSpec(3, 6 * 60, ThreadEnforcementAction.PriorityArchive, 24 * 60, true, "下次违规将禁言 12 小时", false),
-            4 => new TierSpec(4, 12 * 60, ThreadEnforcementAction.PriorityArchive, 48 * 60, true, "下次违规将禁言 18 小时", false),
-            5 => new TierSpec(5, 18 * 60, ThreadEnforcementAction.ThreadLock, 24 * 60, true, "下次违规将禁言 24 小时并人工复核", false),
-            _ => new TierSpec(6, 24 * 60, ThreadEnforcementAction.ThreadLock, 72 * 60, true, "再次违规将视情况累加时长或封禁", true),
+            1 => new TierSpec(1, null, ThreadEnforcementAction.None, null, false, "第 1/3 次温和提醒；连续满 3 次提醒后再犯将禁言 1 小时", false),
+            2 => new TierSpec(2, null, ThreadEnforcementAction.None, null, false, "第 2/3 次温和提醒；再有 1 次提醒后再犯将禁言 1 小时", false),
+            3 => new TierSpec(3, null, ThreadEnforcementAction.None, null, false, "第 3/3 次温和提醒；下次违规将禁言 1 小时并进入处罚公示", false),
+            4 => new TierSpec(4, 1 * 60, ThreadEnforcementAction.PriorityArchive, 12 * 60, true, "下次违规将禁言 6 小时", false),
+            5 => new TierSpec(5, 6 * 60, ThreadEnforcementAction.PriorityArchive, 24 * 60, true, "下次违规将禁言 12 小时", false),
+            6 => new TierSpec(6, 12 * 60, ThreadEnforcementAction.PriorityArchive, 48 * 60, true, "下次违规将禁言 18 小时", false),
+            7 => new TierSpec(7, 18 * 60, ThreadEnforcementAction.ThreadLock, 24 * 60, true, "下次违规将禁言 24 小时并人工复核", false),
+            _ => new TierSpec(8, 24 * 60, ThreadEnforcementAction.ThreadLock, 72 * 60, true, "再次违规将视情况累加时长或封禁", true),
         };
     }
 
@@ -84,8 +92,8 @@ public static class PunishmentTierTable
         if (disableTimeout)
         {
             timeoutMinutes = null;
-            // 仅第 1 档本身为「提醒 + 记账」；第 2~6 档覆盖禁言为 0 时直接跳过禁言，不再误发第 1 档提醒 DM。
-            isReminderOnly = spec.Tier == 1;
+            // 仅本身为提醒档（第 1~3 档）时保持「提醒 + 记账」；第 4~8 档覆盖禁言为 0 时直接跳过禁言，不再误发提醒 DM。
+            isReminderOnly = spec.TimeoutMinutes is null;
             overrideNotes.Add(isReminderOnly ? "保持仅提醒/不禁言" : "禁言已覆盖跳过（不禁言）");
         }
         else if (customTimeoutMinutes is { } customTo)

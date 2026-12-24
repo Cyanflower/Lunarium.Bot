@@ -2,6 +2,7 @@ using System.Globalization;
 using Discord;
 using Discord.Interactions;
 using Lunarium.Bot.Framework.Interaction;
+using Lunarium.Bot.Moderation.Enforcement;
 using Lunarium.Bot.Moderation.Model;
 
 namespace Lunarium.Bot.Moderation.Component;
@@ -20,14 +21,14 @@ public static class ModerationModalBuilder
             .WithTitle($"自定义/跳级执行 {modCase}")
             .WithCustomId(customId)
             .AddTextInput(
-                label: "处罚档位（1~6，跳级直接填目标档位）",
+                label: $"处罚档位（1~{PunishmentTierTable.MaxTier}，跳级直接填目标档位）",
                 customId: "tier",
                 style: TextInputStyle.Short,
-                placeholder: "1 到 6 的整数",
+                placeholder: $"1 到 {PunishmentTierTable.MaxTier} 的整数",
                 minLength: 1,
                 maxLength: 1,
                 required: true,
-                value: Math.Clamp(recommendedTier, 1, 6).ToString(CultureInfo.InvariantCulture))
+                value: Math.Clamp(recommendedTier, 1, PunishmentTierTable.MaxTier).ToString(CultureInfo.InvariantCulture))
             .AddTextInput(
                 label: "自定义处罚原因（留空沿用规则与 AI 摘要）",
                 customId: "reason",

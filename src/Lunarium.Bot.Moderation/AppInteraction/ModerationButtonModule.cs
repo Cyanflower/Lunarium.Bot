@@ -145,9 +145,11 @@ public sealed class ModerationButtonModule : InteractionModuleBase<SocketInterac
         }
 
         if (!int.TryParse(modal.Tier?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var tier)
-            || tier is < 1 or > 6)
+            || tier is < 1 or > PunishmentTierTable.MaxTier)
         {
-            await FollowupAsync(components: MessagePrefab.AnyFail("处罚档位必须是 1 到 6 之间的整数", "### 输入无效"), ephemeral: true);
+            await FollowupAsync(
+                components: MessagePrefab.AnyFail($"处罚档位必须是 1 到 {PunishmentTierTable.MaxTier} 之间的整数", "### 输入无效"),
+                ephemeral: true);
             return;
         }
 

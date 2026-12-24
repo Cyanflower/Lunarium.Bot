@@ -32,18 +32,24 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
     internal const string FieldMinSubstantiveChars = "minChars";
     internal const string FieldBurstMergeMinutes = "burstMerge";
+    internal const string FieldOpReplyExempt = "opReplyExempt";
     internal const string FieldCleanResetDays = "cleanReset";
-    internal const string FieldNonOpRepeatWindow = "nonOpRepeatWin";
-    internal const string FieldNonOpRepeatCount = "nonOpRepeatCnt";
+
+    internal const string FieldNonOpFloodWindow = "nonOpFloodWin";
+    internal const string FieldNonOpFloodCount = "nonOpFloodCnt";
     internal const string FieldCrossThreadWindow = "crossWin";
     internal const string FieldCrossThreadCount = "crossCnt";
-    internal const string FieldOpBumpWindow = "opBumpWin";
-    internal const string FieldOpBumpCount = "opBumpCnt";
-    internal const string FieldOpReplyExempt = "opReplyExempt";
-    internal const string FieldGhostDeleteAge = "ghostDelAge";
-    internal const string FieldGhostFollowupWait = "ghostWait";
-    internal const string FieldGhostBumpWindow = "ghostWin";
-    internal const string FieldGhostBumpCount = "ghostCnt";
+
+    internal const string FieldNewThreadMaxAgeDays = "newMaxAge";
+    internal const string FieldNewThreadMaxPerHour = "newPerHour";
+    internal const string FieldNewThreadMaxPerDay = "newPerDay";
+    internal const string FieldOldImmediateCooldown = "oldImmCd";
+    internal const string FieldOldSoftCooldown = "oldSoftCd";
+
+    internal const string FieldRhythmAWindow = "rhythmAWin";
+    internal const string FieldRhythmAMax = "rhythmAMax";
+    internal const string FieldRhythmBWindow = "rhythmBWin";
+    internal const string FieldRhythmBMax = "rhythmBMax";
 
     private readonly ILogger _logger;
     private readonly ILogger _audit;
@@ -142,6 +148,13 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     await UpdatePanelAsync(component, session);
                     return;
 
+                case ModerationConfigEditorSession.ActionToggleAutoNotify:
+                    session.ToggleAutoNotify();
+                    track.Info("切换自动提醒草稿: AutoNotify={AutoNotify}, GuildId={GuildId}, UserId={UserId}, SessionId={SessionId}",
+                        session.Snapshot.AutoNotify, session.Context.GuildId, Context.User.Id, session.SessionId);
+                    await UpdatePanelAsync(component, session);
+                    return;
+
                 case ModerationConfigEditorSession.ActionEditRoles:
                     await RespondWithModalAsync(BuildRolesModal(customId, session.Snapshot));
                     return;
@@ -162,12 +175,12 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     await RespondWithModalAsync(BuildNonOpThresholdsModal(customId, session.Snapshot.Thresholds));
                     return;
 
-                case ModerationConfigEditorSession.ActionEditOpBump:
-                    await RespondWithModalAsync(BuildOpSelfBumpThresholdsModal(customId, session.Snapshot.Thresholds));
+                case ModerationConfigEditorSession.ActionEditOpSingle:
+                    await RespondWithModalAsync(BuildOpSingleThresholdsModal(customId, session.Snapshot.Thresholds));
                     return;
 
-                case ModerationConfigEditorSession.ActionEditGhost:
-                    await RespondWithModalAsync(BuildGhostBumpThresholdsModal(customId, session.Snapshot.Thresholds));
+                case ModerationConfigEditorSession.ActionEditOpRhythm:
+                    await RespondWithModalAsync(BuildOpRhythmThresholdsModal(customId, session.Snapshot.Thresholds));
                     return;
 
                 case ModerationConfigEditorSession.ActionResetDefaults:
@@ -319,14 +332,14 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
         var applied = session.BuildConfig();
         track.Info(
-            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode,
+            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode, applied.AutoNotify,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
 
         _audit.Info(
-            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, applied.Mode,
+            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, applied.Mode, applied.AutoNotify,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId);
 
@@ -447,67 +460,6 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     return false;
                 }
 
-                if (!TryParseInt(data, FieldCleanResetDays, out var cleanReset)
-                    || !ModerationThresholdLimits.IsValidCleanResetDays(cleanReset))
-                {
-                    error = $"无违规清零天数必须是 {ModerationThresholdLimits.CleanResetDaysMin}–{ModerationThresholdLimits.CleanResetDaysMax} 之间的整数（天）";
-                    return false;
-                }
-
-                session.SetBaseThresholds(minChars, burstMerge, cleanReset);
-                return true;
-            }
-
-            case ModerationConfigEditorSession.ActionEditNonOp:
-            {
-                if (!TryParseInt(data, FieldNonOpRepeatWindow, out var repeatWin)
-                    || !ModerationThresholdLimits.IsValidNonOpRepeatWindowMinutes(repeatWin))
-                {
-                    error = $"同贴重复窗口必须是 {ModerationThresholdLimits.NonOpRepeatWindowMinutesMin}–{ModerationThresholdLimits.NonOpRepeatWindowMinutesMax} 之间的整数（分钟）";
-                    return false;
-                }
-
-                if (!TryParseInt(data, FieldNonOpRepeatCount, out var repeatCnt)
-                    || !ModerationThresholdLimits.IsValidNonOpRepeatMinCount(repeatCnt))
-                {
-                    error = $"同贴重复触发条数必须是 {ModerationThresholdLimits.NonOpRepeatMinCountMin}–{ModerationThresholdLimits.NonOpRepeatMinCountMax} 之间的整数";
-                    return false;
-                }
-
-                if (!TryParseInt(data, FieldCrossThreadWindow, out var crossWin)
-                    || !ModerationThresholdLimits.IsValidCrossThreadWindowMinutes(crossWin))
-                {
-                    error = $"跨贴扫楼窗口必须是 {ModerationThresholdLimits.CrossThreadWindowMinutesMin}–{ModerationThresholdLimits.CrossThreadWindowMinutesMax} 之间的整数（分钟）";
-                    return false;
-                }
-
-                if (!TryParseInt(data, FieldCrossThreadCount, out var crossCnt)
-                    || !ModerationThresholdLimits.IsValidCrossThreadMinThreads(crossCnt))
-                {
-                    error = $"跨贴扫楼触发帖数必须是 {ModerationThresholdLimits.CrossThreadMinThreadsMin}–{ModerationThresholdLimits.CrossThreadMinThreadsMax} 之间的整数";
-                    return false;
-                }
-
-                session.SetNonOpThresholds(repeatWin, repeatCnt, crossWin, crossCnt);
-                return true;
-            }
-
-            case ModerationConfigEditorSession.ActionEditOpBump:
-            {
-                if (!TryParseInt(data, FieldOpBumpWindow, out var opWin)
-                    || !ModerationThresholdLimits.IsValidOpSelfBumpWindowHours(opWin))
-                {
-                    error = $"OP 自顶统计窗口必须是 {ModerationThresholdLimits.OpSelfBumpWindowHoursMin}–{ModerationThresholdLimits.OpSelfBumpWindowHoursMax} 之间的整数（小时）";
-                    return false;
-                }
-
-                if (!TryParseInt(data, FieldOpBumpCount, out var opCnt)
-                    || !ModerationThresholdLimits.IsValidOpSelfBumpMinCount(opCnt))
-                {
-                    error = $"OP 自顶触发次数必须是 {ModerationThresholdLimits.OpSelfBumpMinCountMin}–{ModerationThresholdLimits.OpSelfBumpMinCountMax} 之间的整数";
-                    return false;
-                }
-
                 if (!TryParseInt(data, FieldOpReplyExempt, out var opExempt)
                     || !ModerationThresholdLimits.IsValidOpOtherReplyExemptMinutes(opExempt))
                 {
@@ -515,41 +467,147 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     return false;
                 }
 
-                session.SetOpSelfBumpThresholds(opWin, opCnt, opExempt);
+                if (!TryParseInt(data, FieldCleanResetDays, out var cleanReset)
+                    || !ModerationThresholdLimits.IsValidCleanResetDays(cleanReset))
+                {
+                    error = $"无违规清零天数必须是 {ModerationThresholdLimits.CleanResetDaysMin}–{ModerationThresholdLimits.CleanResetDaysMax} 之间的整数（天）";
+                    return false;
+                }
+
+                session.SetBaseThresholds(minChars, burstMerge, opExempt, cleanReset);
                 return true;
             }
 
-            case ModerationConfigEditorSession.ActionEditGhost:
+            case ModerationConfigEditorSession.ActionEditNonOp:
             {
-                if (!TryParseInt(data, FieldGhostDeleteAge, out var delAge)
-                    || !ModerationThresholdLimits.IsValidGhostDeleteMaxAgeMinutes(delAge))
+                if (!TryParseInt(data, FieldNonOpFloodWindow, out var floodWin)
+                    || !ModerationThresholdLimits.IsValidNonOpFloodWindowHours(floodWin))
                 {
-                    error = $"删帖判定最大存活时间必须是 {ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMin}–{ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMax} 之间的整数（分钟）";
+                    error = $"单帖刷楼窗口必须是 {ModerationThresholdLimits.NonOpFloodWindowHoursMin}–{ModerationThresholdLimits.NonOpFloodWindowHoursMax} 之间的整数（小时）";
                     return false;
                 }
 
-                if (!TryParseInt(data, FieldGhostFollowupWait, out var waitMin)
-                    || !ModerationThresholdLimits.IsValidGhostFollowupWaitMinutes(waitMin))
+                if (!TryParseInt(data, FieldNonOpFloodCount, out var floodCnt)
+                    || !ModerationThresholdLimits.IsValidNonOpFloodMinCount(floodCnt))
                 {
-                    error = $"删后补发等待时间必须是 {ModerationThresholdLimits.GhostFollowupWaitMinutesMin}–{ModerationThresholdLimits.GhostFollowupWaitMinutesMax} 之间的整数（分钟）";
+                    error = $"单帖刷楼触发条数必须是 {ModerationThresholdLimits.NonOpFloodMinCountMin}–{ModerationThresholdLimits.NonOpFloodMinCountMax} 之间的整数";
                     return false;
                 }
 
-                if (!TryParseInt(data, FieldGhostBumpWindow, out var ghostWin)
-                    || !ModerationThresholdLimits.IsValidGhostBumpWindowHours(ghostWin))
+                if (!TryParseInt(data, FieldCrossThreadWindow, out var crossWin)
+                    || !ModerationThresholdLimits.IsValidCrossThreadWindowMinutes(crossWin))
                 {
-                    error = $"幽灵顶帖统计窗口必须是 {ModerationThresholdLimits.GhostBumpWindowHoursMin}–{ModerationThresholdLimits.GhostBumpWindowHoursMax} 之间的整数（小时）";
+                    error = $"跨贴扫版窗口必须是 {ModerationThresholdLimits.CrossThreadWindowMinutesMin}–{ModerationThresholdLimits.CrossThreadWindowMinutesMax} 之间的整数（分钟）";
                     return false;
                 }
 
-                if (!TryParseInt(data, FieldGhostBumpCount, out var ghostCnt)
-                    || !ModerationThresholdLimits.IsValidGhostBumpMinCount(ghostCnt))
+                if (!TryParseInt(data, FieldCrossThreadCount, out var crossCnt)
+                    || !ModerationThresholdLimits.IsValidCrossThreadMinThreads(crossCnt))
                 {
-                    error = $"幽灵顶帖触发次数必须是 {ModerationThresholdLimits.GhostBumpMinCountMin}–{ModerationThresholdLimits.GhostBumpMinCountMax} 之间的整数";
+                    error = $"跨贴扫版触发帖数必须是 {ModerationThresholdLimits.CrossThreadMinThreadsMin}–{ModerationThresholdLimits.CrossThreadMinThreadsMax} 之间的整数";
                     return false;
                 }
 
-                session.SetGhostBumpThresholds(delAge, waitMin, ghostWin, ghostCnt);
+                session.SetNonOpThresholds(floodWin, floodCnt, crossWin, crossCnt);
+                return true;
+            }
+
+            case ModerationConfigEditorSession.ActionEditOpSingle:
+            {
+                if (!TryParseInt(data, FieldNewThreadMaxAgeDays, out var maxAgeDays)
+                    || !ModerationThresholdLimits.IsValidNewThreadMaxAgeDays(maxAgeDays))
+                {
+                    error = $"新帖保护天数必须是 {ModerationThresholdLimits.NewThreadMaxAgeDaysMin}–{ModerationThresholdLimits.NewThreadMaxAgeDaysMax} 之间的整数（天）";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldNewThreadMaxPerHour, out var perHour)
+                    || !ModerationThresholdLimits.IsValidNewThreadMaxPerHour(perHour))
+                {
+                    error = $"新帖每小时上限必须是 {ModerationThresholdLimits.NewThreadMaxPerHourMin}–{ModerationThresholdLimits.NewThreadMaxPerHourMax} 之间的整数";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldNewThreadMaxPerDay, out var perDay)
+                    || !ModerationThresholdLimits.IsValidNewThreadMaxPerDay(perDay))
+                {
+                    error = $"新帖单日上限必须是 {ModerationThresholdLimits.NewThreadMaxPerDayMin}–{ModerationThresholdLimits.NewThreadMaxPerDayMax} 之间的整数";
+                    return false;
+                }
+
+                if (perHour > perDay)
+                {
+                    error = $"新帖每小时上限（{perHour}）不能大于单日上限（{perDay}）";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldOldImmediateCooldown, out var immCd)
+                    || !ModerationThresholdLimits.IsValidOldThreadImmediateCooldownMinutes(immCd))
+                {
+                    error = $"老帖立即触发间隔必须是 {ModerationThresholdLimits.OldThreadImmediateCooldownMinutesMin}–{ModerationThresholdLimits.OldThreadImmediateCooldownMinutesMax} 之间的整数（分钟）";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldOldSoftCooldown, out var softCd)
+                    || !ModerationThresholdLimits.IsValidOldThreadSoftCooldownMinutes(softCd))
+                {
+                    error = $"老帖容差冷却必须是 {ModerationThresholdLimits.OldThreadSoftCooldownMinutesMin}–{ModerationThresholdLimits.OldThreadSoftCooldownMinutesMax} 之间的整数（分钟）";
+                    return false;
+                }
+
+                if (immCd > softCd)
+                {
+                    error = $"老帖立即触发间隔（{immCd}m）不能大于老帖容差冷却（{softCd}m）";
+                    return false;
+                }
+
+                session.SetOpSingleThresholds(maxAgeDays, perHour, perDay, immCd, softCd);
+                return true;
+            }
+
+            case ModerationConfigEditorSession.ActionEditOpRhythm:
+            {
+                if (!TryParseInt(data, FieldRhythmAWindow, out var winA)
+                    || !ModerationThresholdLimits.IsValidOldMultiRhythmAWindowMinutes(winA))
+                {
+                    error = $"节奏 A 滑窗必须是 {ModerationThresholdLimits.OldMultiRhythmAWindowMinutesMin}–{ModerationThresholdLimits.OldMultiRhythmAWindowMinutesMax} 之间的整数（分钟）";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldRhythmAMax, out var maxA)
+                    || !ModerationThresholdLimits.IsValidOldMultiRhythmAMaxBumps(maxA))
+                {
+                    error = $"节奏 A 上限必须是 {ModerationThresholdLimits.OldMultiRhythmAMaxBumpsMin}–{ModerationThresholdLimits.OldMultiRhythmAMaxBumpsMax} 之间的整数";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldRhythmBWindow, out var winB)
+                    || !ModerationThresholdLimits.IsValidOldMultiRhythmBWindowMinutes(winB))
+                {
+                    error = $"节奏 B 滑窗必须是 {ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMin}–{ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMax} 之间的整数（分钟）";
+                    return false;
+                }
+
+                if (!TryParseInt(data, FieldRhythmBMax, out var maxB)
+                    || !ModerationThresholdLimits.IsValidOldMultiRhythmBMaxBumps(maxB))
+                {
+                    error = $"节奏 B 上限必须是 {ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMin}–{ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMax} 之间的整数";
+                    return false;
+                }
+
+                if (winA >= winB)
+                {
+                    error = $"节奏 A 滑窗（{winA}m）必须小于节奏 B 滑窗（{winB}m）";
+                    return false;
+                }
+
+                if (maxA >= maxB)
+                {
+                    error = $"节奏 A 上限（{maxA}）必须小于节奏 B 上限（{maxB}）";
+                    return false;
+                }
+
+                session.SetOpRhythmThresholds(winA, maxA, winB, maxB);
                 return true;
             }
 
@@ -632,7 +690,7 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 type: ComponentType.ChannelSelect,
                 channelTypes: [ChannelType.Text, ChannelType.News],
                 defaultValues: ToChannelDefault(config.PublicityChannelId),
-                description: "第 2 档及以上处罚公示发到这里；留空即关闭（0）")
+                description: "第 4 档及以上处罚公示发到这里；留空即关闭（0）")
             .AddSelectMenu(
                 label: "/风控 命令频道收窄（可选）",
                 customId: FieldChannelStaffCmd,
@@ -668,6 +726,15 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 value: thresholds.BurstMergeMinutes.ToString(CultureInfo.InvariantCulture),
                 description: $"{ModerationThresholdLimits.BurstMergeMinutesMin}–{ModerationThresholdLimits.BurstMergeMinutesMax}（默认 2），同贴连发合并计字")
             .AddTextInput(
+                label: "他人回复豁免窗口（分钟）",
+                customId: FieldOpReplyExempt,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 4,
+                required: true,
+                value: thresholds.OpOtherReplyExemptMinutes.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OpOtherReplyExemptMinutesMin}–{ModerationThresholdLimits.OpOtherReplyExemptMinutesMax}（默认 10），0 表示不豁免")
+            .AddTextInput(
                 label: "无违规清零天数",
                 customId: FieldCleanResetDays,
                 style: TextInputStyle.Short,
@@ -683,25 +750,25 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
             .WithTitle("编辑非 OP 规则阈值")
             .WithCustomId(customId.ToString())
             .AddTextInput(
-                label: "同贴重复窗口（分钟）",
-                customId: FieldNonOpRepeatWindow,
-                style: TextInputStyle.Short,
-                minLength: 1,
-                maxLength: 4,
-                required: true,
-                value: thresholds.NonOpRepeatWindowMinutes.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.NonOpRepeatWindowMinutesMin}–{ModerationThresholdLimits.NonOpRepeatWindowMinutesMax}（默认 60）")
-            .AddTextInput(
-                label: "同贴重复触发条数",
-                customId: FieldNonOpRepeatCount,
+                label: "单帖刷楼窗口（小时）",
+                customId: FieldNonOpFloodWindow,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 2,
                 required: true,
-                value: thresholds.NonOpRepeatMinCount.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.NonOpRepeatMinCountMin}–{ModerationThresholdLimits.NonOpRepeatMinCountMax}（默认 3）")
+                value: thresholds.NonOpFloodWindowHours.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NonOpFloodWindowHoursMin}–{ModerationThresholdLimits.NonOpFloodWindowHoursMax}（默认 24）")
             .AddTextInput(
-                label: "跨贴扫楼窗口（分钟）",
+                label: "单帖刷楼触发条数",
+                customId: FieldNonOpFloodCount,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 2,
+                required: true,
+                value: thresholds.NonOpFloodMinCount.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NonOpFloodMinCountMin}–{ModerationThresholdLimits.NonOpFloodMinCountMax}（默认 4，即超过 3 条）")
+            .AddTextInput(
+                label: "跨贴扫版窗口（分钟）",
                 customId: FieldCrossThreadWindow,
                 style: TextInputStyle.Short,
                 minLength: 1,
@@ -710,89 +777,107 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 value: thresholds.CrossThreadWindowMinutes.ToString(CultureInfo.InvariantCulture),
                 description: $"{ModerationThresholdLimits.CrossThreadWindowMinutesMin}–{ModerationThresholdLimits.CrossThreadWindowMinutesMax}（默认 10）")
             .AddTextInput(
-                label: "跨贴扫楼触发帖数",
+                label: "跨贴扫版触发帖数",
                 customId: FieldCrossThreadCount,
-                style: TextInputStyle.Short,
-                minLength: 1,
-                maxLength: 2,
-                required: true,
-                value: thresholds.CrossThreadMinThreads.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.CrossThreadMinThreadsMin}–{ModerationThresholdLimits.CrossThreadMinThreadsMax}（默认 4）")
-            .Build();
-
-    internal static Modal BuildOpSelfBumpThresholdsModal(CustomId customId, RuleThresholds thresholds) =>
-        new ModalBuilder()
-            .WithTitle("编辑 OP 自顶阈值")
-            .WithCustomId(customId.ToString())
-            .AddTextInput(
-                label: "OP 自顶统计窗口（小时）",
-                customId: FieldOpBumpWindow,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 3,
                 required: true,
-                value: thresholds.OpSelfBumpWindowHours.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.OpSelfBumpWindowHoursMin}–{ModerationThresholdLimits.OpSelfBumpWindowHoursMax}（默认 24）")
+                value: thresholds.CrossThreadMinThreads.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.CrossThreadMinThreadsMin}–{ModerationThresholdLimits.CrossThreadMinThreadsMax}（默认 16，即超过 15 贴）")
+            .Build();
+
+    internal static Modal BuildOpSingleThresholdsModal(CustomId customId, RuleThresholds thresholds) =>
+        new ModalBuilder()
+            .WithTitle("编辑 OP 新帖与老帖单帖阈值")
+            .WithCustomId(customId.ToString())
             .AddTextInput(
-                label: "OP 自顶触发次数",
-                customId: FieldOpBumpCount,
+                label: "新帖保护天数",
+                customId: FieldNewThreadMaxAgeDays,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 3,
+                required: true,
+                value: thresholds.NewThreadMaxAgeDays.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NewThreadMaxAgeDaysMin}–{ModerationThresholdLimits.NewThreadMaxAgeDaysMax}（默认 30）")
+            .AddTextInput(
+                label: "新帖每小时上限",
+                customId: FieldNewThreadMaxPerHour,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 2,
                 required: true,
-                value: thresholds.OpSelfBumpMinCount.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.OpSelfBumpMinCountMin}–{ModerationThresholdLimits.OpSelfBumpMinCountMax}（默认 5）")
+                value: thresholds.NewThreadMaxPerHour.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NewThreadMaxPerHourMin}–{ModerationThresholdLimits.NewThreadMaxPerHourMax}（默认 2）")
             .AddTextInput(
-                label: "他人回复豁免窗口（分钟）",
-                customId: FieldOpReplyExempt,
+                label: "新帖单日上限",
+                customId: FieldNewThreadMaxPerDay,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 3,
+                required: true,
+                value: thresholds.NewThreadMaxPerDay.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.NewThreadMaxPerDayMin}–{ModerationThresholdLimits.NewThreadMaxPerDayMax}（默认 12）")
+            .AddTextInput(
+                label: "老帖立即触发间隔（分钟）",
+                customId: FieldOldImmediateCooldown,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 3,
+                required: true,
+                value: thresholds.OldThreadImmediateCooldownMinutes.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OldThreadImmediateCooldownMinutesMin}–{ModerationThresholdLimits.OldThreadImmediateCooldownMinutesMax}（默认 60）")
+            .AddTextInput(
+                label: "老帖容差冷却（分钟）",
+                customId: FieldOldSoftCooldown,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 4,
                 required: true,
-                value: thresholds.OpOtherReplyExemptMinutes.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.OpOtherReplyExemptMinutesMin}–{ModerationThresholdLimits.OpOtherReplyExemptMinutesMax}（默认 10），0 表示不豁免")
+                value: thresholds.OldThreadSoftCooldownMinutes.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OldThreadSoftCooldownMinutesMin}–{ModerationThresholdLimits.OldThreadSoftCooldownMinutesMax}（默认 110）")
             .Build();
 
-    internal static Modal BuildGhostBumpThresholdsModal(CustomId customId, RuleThresholds thresholds) =>
+    internal static Modal BuildOpRhythmThresholdsModal(CustomId customId, RuleThresholds thresholds) =>
         new ModalBuilder()
-            .WithTitle("编辑幽灵顶帖阈值")
+            .WithTitle("编辑老帖多作品 A/B 节奏")
             .WithCustomId(customId.ToString())
             .AddTextInput(
-                label: "删帖判定最大存活（分钟）",
-                customId: FieldGhostDeleteAge,
+                label: "节奏 A 滑窗（分钟）",
+                customId: FieldRhythmAWindow,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 3,
                 required: true,
-                value: thresholds.GhostDeleteMaxAgeMinutes.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMin}–{ModerationThresholdLimits.GhostDeleteMaxAgeMinutesMax}（默认 30）")
+                value: thresholds.OldMultiRhythmAWindowMinutes.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OldMultiRhythmAWindowMinutesMin}–{ModerationThresholdLimits.OldMultiRhythmAWindowMinutesMax}（默认 110）")
             .AddTextInput(
-                label: "删后补发等待时间（分钟）",
-                customId: FieldGhostFollowupWait,
+                label: "节奏 A 滑窗上限",
+                customId: FieldRhythmAMax,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 2,
                 required: true,
-                value: thresholds.GhostFollowupWaitMinutes.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.GhostFollowupWaitMinutesMin}–{ModerationThresholdLimits.GhostFollowupWaitMinutesMax}（默认 10）")
+                value: thresholds.OldMultiRhythmAMaxBumps.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OldMultiRhythmAMaxBumpsMin}–{ModerationThresholdLimits.OldMultiRhythmAMaxBumpsMax}（默认 5）")
             .AddTextInput(
-                label: "幽灵顶帖统计窗口（小时）",
-                customId: FieldGhostBumpWindow,
+                label: "节奏 B 滑窗（分钟）",
+                customId: FieldRhythmBWindow,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 4,
+                required: true,
+                value: thresholds.OldMultiRhythmBWindowMinutes.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMin}–{ModerationThresholdLimits.OldMultiRhythmBWindowMinutesMax}（默认 345）")
+            .AddTextInput(
+                label: "节奏 B 滑窗上限",
+                customId: FieldRhythmBMax,
                 style: TextInputStyle.Short,
                 minLength: 1,
                 maxLength: 3,
                 required: true,
-                value: thresholds.GhostBumpWindowHours.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.GhostBumpWindowHoursMin}–{ModerationThresholdLimits.GhostBumpWindowHoursMax}（默认 24）")
-            .AddTextInput(
-                label: "幽灵顶帖触发次数",
-                customId: FieldGhostBumpCount,
-                style: TextInputStyle.Short,
-                minLength: 1,
-                maxLength: 2,
-                required: true,
-                value: thresholds.GhostBumpMinCount.ToString(CultureInfo.InvariantCulture),
-                description: $"{ModerationThresholdLimits.GhostBumpMinCountMin}–{ModerationThresholdLimits.GhostBumpMinCountMax}（默认 2）")
+                value: thresholds.OldMultiRhythmBMaxBumps.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMin}–{ModerationThresholdLimits.OldMultiRhythmBMaxBumpsMax}（默认 15）")
             .Build();
 
     private static SelectMenuDefaultValue[] ToRoleDefaults(IEnumerable<ulong> ids) =>

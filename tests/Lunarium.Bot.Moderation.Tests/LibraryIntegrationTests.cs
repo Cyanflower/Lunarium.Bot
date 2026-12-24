@@ -50,7 +50,7 @@ public sealed class LibraryIntegrationTests
                 GetContext(bot),
                 GetContext(bot.ForContext("Workflow.ModerationWorkflowService")),
                 GetContext(bot.ForContext("Detection.ForumMessageCache")),
-                GetContext(bot.ForContext("Detection.GhostBumpTracker")),
+                GetContext(bot.ForContext("Detection.MessageDeleteTracker")),
                 GetContext(bot.ForContext("Detection.DiscordAuditLogDeleteAuditor")),
                 GetContext(bot.ForContext("Triage.ModerationTriageService")),
                 GetContext(bot.ForContext("Enforcement.EnforcementExecutor")),
@@ -59,7 +59,6 @@ public sealed class LibraryIntegrationTests
                 GetContext(bot.ForContext("Enforcement.ViolationLedgerService")),
                 GetContext(bot.ForContext("Enforcement.DiscordEnforcementGateway")),
                 GetContext(bot.ForContext("Enforcement.LocalArchiveRpcClient")),
-                GetContext(bot.ForContext("Jobs.GhostBumpScanJob")),
                 GetContext(bot.ForContext("Jobs.CacheMaintenanceJob")),
                 GetContext(bot.ForContext("Jobs.ModerationCaseArchiveJob")),
             };
@@ -168,7 +167,7 @@ public sealed class LibraryIntegrationTests
     }
 
     [Fact]
-    public async Task SchedulerJobs_RegisterInPrivateContainerAndExecuteGhostScanAndCacheMaintenance()
+    public async Task SchedulerJobs_RegisterInPrivateContainerAndExecuteCacheMaintenance()
     {
         var dir = CreateTempDir();
         var rootLogger = CreateLogger();
@@ -212,8 +211,8 @@ public sealed class LibraryIntegrationTests
                 .AddSingleton(new ModerationCaseLocalData(logger, Path.Combine(dir, $"SchedCases-{Guid.NewGuid():N}")))
                 .AddSingleton<ForumMessageCache>()
                 .AddSingleton<RuleDetectionEngine>()
-                .AddSingleton<IGhostDeleteAuditor>(new SelfDeleteAuditor())
-                .AddSingleton<GhostBumpTracker>()
+                .AddSingleton<IMessageDeleteAuditor>(new SelfDeleteAuditor())
+                .AddSingleton<MessageDeleteTracker>()
                 .AddSingleton<ViolationLedgerService>()
                 .AddSingleton<ModerationCaseStore>()
                 .AddSingleton<IAiAgentRunner>(new UnavailableAgentRunner())
@@ -222,7 +221,6 @@ public sealed class LibraryIntegrationTests
                 .AddSingleton<ModerationTriageService>()
                 .AddSingleton<EnforcementExecutor>()
                 .AddSingleton<ModerationWorkflowService>()
-                .AddSingleton<GhostBumpScanJob>()
                 .AddSingleton<CacheMaintenanceJob>()
                 .AddSingleton<ModerationCaseArchiveJob>()
                 .AddSingleton<LunariumScheduler>(provider =>
@@ -231,24 +229,21 @@ public sealed class LibraryIntegrationTests
             await using var provider = services.BuildServiceProvider();
             var scheduler = provider.GetRequiredService<LunariumScheduler>();
             var cache = provider.GetRequiredService<ForumMessageCache>();
-            var ghostJob = provider.GetRequiredService<GhostBumpScanJob>();
             var maintenanceJob = provider.GetRequiredService<CacheMaintenanceJob>();
-            var archiveJob = provider.GetRequiredService<ModerationCaseArchiveJob>();
 
             // 1. 注册并启动 LunariumScheduler，核对定时任务信息
             var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
             scheduler
-                .ScheduleInterval<GhostBumpScanJob>(intervalMinutes: 1, name: "幽灵顶帖巡检", timeZone: tz)
                 .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: tz)
                 .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 30, name: "历史单据归档", timeZone: tz);
             scheduler.Start();
 
             var jobsInfo = scheduler.GetAllJobsInfo();
-            Assert.Contains("幽灵顶帖巡检", jobsInfo);
+            Assert.DoesNotContain("幽灵顶帖巡检", jobsInfo);
             Assert.Contains("消息缓存维护", jobsInfo);
             Assert.Contains("历史单据归档", jobsInfo);
 
-            // 2. 注入一条超过 25h 的过期消息 + 两条已到期的幽灵顶帖候选，验证两个 Job 执行逻辑
+            // 2. 注入一条超过 25h 的过期消息，验证 CacheMaintenanceJob 执行清理逻辑
             var now = DateTimeOffset.UtcNow;
             var meta = new CachedThreadMeta
             {
@@ -274,34 +269,6 @@ public sealed class LibraryIntegrationTests
                 VisibleCharCount = 9,
                 IsLowInformation = false,
             }, meta, new RuleThresholds());
-
-            cache.AddPendingGhostCheck(new PendingGhostCheck
-            {
-                GuildId = GuildId,
-                ForumChannelId = ForumId,
-                ThreadId = 7701,
-                MessageId = 77002,
-                AuthorId = 88,
-                AuthorDisplayName = "OpUser",
-                CreatedAt = now.AddMinutes(-20),
-                DeletedAt = now.AddMinutes(-19),
-                Deadline = now.AddMinutes(-9),
-            });
-            cache.AddPendingGhostCheck(new PendingGhostCheck
-            {
-                GuildId = GuildId,
-                ForumChannelId = ForumId,
-                ThreadId = 7701,
-                MessageId = 77003,
-                AuthorId = 88,
-                AuthorDisplayName = "OpUser",
-                CreatedAt = now.AddMinutes(-15),
-                DeletedAt = now.AddMinutes(-14),
-                Deadline = now.AddMinutes(-4),
-            });
-
-            ghostJob.Execute();
-            Assert.Equal(2, cache.GetRecentGhostBumps(GuildId, 88, now.AddHours(-24)).Count);
 
             await maintenanceJob.ExecuteAsync();
             Assert.Null(cache.GetMessage(GuildId, 77001));
@@ -361,7 +328,7 @@ public sealed class LibraryIntegrationTests
         }
     }
 
-    private sealed class SelfDeleteAuditor : IGhostDeleteAuditor
+    private sealed class SelfDeleteAuditor : IMessageDeleteAuditor
     {
         public Task<DeleteActorKind> ResolveDeleteActorAsync(
             ulong guildId, ulong threadId, ulong authorId, DateTimeOffset deletedAt, CancellationToken cancellationToken) =>

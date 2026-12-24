@@ -145,7 +145,7 @@ public static class ModerationCardBuilder
             - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}
             - 来源: {(modCase.Source == ModerationCaseSource.ManualCommand ? "管理手动处罚" : "自动检测 + 审单")}
             {(modCase.Execution is { } exec ? $"- 生效档位: 第 {exec.AppliedTier} 档（账本 {(exec.LedgerRecordId is { } rid ? ViolationRecord.FormatId(rid) : "未记账")}）" : string.Empty)}
-            {(modCase.Execution is { AutoExecuted: true } autoExec ? $"- 执行方式: ⚡ 系统自动执行第 {autoExec.AppliedTier} 档（首次违规 + AI High 置信度）" : string.Empty)}
+            {(modCase.Execution is { AutoExecuted: true } autoExec ? $"- 执行方式: ⚡ 系统自动提醒第 {autoExec.AppliedTier} 档（前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + AI High 置信度）" : string.Empty)}
             {(lastLog is not null ? $"- 最新操作: {FormatActor(lastLog.ActorId)} · {lastLog.Action}（{Flatten(lastLog.Detail, 120)}）" : string.Empty)}
             """);
             container.WithSeparator();
@@ -245,13 +245,13 @@ public static class ModerationCardBuilder
         }).Build();
     }
 
-    /// <summary>发往用户的第 1 档 DM 提醒卡（以系统名义发送，不暴露任何管理员信息）。</summary>
+    /// <summary>发往用户的温和提醒 DM 卡（第 1~3 档，以系统名义发送，不暴露任何管理员信息）。</summary>
     public static MessageComponent BuildDmReminderCard(DmReminderPayload payload)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"你在论坛中的近期发言触发了社区秩序规则：**{payload.PrimaryRule.DescribeForPublicity()}**。");
         sb.AppendLine($"- 说明: {Flatten(payload.Reason, 240)}");
-        sb.AppendLine("- 本次处理: **提醒 + 记入违规记录**（第 1 档）");
+        sb.AppendLine($"- 本次处理: **温和提醒 + 记入违规记录**（第 {payload.AppliedTier} / {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒）");
 
         if (!string.IsNullOrWhiteSpace(payload.ThreadPenaltySummary))
         {
@@ -348,7 +348,7 @@ public static class ModerationCardBuilder
                 var caseTag = r.CaseId is { } cid ? $" ({ModerationCase.FormatId(cid)})" : string.Empty;
                 var timeoutTag = r.TimeoutMinutes is { } m
                     ? $"禁言{PunishmentTierTable.FormatMinutes(m)}"
-                    : (r.EffectiveTier == 1 ? "仅提醒" : "未禁言");
+                    : (r.EffectiveTier <= PunishmentTierTable.ReminderOnlyMaxTier ? "仅提醒" : "未禁言");
                 var threadTag = string.IsNullOrWhiteSpace(r.ThreadActionsSummary) ? string.Empty : $" + {r.ThreadActionsSummary}";
                 sb.AppendLine(
                     $"- `{ViolationRecord.FormatId(r.RecordId)}`{caseTag} <t:{r.ExecutedAt.ToUnixTimeSeconds()}:d> | 第{r.EffectiveTier}档 ({timeoutTag}{threadTag}) | {Flatten(r.Reason, 60)}{revokedTag}");
@@ -383,9 +383,14 @@ public static class ModerationCardBuilder
         sb.AppendLine($"- 触发规则: {FormatRules(modCase.TriggeredRules)}");
         sb.AppendLine($"- 涉事帖子（{modCase.InvolvedThreadIds.Count}）: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}");
 
+        if (modCase.TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected))
+        {
+            sb.AppendLine("- 🚨 **疑似脚本顶帖（强制人工复核，可点击「自定义 / 跳级」直接跳级判罚）**");
+        }
+
         if (modCase.Execution is { AutoExecuted: true } autoExec)
         {
-            sb.AppendLine($"- 执行方式: ⚡ **系统自动执行第 {autoExec.AppliedTier} 档**（首次违规 + AI High 置信度）");
+            sb.AppendLine($"- 执行方式: ⚡ **系统自动提醒（第 {autoExec.AppliedTier} 档）**（前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + AI High 置信度）");
             if (autoExec.LedgerRecordId is { } autoRecordId)
             {
                 sb.AppendLine($"- 复核提示: 如判定有误，可使用 `/风控 撤销 {ViolationRecord.FormatId(autoRecordId)}` 回滚账本记录");
@@ -396,7 +401,7 @@ public static class ModerationCardBuilder
         {
             var spec = PunishmentTierTable.GetSpec(recommendedTier);
             var userAction = spec.TimeoutMinutes is { } mins ? $"禁言 {PunishmentTierTable.FormatMinutes(mins)}" : "DM 提醒 + 记账";
-            var opExtra = modCase.IsOpViolation
+            var opExtra = modCase.IsOpViolation && spec.OpThreadAction != ThreadEnforcementAction.None
                 ? $" + 涉事帖 {PunishmentTierTable.FormatThreadAction(spec.OpThreadAction)} {PunishmentTierTable.FormatDurationOrPermanent(spec.OpThreadDurationMinutes)}"
                 : string.Empty;
 
@@ -462,7 +467,7 @@ public static class ModerationCardBuilder
     {
         var sb = new StringBuilder();
         sb.AppendLine(exec.AutoExecuted
-            ? $"### ⚡ 自动执行详情（第 {exec.AppliedTier} 档）"
+            ? $"### ⚡ 自动提醒详情（第 {exec.AppliedTier} 档）"
             : $"### ⚖️ 执行详情（第 {exec.AppliedTier} 档）");
         sb.AppendLine($"- 原因: {Flatten(exec.EffectiveReason, 200)}");
 
@@ -478,9 +483,9 @@ public static class ModerationCardBuilder
             sb.AppendLine("- ⚠️ **DM 提醒发送失败**（未发送公开回退提醒，仅记账留痕）");
         }
 
-        if (exec.AppliedTier >= 6)
+        if (exec.AppliedTier >= PunishmentTierTable.MaxTier)
         {
-            sb.AppendLine("- 🚨 **第 6 档人工复核提醒**：请管理组评估是否取消发帖权限、累加时长或封禁");
+            sb.AppendLine($"- 🚨 **第 {PunishmentTierTable.MaxTier} 档人工复核提醒**：请管理组评估是否取消发帖权限、累加时长或封禁");
         }
 
         if (exec.ThreadSteps.Count > 0)

@@ -110,7 +110,7 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         }
     }
 
-    /// <summary>查找指定时间之后可合并同事件后续触发的单据（已执行/部分失败/管理员误报忽略）。</summary>
+    /// <summary>查找指定时间之后可合并同事件后续触发的单据（锚定首次结案/创建时间，防止合并刷新无限续期）。</summary>
     public IReadOnlyList<ModerationCase> FindRecentMergeableCases(ulong guildId, ulong userId, DateTimeOffset since)
     {
         lock (_gate)
@@ -121,7 +121,7 @@ public sealed class ModerationCaseStore : IAsyncDisposable
                             && c.Status is ModerationCaseStatus.Executed
                                 or ModerationCaseStatus.PartialFailed
                                 or ModerationCaseStatus.DismissedByStaff
-                            && c.LastUpdatedAt >= since)
+                            && (c.ClosedAt ?? c.CreatedAt) >= since)
                 .OrderByDescending(c => c.CaseId)
                 .Select(c => c.Clone())
                 .ToList();

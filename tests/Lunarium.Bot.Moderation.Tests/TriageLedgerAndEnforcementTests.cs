@@ -146,19 +146,41 @@ public sealed class TriageLedgerAndEnforcementTests
     }
 
     [Fact]
-    public void PunishmentTierTable_CoversAll6Tiers_Clamping_Overrides_AndErrorPaths()
+    public void PunishmentTierTable_CoversAll8Tiers_Clamping_Overrides_AndErrorPaths()
     {
-        // 全 6 档默认值 + 越界钳位
+        // 全 8 档默认值 + 越界钳位
         Assert.Equal(1, PunishmentTierTable.GetSpec(0).Tier);
         Assert.Null(PunishmentTierTable.GetSpec(1).TimeoutMinutes);
-        Assert.Equal(60, PunishmentTierTable.GetSpec(2).TimeoutMinutes);
-        Assert.Equal(360, PunishmentTierTable.GetSpec(3).TimeoutMinutes);
-        Assert.Equal(720, PunishmentTierTable.GetSpec(4).TimeoutMinutes);
-        Assert.Equal(1080, PunishmentTierTable.GetSpec(5).TimeoutMinutes);
-        Assert.Equal(ThreadEnforcementAction.ThreadLock, PunishmentTierTable.GetSpec(5).OpThreadAction);
-        Assert.Equal(6, PunishmentTierTable.GetSpec(99).Tier);
-        Assert.True(PunishmentTierTable.GetSpec(6).RequiresManualPermissionReview);
-        Assert.Equal(72 * 60, PunishmentTierTable.GetSpec(6).OpThreadDurationMinutes);
+        Assert.Null(PunishmentTierTable.GetSpec(2).TimeoutMinutes);
+        Assert.Null(PunishmentTierTable.GetSpec(3).TimeoutMinutes);
+        Assert.Equal(ThreadEnforcementAction.None, PunishmentTierTable.GetSpec(3).OpThreadAction);
+        Assert.False(PunishmentTierTable.GetSpec(3).ShouldPublicize);
+
+        Assert.Equal(60, PunishmentTierTable.GetSpec(4).TimeoutMinutes);
+        Assert.Equal(12 * 60, PunishmentTierTable.GetSpec(4).OpThreadDurationMinutes);
+        Assert.True(PunishmentTierTable.GetSpec(4).ShouldPublicize);
+
+        Assert.Equal(360, PunishmentTierTable.GetSpec(5).TimeoutMinutes);
+        Assert.Equal(24 * 60, PunishmentTierTable.GetSpec(5).OpThreadDurationMinutes);
+
+        Assert.Equal(720, PunishmentTierTable.GetSpec(6).TimeoutMinutes);
+        Assert.Equal(48 * 60, PunishmentTierTable.GetSpec(6).OpThreadDurationMinutes);
+
+        Assert.Equal(1080, PunishmentTierTable.GetSpec(7).TimeoutMinutes);
+        Assert.Equal(ThreadEnforcementAction.ThreadLock, PunishmentTierTable.GetSpec(7).OpThreadAction);
+        Assert.Equal(24 * 60, PunishmentTierTable.GetSpec(7).OpThreadDurationMinutes);
+
+        Assert.Equal(8, PunishmentTierTable.GetSpec(99).Tier);
+        Assert.Equal(1440, PunishmentTierTable.GetSpec(8).TimeoutMinutes);
+        Assert.True(PunishmentTierTable.GetSpec(8).RequiresManualPermissionReview);
+        Assert.Equal(72 * 60, PunishmentTierTable.GetSpec(8).OpThreadDurationMinutes);
+
+        // disableTimeout 在提醒档（1~3）保持提醒，在处罚档（4~8）跳过且不误发提醒 DM
+        var reminderPlan = PunishmentTierTable.ResolvePlan(2, applyOpThreadPenalty: true, disableTimeout: true);
+        Assert.True(reminderPlan.IsReminderOnly);
+        var highSkipPlan = PunishmentTierTable.ResolvePlan(4, applyOpThreadPenalty: true, disableTimeout: true);
+        Assert.False(highSkipPlan.IsReminderOnly);
+        Assert.Null(highSkipPlan.TimeoutMinutes);
 
         // 自定义覆盖：组合时长 1d12h、永久锁帖、不处理、禁用禁言
         Assert.True(PunishmentTierTable.TryParseCustomThreadOverride("优先归档 1d12h", out var a1, out var m1, out var p1, out _));
@@ -279,6 +301,7 @@ public sealed class TriageLedgerAndEnforcementTests
                 var metaTool = req.Tools.Single(t => t.Name == "get_thread_meta");
                 var metaJson = await metaTool.ExecuteAsync(JsonDocument.Parse("""{"thread_id":500}""").RootElement, ct);
                 Assert.Contains("OP自己的帖", metaJson);
+                Assert.Contains("\"IsNewThread\":true", metaJson);
                 var missingMetaJson = await metaTool.ExecuteAsync(JsonDocument.Parse("""{"thread_id":77777}""").RootElement, ct);
                 Assert.Contains("\"Found\":false", missingMetaJson);
 
@@ -879,7 +902,7 @@ public sealed class TriageLedgerAndEnforcementTests
                 createdCase.CaseId,
                 new CaseExecutionInput
                 {
-                    Tier = 5,
+                    Tier = 7,
                     ApplyOpThreadPenalty = true,
                     EffectiveReason = "24h 恶意自顶",
                     PublicityChannelId = 88888,
@@ -944,9 +967,9 @@ public sealed class TriageLedgerAndEnforcementTests
                 var c1 = await caseStore.CreateCaseAsync(id => MakePendingCase(id, userId: 101));
                 var r1 = await executor.ExecuteCaseAsync(c1.CaseId, new CaseExecutionInput
                 {
-                    Tier = 2,
+                    Tier = 4,
                     ApplyOpThreadPenalty = false,
-                    EffectiveReason = "跨贴扫楼",
+                    EffectiveReason = "跨贴扫版",
                     PublicityChannelId = 88888,
                 }, actorId: 9001, CancellationToken.None);
 
@@ -973,7 +996,7 @@ public sealed class TriageLedgerAndEnforcementTests
                 var slowGateway = new StubDiscordGateway { TimeoutDelay = TimeSpan.FromMilliseconds(120) };
                 var concurrentExecutor = new EnforcementExecutor(logger, caseStore, ledger, rpcStub, slowGateway);
                 var c2 = await caseStore.CreateCaseAsync(id => MakePendingCase(id, userId: 202));
-                var input2 = new CaseExecutionInput { Tier = 2, ApplyOpThreadPenalty = false, EffectiveReason = "并发测" };
+                var input2 = new CaseExecutionInput { Tier = 4, ApplyOpThreadPenalty = false, EffectiveReason = "并发测" };
 
                 var tA = concurrentExecutor.ExecuteCaseAsync(c2.CaseId, input2, actorId: 9001, CancellationToken.None);
                 var tB = concurrentExecutor.ExecuteCaseAsync(c2.CaseId, input2, actorId: 9002, CancellationToken.None);
@@ -1089,9 +1112,9 @@ public sealed class TriageLedgerAndEnforcementTests
                 created.CaseId,
                 new CaseExecutionInput
                 {
-                    Tier = 3,
+                    Tier = 5,
                     ApplyOpThreadPenalty = true,
-                    EffectiveReason = "24h 幽灵顶帖",
+                    EffectiveReason = "老帖超频自顶",
                     PublicityChannelId = 88888,
                 },
                 actorId: 9001,
@@ -1164,7 +1187,7 @@ public sealed class TriageLedgerAndEnforcementTests
             var dm = Assert.Single(gateway.DmPayloads);
             Assert.DoesNotContain("嫌疑人", dm.Reason);
             Assert.DoesNotContain("10:33:56", dm.Reason);
-            Assert.Contains("多个不同帖子", dm.Reason);
+            Assert.Contains("大量不同帖子", dm.Reason);
             Assert.Contains("连续发送多条重复内容", dm.Reason);
             var rec1 = Assert.Single(ledger.GetUserStatus(GuildId, 501, 7, DateTimeOffset.UtcNow).ActiveRecords);
             Assert.Contains("嫌疑人", rec1.Reason);
@@ -1183,10 +1206,10 @@ public sealed class TriageLedgerAndEnforcementTests
                 c2.CaseId,
                 new CaseExecutionInput
                 {
-                    Tier = 5,
+                    Tier = 7,
                     ApplyOpThreadPenalty = true,
-                    EffectiveReason = "手动第 5 档仅锁帖",
-                    DmNoticeReason = "手动第 5 档仅锁帖",
+                    EffectiveReason = "手动第 7 档仅锁帖",
+                    DmNoticeReason = "手动第 7 档仅锁帖",
                     DisableTimeout = true,
                     PublicityChannelId = 88888,
                 },

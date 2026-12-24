@@ -375,24 +375,6 @@ public sealed class TriageLiveEvalTests(ITestOutputHelper output)
                         state.Messages[message.MessageId] = message;
                     }
                 }
-
-                foreach (var check in guild.PendingGhostChecks ?? [])
-                {
-                    if (!state.PendingChecks.TryGetValue(check.MessageId, out var existing)
-                        || check.Deadline > existing.Deadline)
-                    {
-                        state.PendingChecks[check.MessageId] = check;
-                    }
-                }
-
-                foreach (var ghost in guild.ConfirmedGhostBumps ?? [])
-                {
-                    if (!state.ConfirmedGhosts.TryGetValue(ghost.MessageId, out var existing)
-                        || ghost.ConfirmedAt > existing.ConfirmedAt)
-                    {
-                        state.ConfirmedGhosts[ghost.MessageId] = ghost;
-                    }
-                }
             }
         }
 
@@ -405,8 +387,6 @@ public sealed class TriageLiveEvalTests(ITestOutputHelper output)
                     GuildId = state.GuildId,
                     Threads = state.Threads.Values.OrderBy(t => t.ThreadId).ToList(),
                     Messages = state.Messages.Values.OrderBy(m => m.CreatedAt).ThenBy(m => m.MessageId).ToList(),
-                    PendingGhostChecks = state.PendingChecks.Values.OrderBy(c => c.Deadline).ToList(),
-                    ConfirmedGhostBumps = state.ConfirmedGhosts.Values.OrderBy(g => g.DeletedAt).ToList(),
                 })
                 .ToList(),
         };
@@ -456,7 +436,7 @@ public sealed class TriageLiveEvalTests(ITestOutputHelper output)
         }
 
         var firstRule = c.TriggeredRules.FirstOrDefault();
-        var isOpInitial = firstRule is ModerationRuleKind.OpHighFreqSelfBump or ModerationRuleKind.OpGhostBump;
+        var isOpInitial = firstRule.IsOpRule();
         var lastEv = initialEvidences.OrderBy(e => e.CreatedAt).Last();
 
         return new DetectionTrigger
@@ -536,8 +516,6 @@ public sealed class TriageLiveEvalTests(ITestOutputHelper output)
         public ulong GuildId { get; } = guildId;
         public Dictionary<ulong, CachedThreadMeta> Threads { get; } = [];
         public Dictionary<ulong, CachedForumMessage> Messages { get; } = [];
-        public Dictionary<ulong, PendingGhostCheck> PendingChecks { get; } = [];
-        public Dictionary<ulong, ConfirmedGhostBump> ConfirmedGhosts { get; } = [];
     }
 
 }
