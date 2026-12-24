@@ -130,15 +130,17 @@ internal sealed class DeepSeekResponsesTransport
         _ => "none",
     };
 
-    public static TextFormat ToWire(AiOutputFormat format) =>
-        format.Kind == AiOutputFormatKind.JsonSchema
-            ? new TextFormat
-            {
-                Type = "json_schema",
-                Name = format.SchemaName,
-                Schema = format.Schema,
-            }
-            : new TextFormat { Type = "text" };
+    public static TextFormat ToWire(AiOutputFormat format) => format.Kind switch
+    {
+        AiOutputFormatKind.JsonSchema => new TextFormat
+        {
+            Type = "json_schema",
+            Name = format.SchemaName,
+            Schema = format.Schema,
+        },
+        AiOutputFormatKind.JsonObject => new TextFormat { Type = "json_object" },
+        _ => new TextFormat { Type = "text" },
+    };
 
     public static string ExtractText(ResponsesResponse response)
     {

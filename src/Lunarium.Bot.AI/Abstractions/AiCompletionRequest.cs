@@ -27,6 +27,9 @@ public enum AiOutputFormatKind
 
     /// <summary>按 JSON Schema 约束的结构化输出。</summary>
     JsonSchema,
+
+    /// <summary>通用 JSON 对象输出（不嵌入具体 Schema 到前缀，便于多阶段共享 KV 缓存）。</summary>
+    JsonObject,
 }
 
 /// <summary>期望的输出格式。</summary>
@@ -38,6 +41,9 @@ public sealed record AiOutputFormat
 
     /// <summary>纯文本输出。</summary>
     public static AiOutputFormat Text { get; } = new() { Kind = AiOutputFormatKind.Text };
+
+    /// <summary>通用 JSON 对象输出（对应 <c>json_object</c>）。</summary>
+    public static AiOutputFormat JsonObject { get; } = new() { Kind = AiOutputFormatKind.JsonObject };
 
     /// <summary>输出格式类型。</summary>
     public AiOutputFormatKind Kind { get; private init; }

@@ -241,6 +241,63 @@ public sealed class DeepSeekResponsesClientTests
     }
 
     [Fact]
+    public async Task JsonObjectCompletion_SendsJsonObjectFormat_ParsesStructured_AndRejectsInvalidJson()
+    {
+        string? capturedBody = null;
+        var returnValid = true;
+        var handler = new CaptureHandler((_, body) =>
+        {
+            capturedBody = body;
+            var text = returnValid ? """{"Decision":"Escalate","Reason":"规则超限"}""" : "not json at all";
+            return OkJson($$"""
+                {
+                  "id": "resp_obj",
+                  "model": "deepseek-flash",
+                  "status": "completed",
+                  "output": [
+                    {
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [
+                        { "type": "output_text", "text": {{JsonSerializer.Serialize(text)}} }
+                      ]
+                    }
+                  ],
+                  "usage": { "input_tokens": 18, "output_tokens": 9 }
+                }
+                """);
+        });
+
+        await using var provider = BuildProvider(handler);
+        var client = provider.GetRequiredService<IAiClient>();
+
+        var completion = await client.CompleteAsync(new AiCompletionRequest
+        {
+            Instructions = "output json",
+            Input = "check",
+            Output = AiOutputFormat.JsonObject,
+        });
+
+        using var reqDoc = JsonDocument.Parse(capturedBody!);
+        var fmt = reqDoc.RootElement.GetProperty("text").GetProperty("format");
+        Assert.Equal("json_object", fmt.GetProperty("type").GetString());
+        Assert.False(fmt.TryGetProperty("name", out _));
+        Assert.False(fmt.TryGetProperty("schema", out _));
+
+        Assert.NotNull(completion.Structured);
+        Assert.Equal("Escalate", completion.Structured.Value.GetProperty("Decision").GetString());
+
+        returnValid = false;
+        await Assert.ThrowsAsync<AiResponseFormatException>(() =>
+            client.CompleteAsync(new AiCompletionRequest
+            {
+                Instructions = "output json",
+                Input = "check",
+                Output = AiOutputFormat.JsonObject,
+            }));
+    }
+
+    [Fact]
     public async Task LocalValidation_RejectsInvalidInputs_WithoutSendingHttp()
     {
         var httpCalls = 0;

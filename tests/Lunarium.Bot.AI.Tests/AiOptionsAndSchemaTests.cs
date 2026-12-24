@@ -33,6 +33,11 @@ public sealed class AiOptionsAndSchemaTests
         var valid = AiOutputFormat.JsonSchema("Valid_Name-01", dummySchema);
         Assert.Equal(AiOutputFormatKind.JsonSchema, valid.Kind);
         Assert.Equal("Valid_Name-01", valid.SchemaName);
+
+        var jsonObject = AiOutputFormat.JsonObject;
+        Assert.Equal(AiOutputFormatKind.JsonObject, jsonObject.Kind);
+        Assert.Null(jsonObject.SchemaName);
+        Assert.Null(jsonObject.Schema);
     }
 
     [Fact]

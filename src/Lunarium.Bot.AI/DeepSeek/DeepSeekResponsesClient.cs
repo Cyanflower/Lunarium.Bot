@@ -84,7 +84,7 @@ internal sealed class DeepSeekResponsesClient : IAiClient
         var finishReason = DeepSeekResponsesTransport.ResolveFinishReason(parsed);
 
         JsonElement? structured = null;
-        if (request.Output.Kind == AiOutputFormatKind.JsonSchema)
+        if (request.Output.Kind is AiOutputFormatKind.JsonSchema or AiOutputFormatKind.JsonObject)
         {
             structured = DeepSeekResponsesTransport.ParseStructured(text, finishReason);
         }

@@ -43,7 +43,7 @@ public sealed record AiCompletion
     /// <summary>模型的文本输出。结构化模式下即 JSON 原文。</summary>
     public required string Text { get; init; }
 
-    /// <summary>结构化模式（<see cref="AiOutputFormatKind.JsonSchema" />）下已解析的 JSON；否则为 <c>null</c>。</summary>
+    /// <summary>结构化模式（<see cref="AiOutputFormatKind.JsonSchema" /> 或 <see cref="AiOutputFormatKind.JsonObject" />）下已解析的 JSON；否则为 <c>null</c>。</summary>
     public JsonElement? Structured { get; init; }
 
     /// <summary>token 用量。</summary>
