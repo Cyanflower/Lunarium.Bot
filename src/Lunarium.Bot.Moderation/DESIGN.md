@@ -291,7 +291,7 @@ public sealed class RuleThresholds : IValidatableObject
   - `UserTimeline`（`Dictionary<ulong, List<CachedForumMessage>>`）：每用户最近 24h 跨帖发言记录。
 - `OwnerId` 获取：优先取 `SocketThreadChannel.OwnerId`；若为 0 则走 `RateLimitedExecutor` + `DiscordRetryPolicy` 调一次 REST 补齐并缓存到 `ThreadMeta`。
 - 维护与落盘：
-  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（30s 防抖）在缓存标脏时自动将近 24h 窗口落盘到 `DocumentStore<MessageWindowDocument>`（按日均 ~2,500 条算，单文件约 1~2 MB），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 24h 频率/冷却计数、删消息记录以及 AI 可查上下文；
+  - 通过 `Lunarium.Common.Debounce.DirtyDebouncer`（3 分钟防抖）在缓存标脏时自动将近 24h 窗口流式原子写入 `DocumentStore/ModerationMessageWindow.json`（避免 5 MB 级滑窗文档经 `DocumentStore` JSON 往返深拷贝产生 LOH 抖动与双份内存驻留），并在优雅停机时强制 `FlushAsync`，保证 Bot 重启不丢失 24h 频率/冷却计数、删消息记录以及 AI 可查上下文；
   - 已删除消息**继续保留**在 24h 滑窗内参与频率/冷却/刷楼与脚本统计（取消旧版“幽灵顶帖”独立规则，避免误伤整理版面删旧顶帖的作者）；
   - 后台周期任务托管于私有容器的 `Lunarium.Scheduler`：`CacheMaintenanceJob`（每 10 分钟清理超过 24h 外加 1h 冗余的历史记录）与 `ModerationCaseArchiveJob`（每 30 分钟归档超过 7 天的终态单据）。
 
@@ -556,7 +556,7 @@ src/
     │   └── ModerationJsonContext.cs
     ├── Detection/
     │   ├── MessageAnalyzer.cs              # 低信息量、纯 GIF/附件/转发、StrictKey、2 分钟 burst 合并
-    │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DirtyDebouncer / DocumentStore 持久化
+    │   ├── ForumMessageCache.cs            # 24h 双索引滑窗缓存 + DirtyDebouncer 流式原子落盘
     │   ├── ScriptPatternDetector.cs        # 确定性脚本节律检测（规则引擎与 AI 工具共用）
     │   ├── MessageDeleteTracker.cs         # 保留删消息记录 + ≤10s 低信息量短删 AuditLog 与秒删脚本侦测
     │   └── RuleDetectionEngine.cs          # 6 条规则 + 全员独立脚本规则
@@ -596,7 +596,7 @@ src/
 - 全项目禁止 `.ConfigureAwait(false)`；
 - 日志异常始终作为第一个参数且必须带定位键（`GuildId` / `CaseId` / `UserId` / `ThreadId`）；
 - 所有 Discord REST 调用一律走 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig`；
-- `DocumentStore<T>` 持久化（消息滑窗/违规账本）遵守「锁内构文档 + `Set`、锁外 `FlushAsync`」；单据仓库使用每单据独立文件 + 临时文件原子改名；
+- `DocumentStore<T>` 持久化（违规账本/脚本档案）遵守「锁内构文档 + `Set`、锁外 `FlushAsync`」；消息滑窗缓存（`ForumMessageCache`）改用锁内构快照 + 锁外流式原子写入 `DocumentStore/ModerationMessageWindow.json`（3 分钟防抖），避免 5 MB 级文档经 `DocumentStore` 往返深拷贝触发 LOH 抖动与双份内存驻留；单据仓库使用每单据独立文件 + 临时文件原子改名；
 - 所有组件/模态交互均标注 `ignoreGroupNames: true` 并做 `RuleEngine` 二次鉴权；
 - `appsettings.json` 不入库，仅维护 `appsettings.template.json`；
 - 优雅停机顺序：停止接收 Gateway 事件 → 排空 Triage / Enforcement 在途任务 → 刷新持久化（CaseStore / Ledger / MessageCache / GhostTracker）→ 停止 Discord 客户端 → 释放私有 DI 容器。

@@ -1,8 +1,8 @@
+using System.Text.Json;
 using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Debounce;
-using Lunarium.Common.Storage;
 using Lunarium.Logging;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -12,40 +12,50 @@ namespace Lunarium.Bot.Moderation.Detection;
 /// 24 小时论坛消息双索引滑动缓存 + 幽灵顶帖观察状态管理。
 /// <para>
 /// 供规则检测引擎与 AI 预审只读工具共享，保证零额外 Discord REST 消耗；
-/// 通过 <see cref="DirtyDebouncer"/> 按脏标记防抖周期落盘，并在优雅停机时强制刷新 <see cref="DocumentStore{T}"/>，
-/// 重启不丢失近 24h 上下文与待观察幽灵顶帖。
+/// 通过 <see cref="DirtyDebouncer"/> 按脏标记防抖周期流式原子落盘，并在优雅停机时强制刷新，
+/// 重启不丢失近 24h 上下文与删消息记录。
 /// </para>
 /// </summary>
 public sealed class ForumMessageCache : IAsyncDisposable
 {
+    internal const string DefaultDirectoryName = "DocumentStore";
+    internal const string DefaultFileName = "ModerationMessageWindow.json";
+    internal static readonly TimeSpan DefaultPersistInterval = TimeSpan.FromMinutes(3);
+
+    private const int FileBufferSize = 64 * 1024;
     private static readonly TimeSpan RetentionWindow = TimeSpan.FromHours(25);
-    private static readonly TimeSpan DefaultPersistInterval = TimeSpan.FromSeconds(30);
 
     private readonly ILogger _logger;
-    private readonly DocumentStore<MessageWindowDocument> _store;
+    private readonly string _filePath;
     private readonly IModerationHealthReporter _healthReporter;
     private readonly DirtyDebouncer _persistDebouncer;
+    private readonly SemaphoreSlim _persistGate = new(1, 1);
     private readonly object _gate = new();
     private readonly Dictionary<ulong, GuildCacheState> _guilds = new();
     private int _disposed;
 
+    internal string FilePath => _filePath;
+
     [ActivatorUtilitiesConstructor]
     public ForumMessageCache(
         ILogger logger,
-        DocumentStore<MessageWindowDocument> store)
-        : this(logger, store, DefaultPersistInterval, pruneOnLoad: true, healthReporter: null)
+        string? storageDirectory = null)
+        : this(logger, storageDirectory, DefaultFileName, DefaultPersistInterval, pruneOnLoad: true, healthReporter: null)
     {
     }
 
     internal ForumMessageCache(
         ILogger logger,
-        DocumentStore<MessageWindowDocument> store,
+        string? storageDirectory,
+        string fileName,
         TimeSpan persistInterval,
         bool pruneOnLoad = true,
         IModerationHealthReporter? healthReporter = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+
         _logger = logger.ForContext("Detection.ForumMessageCache");
-        _store = store;
+        _filePath = ResolveFilePath(storageDirectory, fileName);
         _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
         _persistDebouncer = Debouncer.CreateDirty(
             PersistSnapshotAsync,
@@ -64,7 +74,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
                 },
             });
 
-        LoadFromStore(pruneOnLoad);
+        LoadFromDisk(pruneOnLoad);
     }
 
     /// <summary>
@@ -424,32 +434,78 @@ public sealed class ForumMessageCache : IAsyncDisposable
         finally
         {
             await _persistDebouncer.DisposeAsync();
+            _persistGate.Dispose();
         }
     }
 
-    private void LoadFromStore(bool pruneOnLoad)
+    private static string ResolveFilePath(string? storageDirectory, string fileName) =>
+        string.IsNullOrWhiteSpace(storageDirectory)
+            ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, DefaultDirectoryName, fileName))
+            : Path.GetFullPath(Path.Combine(storageDirectory, fileName));
+
+    private void LoadFromDisk(bool pruneOnLoad)
     {
-        var doc = _store.Read();
+        MessageWindowDocument? doc = null;
+
+        if (File.Exists(_filePath) && new FileInfo(_filePath).Length > 0)
+        {
+            try
+            {
+                using var stream = new FileStream(
+                    _filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    FileBufferSize,
+                    useAsync: false);
+                doc = JsonSerializer.Deserialize(stream, ModerationJsonContext.Relaxed.MessageWindowDocument);
+            }
+            catch (JsonException ex)
+            {
+                var archivePath = TryArchiveCorruptFile(_filePath);
+                _logger.Error(ex, "论坛消息滑窗缓存文件损坏，已归档重建: Path={Path}, Archive={Archive}", _filePath, archivePath ?? "(none)");
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Warning,
+                    "论坛消息滑窗缓存文件损坏已重建",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "message-cache-store");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.Error(ex, "读取论坛消息滑窗缓存文件失败，将从空缓存启动: Path={Path}", _filePath);
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Warning,
+                    "读取论坛消息滑窗缓存文件失败",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "message-cache-store");
+            }
+        }
+
         var loadedMessages = 0;
 
-        lock (_gate)
+        if (doc is not null)
         {
-            foreach (var bucket in doc.Guilds ?? [])
+            lock (_gate)
             {
-                var state = GetOrCreateGuildLocked(bucket.GuildId);
-
-                foreach (var meta in bucket.Threads ?? [])
+                foreach (var bucket in doc.Guilds ?? [])
                 {
-                    state.Threads[meta.ThreadId] = meta;
-                }
+                    var state = GetOrCreateGuildLocked(bucket.GuildId);
 
-                foreach (var msg in (bucket.Messages ?? []).OrderBy(m => m.CreatedAt).ThenBy(m => m.MessageId))
-                {
-                    if (state.MessagesById.TryAdd(msg.MessageId, msg))
+                    foreach (var meta in bucket.Threads ?? [])
                     {
-                        GetOrCreateThreadMessagesLocked(state, msg.ThreadId).Add(msg);
-                        GetOrCreateUserMessagesLocked(state, msg.AuthorId).Add(msg);
-                        loadedMessages++;
+                        state.Threads[meta.ThreadId] = meta;
+                    }
+
+                    foreach (var msg in (bucket.Messages ?? []).OrderBy(m => m.CreatedAt).ThenBy(m => m.MessageId))
+                    {
+                        if (state.MessagesById.TryAdd(msg.MessageId, msg))
+                        {
+                            GetOrCreateThreadMessagesLocked(state, msg.ThreadId).Add(msg);
+                            GetOrCreateUserMessagesLocked(state, msg.AuthorId).Add(msg);
+                            loadedMessages++;
+                        }
                     }
                 }
             }
@@ -482,35 +538,124 @@ public sealed class ForumMessageCache : IAsyncDisposable
         }
     }
 
-    private async Task PersistSnapshotAsync(CancellationToken _)
+    private async Task PersistSnapshotAsync(CancellationToken cancellationToken)
     {
-        MessageWindowDocument document;
-        lock (_gate)
+        await _persistGate.WaitAsync(cancellationToken);
+        try
         {
-            document = BuildDocumentLocked();
-        }
+            MessageWindowDocument document;
+            lock (_gate)
+            {
+                document = BuildDocumentLocked();
+            }
 
-        _store.Set(document);
-        await _store.FlushAsync();
-        _healthReporter.ResolveIncidentIfActive(
-            "Storage",
-            "message-cache-store",
-            "论坛消息滑窗缓存持久化已恢复正常");
+            var directory = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var tempPath = _filePath + ".tmp";
+            try
+            {
+                await using (var stream = new FileStream(
+                    tempPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    FileBufferSize,
+                    useAsync: true))
+                {
+                    await JsonSerializer.SerializeAsync(
+                        stream,
+                        document,
+                        ModerationJsonContext.Relaxed.MessageWindowDocument,
+                        cancellationToken);
+                    await stream.FlushAsync(cancellationToken);
+                }
+
+                File.Move(tempPath, _filePath, overwrite: true);
+            }
+            catch
+            {
+                TryDeleteFile(tempPath);
+                throw;
+            }
+
+            _healthReporter.ResolveIncidentIfActive(
+                "Storage",
+                "message-cache-store",
+                "论坛消息滑窗缓存持久化已恢复正常");
+        }
+        finally
+        {
+            _persistGate.Release();
+        }
     }
 
-    private MessageWindowDocument BuildDocumentLocked() => new()
+    private MessageWindowDocument BuildDocumentLocked()
     {
-        Guilds = _guilds.Select(pair => new MessageWindowGuildBucket
+        var guilds = new List<MessageWindowGuildBucket>(_guilds.Count);
+        foreach (var pair in _guilds)
         {
-            GuildId = pair.Key,
-            Threads = pair.Value.Threads.Values.Select(t => t.Clone()).ToList(),
-            Messages = pair.Value.MessagesById.Values
-                .OrderBy(m => m.CreatedAt)
-                .ThenBy(m => m.MessageId)
-                .Select(m => m.Clone())
-                .ToList(),
-        }).ToList(),
-    };
+            var threads = new List<CachedThreadMeta>(pair.Value.Threads.Count);
+            foreach (var meta in pair.Value.Threads.Values)
+            {
+                threads.Add(meta.Clone());
+            }
+
+            var messages = new List<CachedForumMessage>(pair.Value.MessagesById.Count);
+            foreach (var msg in pair.Value.MessagesById.Values)
+            {
+                messages.Add(msg.Clone());
+            }
+
+            messages.Sort(static (a, b) =>
+            {
+                var cmp = a.CreatedAt.CompareTo(b.CreatedAt);
+                return cmp != 0 ? cmp : a.MessageId.CompareTo(b.MessageId);
+            });
+
+            guilds.Add(new MessageWindowGuildBucket
+            {
+                GuildId = pair.Key,
+                Threads = threads,
+                Messages = messages,
+            });
+        }
+
+        return new MessageWindowDocument { Guilds = guilds };
+    }
+
+    private string? TryArchiveCorruptFile(string path)
+    {
+        try
+        {
+            var archivePath = $"{path}.corrupt-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+            File.Move(path, archivePath, overwrite: true);
+            return archivePath;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "归档损坏的论坛消息滑窗缓存文件失败: Path={Path}", path);
+            return null;
+        }
+    }
+
+    private void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.Warning(ex, "清理论坛消息滑窗缓存临时文件失败: Path={Path}", path);
+        }
+    }
 
     private GuildCacheState GetOrCreateGuildLocked(ulong guildId)
     {

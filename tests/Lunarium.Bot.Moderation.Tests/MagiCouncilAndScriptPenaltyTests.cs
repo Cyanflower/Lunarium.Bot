@@ -794,24 +794,22 @@ public sealed class MagiCouncilAndScriptPenaltyTests
         File.WriteAllText(cfgPath, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
         var configLoader = new ConfigLoader<ModerationConfig>(logger, cfgPath);
 
-        var msgStore = new DocumentStore<MessageWindowDocument>("MagiMsg", ModerationJsonContext.Relaxed.MessageWindowDocument, ex => logger.Error(ex, "msg"), true, dir);
         var ledgerStore = new DocumentStore<ViolationLedgerDocument>("MagiLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "ledger"), true, dir);
         var scriptStore = new DocumentStore<ScriptPenaltyDocument>("MagiScript", ModerationJsonContext.Relaxed.ScriptPenaltyDocument, ex => logger.Error(ex, "script"), true, dir);
 
-        var cache = new ForumMessageCache(logger, msgStore, TimeSpan.FromMinutes(30));
+        var cache = new ForumMessageCache(logger, dir, "MagiMsg.json", TimeSpan.FromMinutes(30));
         var ledger = new ViolationLedgerService(logger, ledgerStore);
         var scriptPenalties = new ScriptPenaltyService(logger, scriptStore);
         var caseStore = new ModerationCaseStore(logger, new ModerationCaseLocalData(logger, Path.Combine(dir, "cases")));
         var gateway = new RecordingGateway();
         await Task.CompletedTask;
-        return new TestEnv(dir, logger, configLoader, msgStore, ledgerStore, scriptStore, cache, ledger, scriptPenalties, caseStore, gateway, DateTimeOffset.UtcNow);
+        return new TestEnv(dir, logger, configLoader, ledgerStore, scriptStore, cache, ledger, scriptPenalties, caseStore, gateway, DateTimeOffset.UtcNow);
     }
 
     private sealed class TestEnv(
         string dir,
         ILogger logger,
         ConfigLoader<ModerationConfig> configLoader,
-        DocumentStore<MessageWindowDocument> msgStore,
         DocumentStore<ViolationLedgerDocument> ledgerStore,
         DocumentStore<ScriptPenaltyDocument> scriptStore,
         ForumMessageCache cache,
@@ -844,7 +842,6 @@ public sealed class MagiCouncilAndScriptPenaltyTests
             await cache.DisposeAsync();
             await ledger.DisposeAsync();
             await scriptPenalties.DisposeAsync();
-            await msgStore.DisposeAsync();
             await ledgerStore.DisposeAsync();
             await scriptStore.DisposeAsync();
             if (logger is IAsyncDisposable ad)

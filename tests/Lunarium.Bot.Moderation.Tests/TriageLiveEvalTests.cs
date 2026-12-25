@@ -112,11 +112,9 @@ public sealed class TriageLiveEvalTests(ITestOutputHelper output)
                 """);
 
             var configLoader = new ConfigLoader<ModerationConfig>(logger, cfgPath);
-            await using var msgStore = new DocumentStore<MessageWindowDocument>(
-                "EvalWindow", ModerationJsonContext.Relaxed.MessageWindowDocument, ex => logger.Error(ex, "err"), true, tempDir);
             await using var ledgerStore = new DocumentStore<ViolationLedgerDocument>(
                 "EvalLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "err"), true, tempDir);
-            await using var cache = new ForumMessageCache(logger, msgStore, TimeSpan.FromMinutes(30), pruneOnLoad: false);
+            await using var cache = new ForumMessageCache(logger, tempDir, "EvalWindow.json", TimeSpan.FromMinutes(30), pruneOnLoad: false);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
             var proxyUrl = ProxyUrl.FromEnvironment();

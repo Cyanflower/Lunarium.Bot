@@ -159,19 +159,13 @@ public sealed class MaintainAiKeyTests
             var configurator = provider.GetRequiredService<IAiKeyConfigurator>();
             var runner = provider.GetRequiredService<IAiAgentRunner>();
 
-            await using var msgStore = new DocumentStore<MessageWindowDocument>(
-                "KeyToggleMsg",
-                ModerationJsonContext.Relaxed.MessageWindowDocument,
-                _ => { },
-                true,
-                dir);
             await using var ledgerStore = new DocumentStore<ViolationLedgerDocument>(
                 "KeyToggleLedger",
                 ModerationJsonContext.Relaxed.ViolationLedgerDocument,
                 _ => { },
                 true,
                 dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(logger, dir, "KeyToggleMsg.json", ForumMessageCache.DefaultPersistInterval);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
             var triage = new ModerationTriageService(logger, configLoader, runner, cache, ledger);

@@ -104,9 +104,7 @@ public sealed class LibraryIntegrationTests
             var docName = $"DirtyDebounce-{Guid.NewGuid():N}";
             var now = DateTimeOffset.UtcNow;
 
-            await using (var store = new DocumentStore<MessageWindowDocument>(
-                docName, ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir))
-            await using (var cache = new ForumMessageCache(logger, store, TimeSpan.FromMilliseconds(50)))
+            await using (var cache = new ForumMessageCache(logger, dir, $"{docName}.json", TimeSpan.FromMilliseconds(50)))
             {
                 var meta = new CachedThreadMeta
                 {
@@ -133,16 +131,22 @@ public sealed class LibraryIntegrationTests
 
                 cache.RecordMessage(msg, meta, new RuleThresholds());
 
-                // 不手动调 SaveAndFlushAsync，等待 DirtyDebouncer 自动触发落盘
+                // 不手动调 SaveAndFlushAsync，等待 DirtyDebouncer 自动触发流式原子落盘
                 var persisted = false;
                 var deadline = DateTimeOffset.UtcNow.AddSeconds(3);
                 while (DateTimeOffset.UtcNow < deadline)
                 {
-                    var snapshot = store.Read();
-                    if (snapshot.Guilds.Any(g => g.GuildId == GuildId && g.Messages.Any(m => m.MessageId == 6001)))
+                    if (File.Exists(cache.FilePath))
                     {
-                        persisted = true;
-                        break;
+                        await using var stream = new FileStream(
+                            cache.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        var snapshot = await JsonSerializer.DeserializeAsync(
+                            stream, ModerationJsonContext.Relaxed.MessageWindowDocument);
+                        if (snapshot?.Guilds.Any(g => g.GuildId == GuildId && g.Messages.Any(m => m.MessageId == 6001)) == true)
+                        {
+                            persisted = true;
+                            break;
+                        }
                     }
 
                     await Task.Delay(25);
@@ -152,9 +156,7 @@ public sealed class LibraryIntegrationTests
             }
 
             // 重启重载验证磁盘快照可读
-            await using var reloadedStore = new DocumentStore<MessageWindowDocument>(
-                docName, ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir);
-            await using var reloadedCache = new ForumMessageCache(logger, reloadedStore, TimeSpan.FromSeconds(30));
+            await using var reloadedCache = new ForumMessageCache(logger, dir, $"{docName}.json", TimeSpan.FromSeconds(30));
             var reloaded = reloadedCache.GetMessage(GuildId, 6001);
             Assert.NotNull(reloaded);
             Assert.Equal("测试 DirtyDebouncer 自动落盘内容", reloaded.Content);
@@ -204,12 +206,11 @@ public sealed class LibraryIntegrationTests
             var services = new ServiceCollection()
                 .AddSingleton(logger)
                 .AddSingleton(new ConfigLoader<ModerationConfig>(logger, cfgPath))
-                .AddSingleton(new DocumentStore<MessageWindowDocument>(
-                    $"SchedMsg-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir))
                 .AddSingleton(new DocumentStore<ViolationLedgerDocument>(
                     $"SchedLedger-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.ViolationLedgerDocument, _ => { }, true, dir))
                 .AddSingleton(new ModerationCaseLocalData(logger, Path.Combine(dir, $"SchedCases-{Guid.NewGuid():N}")))
-                .AddSingleton<ForumMessageCache>()
+                .AddSingleton(sp => new ForumMessageCache(
+                    sp.GetRequiredService<ILogger>(), dir, $"SchedMsg-{Guid.NewGuid():N}.json", ForumMessageCache.DefaultPersistInterval))
                 .AddSingleton<RuleDetectionEngine>()
                 .AddSingleton<IMessageDeleteAuditor>(new SelfDeleteAuditor())
                 .AddSingleton<MessageDeleteTracker>()

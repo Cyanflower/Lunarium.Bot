@@ -367,11 +367,10 @@ public sealed class ModerationHealthIntegrationTests
 
             var reporter = new ModerationHealthReporter(healthMonitor);
             var configLoader = CreateConfigLoader(dir, aiEnabled: false);
-            await using var msgStore = new DocumentStore<MessageWindowDocument>(
-                $"LoopMsg-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir);
             await using var ledgerStore = new DocumentStore<ViolationLedgerDocument>(
                 $"LoopLedger-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.ViolationLedgerDocument, _ => { }, true, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore, TimeSpan.FromMinutes(10), pruneOnLoad: true, reporter);
+            await using var cache = new ForumMessageCache(
+                logger, dir, $"LoopMsg-{Guid.NewGuid():N}.json", TimeSpan.FromMinutes(10), pruneOnLoad: true, reporter);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore, reporter);
             var localData = new ModerationCaseLocalData(logger, Path.Combine(dir, "cases"), reporter);
             await using var caseStore = new ModerationCaseStore(logger, localData, reporter);
@@ -533,11 +532,10 @@ public sealed class ModerationHealthIntegrationTests
         try
         {
             var configLoader = CreateConfigLoader(dir, aiEnabled: true, triageMode: TriageMode.MagiCouncil);
-            await using var msgStore = new DocumentStore<MessageWindowDocument>(
-                $"AiMsg-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir);
             await using var ledgerStore = new DocumentStore<ViolationLedgerDocument>(
                 $"AiLedger-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.ViolationLedgerDocument, _ => { }, true, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(
+                logger, dir, $"AiMsg-{Guid.NewGuid():N}.json", ForumMessageCache.DefaultPersistInterval);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
             var trigger = SeedTrigger(cache);
 
@@ -707,11 +705,10 @@ public sealed class ModerationHealthIntegrationTests
             Assert.False(corruptIncident.Resolved);
 
             var configLoader = CreateConfigLoader(dir, aiEnabled: false);
-            await using var msgStore = new DocumentStore<MessageWindowDocument>(
-                $"WfMsg-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.MessageWindowDocument, _ => { }, true, dir);
             await using var ledgerStore = new DocumentStore<ViolationLedgerDocument>(
                 $"WfLedger-{Guid.NewGuid():N}", ModerationJsonContext.Relaxed.ViolationLedgerDocument, _ => { }, true, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(
+                logger, dir, $"WfMsg-{Guid.NewGuid():N}.json", ForumMessageCache.DefaultPersistInterval);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
             await using var caseStore = new ModerationCaseStore(logger, localData, reporter);
             var ruleEngine = new RuleDetectionEngine(cache);

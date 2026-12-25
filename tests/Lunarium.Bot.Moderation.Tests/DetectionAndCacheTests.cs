@@ -5,8 +5,10 @@ using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.LocalHttp;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Moderation.Triage;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -851,19 +853,81 @@ public sealed class DetectionAndCacheTests
         UpdatedAt = DateTimeOffset.UtcNow,
     };
 
+    [Fact]
+    public async Task ForumMessageCache_CorruptFileOnStartup_ArchivesRebuildsAndReportsThenResolvesIncident()
+    {
+        var dir = CreateTempDir();
+        var logger = new LoggerBuilder().SetLoggerName($"ModCorrupt-{Guid.NewGuid():N}").Build();
+        var reporter = new RecordingHealthReporter();
+        try
+        {
+            var corruptPath = Path.Combine(dir, ForumMessageCache.DefaultFileName);
+            await File.WriteAllTextAsync(corruptPath, "{ not-valid-json");
+
+            await using (var cache = new ForumMessageCache(
+                logger,
+                dir,
+                ForumMessageCache.DefaultFileName,
+                TimeSpan.FromMinutes(3),
+                pruneOnLoad: true,
+                reporter))
+            {
+                var archived = Directory.GetFiles(dir, $"{ForumMessageCache.DefaultFileName}.corrupt-*");
+                Assert.Single(archived);
+                Assert.Contains(reporter.Events, e =>
+                    e is { Category: "Storage", Severity: IncidentSeverity.Warning, DedupeKey: "message-cache-store", Resolved: false });
+
+                var now = DateTimeOffset.UtcNow;
+                cache.RecordMessage(
+                    MessageAnalyzer.Analyze(new RawMessageInput
+                    {
+                        MessageId = 99001,
+                        GuildId = GuildId,
+                        ForumChannelId = ForumId,
+                        ThreadId = 88001,
+                        AuthorId = 42,
+                        AuthorDisplayName = "Tester",
+                        CreatedAt = now,
+                        Content = "重建后的有效消息内容",
+                    }, minSubstantiveChars: 5),
+                    MakeMeta(88001, 42, now),
+                    new RuleThresholds());
+
+                await cache.SaveAndFlushAsync(force: true);
+
+                Assert.Contains(reporter.Events, e =>
+                    e is { Category: "Storage", DedupeKey: "message-cache-store", Resolved: true });
+            }
+
+            await using var reloaded = new ForumMessageCache(
+                logger,
+                dir,
+                ForumMessageCache.DefaultFileName,
+                TimeSpan.FromMinutes(3),
+                pruneOnLoad: true,
+                reporter);
+            var msg = reloaded.GetMessage(GuildId, 99001);
+            Assert.NotNull(msg);
+            Assert.Equal("重建后的有效消息内容", msg.Content);
+        }
+        finally
+        {
+            if (logger is IAsyncDisposable disposable)
+            {
+                await disposable.DisposeAsync();
+            }
+
+            TryDeleteDir(dir);
+        }
+    }
+
     private static CacheHarness CreateCacheHarness(string dir, IMessageDeleteAuditor? auditor = null)
     {
         var logger = new LoggerBuilder().SetLoggerName($"ModTest-{Guid.NewGuid():N}").Build();
-        var store = new DocumentStore<MessageWindowDocument>(
-            documentName: "MessageWindow",
-            typeInfo: ModerationJsonContext.Relaxed.MessageWindowDocument,
-            logError: ex => logger.Error(ex, "store error"),
-            allowCorruptRebuild: true,
-            storageDirectory: dir);
-        var cache = new ForumMessageCache(logger, store);
+        var cache = new ForumMessageCache(logger, dir);
         var engine = new RuleDetectionEngine(cache);
         var tracker = new MessageDeleteTracker(logger, cache, engine, auditor ?? new StubDeleteAuditor());
-        return new CacheHarness(logger, store, cache, engine, tracker);
+        return new CacheHarness(logger, cache, engine, tracker);
     }
 
     private static string CreateTempDir()
@@ -901,9 +965,41 @@ public sealed class DetectionAndCacheTests
         }
     }
 
+    private sealed record RecordedHealthEvent(
+        string Category,
+        IncidentSeverity? Severity,
+        string DedupeKey,
+        bool Resolved);
+
+    private sealed class RecordingHealthReporter : IModerationHealthReporter
+    {
+        public List<RecordedHealthEvent> Events { get; } = [];
+
+        public void RegisterScheduledJobs(Lunarium.Scheduler.LunariumScheduler scheduler, TimeSpan? defaultGracePeriod = null) { }
+
+        public Task RunScheduledJobAsync(
+            Lunarium.Scheduler.LunariumScheduler? scheduler,
+            Func<Lunarium.Bot.Framework.Health.HealthJobContext, Task> action,
+            Lunarium.Bot.Framework.Health.HealthJobOptions? options = null,
+            string? fallbackJobId = null,
+            CancellationToken cancellationToken = default) =>
+            action(new Lunarium.Bot.Framework.Health.HealthJobContext(
+                fallbackJobId ?? "test",
+                execId: string.Empty,
+                startedAt: DateTimeOffset.UtcNow,
+                isImportant: options?.ImportantOnFailure ?? false,
+                nextExpectedStartAt: options?.NextExpectedStartAt,
+                hasExplicitNextExpectedStart: options?.NextExpectedStartAt is not null));
+
+        public void ReportIncident(string category, IncidentSeverity severity, string title, string? detail = null, string? dedupeKey = null) =>
+            Events.Add(new RecordedHealthEvent(category, severity, dedupeKey ?? string.Empty, Resolved: false));
+
+        public void ResolveIncidentIfActive(string category, string dedupeKey, string title, string? detail = null) =>
+            Events.Add(new RecordedHealthEvent(category, null, dedupeKey, Resolved: true));
+    }
+
     private sealed class CacheHarness(
         ILogger logger,
-        DocumentStore<MessageWindowDocument> store,
         ForumMessageCache cache,
         RuleDetectionEngine engine,
         MessageDeleteTracker deleteTracker) : IAsyncDisposable
@@ -915,7 +1011,6 @@ public sealed class DetectionAndCacheTests
         public async ValueTask DisposeAsync()
         {
             await Cache.DisposeAsync();
-            await store.DisposeAsync();
             if (logger is IAsyncDisposable disposable)
             {
                 await disposable.DisposeAsync();

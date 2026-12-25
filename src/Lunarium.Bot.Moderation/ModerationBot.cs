@@ -96,8 +96,8 @@ public sealed class ModerationBotService : IHostedService
             .AddDiscordSocketClient(proxyUrl, config =>
             {
                 // 需要读取论坛帖内普通消息正文，因此显式开启 MessageContent 特权意图。
+                // 保持默认 MessageCacheSize = 0：删消息与上下文均由 ForumMessageCache 维护，回复引用由 Gateway 载荷直接提供。
                 config.GatewayIntents = GatewayIntents.AllUnprivileged | GatewayIntents.MessageContent;
-                config.MessageCacheSize = 256;
             });
 
         return RegisterModerationCoreServices(services, logger, proxyUrl).BuildServiceProvider();
@@ -149,16 +149,6 @@ public sealed class ModerationBotService : IHostedService
                     provider.GetRequiredService<ILogger>().Error(ex, "Moderation 限速器异常");
                     ReportInfraError(provider, "Discord", IncidentSeverity.Error, "Moderation 限速器异常", ex, "rate-limiter");
                 }))
-            .AddSingleton(provider => new DocumentStore<MessageWindowDocument>(
-                documentName: "ModerationMessageWindow",
-                typeInfo: ModerationJsonContext.Relaxed.MessageWindowDocument,
-                storageDirectory: storageDirectory,
-                logError: ex =>
-                {
-                    provider.GetRequiredService<ILogger>().Error(ex, "论坛消息滑窗缓存持久化失败");
-                    ReportInfraError(provider, "Storage", IncidentSeverity.Warning, "论坛消息滑窗缓存持久化失败", ex, "message-cache-store");
-                },
-                allowCorruptRebuild: true))
             .AddSingleton(provider => new DocumentStore<ViolationLedgerDocument>(
                 documentName: "ModerationViolationLedger",
                 typeInfo: ModerationJsonContext.Relaxed.ViolationLedgerDocument,
@@ -182,10 +172,11 @@ public sealed class ModerationBotService : IHostedService
             // ==== 检测、预审、执行与工作流 ====
             .AddSingleton(sp => new ForumMessageCache(
                 sp.GetRequiredService<ILogger>(),
-                sp.GetRequiredService<DocumentStore<MessageWindowDocument>>(),
-                TimeSpan.FromSeconds(30),
+                storageDirectory: storageDirectory,
+                fileName: ForumMessageCache.DefaultFileName,
+                persistInterval: ForumMessageCache.DefaultPersistInterval,
                 pruneOnLoad: true,
-                sp.GetRequiredService<IModerationHealthReporter>()))
+                healthReporter: sp.GetRequiredService<IModerationHealthReporter>()))
             .AddSingleton<RuleDetectionEngine>()
             .AddSingleton<IMessageDeleteAuditor>(sp => new DiscordAuditLogDeleteAuditor(
                 sp.GetRequiredService<ILogger>(),

@@ -962,10 +962,9 @@ public sealed class WorkflowStateMachineTests
             """);
 
         var configLoader = new ConfigLoader<ModerationConfig>(logger, cfgPath);
-        var msgStore = new DocumentStore<MessageWindowDocument>("WfMsg", ModerationJsonContext.Relaxed.MessageWindowDocument, ex => logger.Error(ex, "err"), true, dir);
         var ledgerStore = new DocumentStore<ViolationLedgerDocument>("WfLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "err"), true, dir);
 
-        var cache = new ForumMessageCache(logger, msgStore);
+        var cache = new ForumMessageCache(logger, dir, "WfMsg.json", ForumMessageCache.DefaultPersistInterval);
         var ruleEngine = new RuleDetectionEngine(cache);
         var auditor = new NoOpAuditor();
         var deleteTracker = new MessageDeleteTracker(logger, cache, ruleEngine, auditor);
@@ -979,7 +978,7 @@ public sealed class WorkflowStateMachineTests
         var executor = new EnforcementExecutor(logger, caseStore, ledger, rpc, gateway);
         var workflow = new ModerationWorkflowService(logger, configLoader, cache, ruleEngine, deleteTracker, triage, ledger, caseStore, executor, gateway);
 
-        return new WorkflowHarness(logger, configLoader, auditor, msgStore, ledgerStore, cache, ledger, caseStore, rpc, gateway, workflow);
+        return new WorkflowHarness(logger, configLoader, auditor, ledgerStore, cache, ledger, caseStore, rpc, gateway, workflow);
     }
 
     private static string CreateTempDir()
@@ -1107,7 +1106,6 @@ public sealed class WorkflowStateMachineTests
         ILogger logger,
         ConfigLoader<ModerationConfig> configLoader,
         NoOpAuditor auditor,
-        DocumentStore<MessageWindowDocument> msgStore,
         DocumentStore<ViolationLedgerDocument> ledgerStore,
         ForumMessageCache cache,
         ViolationLedgerService ledger,
@@ -1131,7 +1129,6 @@ public sealed class WorkflowStateMachineTests
             await Cache.DisposeAsync();
             await Ledger.DisposeAsync();
             await CaseStore.DisposeAsync();
-            await msgStore.DisposeAsync();
             await ledgerStore.DisposeAsync();
             if (logger is IAsyncDisposable disposable)
             {

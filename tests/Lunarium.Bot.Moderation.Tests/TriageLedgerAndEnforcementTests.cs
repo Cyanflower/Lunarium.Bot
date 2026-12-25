@@ -231,8 +231,7 @@ public sealed class TriageLedgerAndEnforcementTests
         {
             var logger = CreateLogger();
             var configLoader = CreateConfigLoader(logger, dir, enableAi: true);
-            await using var msgStore = CreateMessageStore(logger, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(logger, dir);
             await using var ledgerStore = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
@@ -368,8 +367,7 @@ public sealed class TriageLedgerAndEnforcementTests
         {
             var logger = CreateLogger();
             var configLoader = CreateConfigLoader(logger, dir, enableAi: true);
-            await using var msgStore = CreateMessageStore(logger, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(logger, dir);
             await using var ledgerStore = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
@@ -426,8 +424,7 @@ public sealed class TriageLedgerAndEnforcementTests
         try
         {
             var logger = CreateLogger();
-            await using var msgStore = CreateMessageStore(logger, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(logger, dir);
             await using var ledgerStore = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
@@ -631,8 +628,7 @@ public sealed class TriageLedgerAndEnforcementTests
         try
         {
             var logger = CreateLogger();
-            await using var msgStore = CreateMessageStore(logger, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(logger, dir);
             await using var ledgerStore = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
@@ -773,8 +769,7 @@ public sealed class TriageLedgerAndEnforcementTests
         try
         {
             var logger = CreateLogger();
-            await using var msgStore = CreateMessageStore(logger, dir);
-            await using var cache = new ForumMessageCache(logger, msgStore);
+            await using var cache = new ForumMessageCache(logger, dir);
             await using var ledgerStore = CreateLedgerStore(logger, dir);
             await using var ledger = new ViolationLedgerService(logger, ledgerStore);
 
@@ -1284,9 +1279,6 @@ public sealed class TriageLedgerAndEnforcementTests
             """);
         return new ConfigLoader<ModerationConfig>(logger, path);
     }
-
-    private static DocumentStore<MessageWindowDocument> CreateMessageStore(ILogger logger, string dir) => new(
-        "MessageWindow", ModerationJsonContext.Relaxed.MessageWindowDocument, ex => logger.Error(ex, "err"), true, dir);
 
     private static DocumentStore<ViolationLedgerDocument> CreateLedgerStore(ILogger logger, string dir) => new(
         "ViolationLedger", ModerationJsonContext.Relaxed.ViolationLedgerDocument, ex => logger.Error(ex, "err"), true, dir);
