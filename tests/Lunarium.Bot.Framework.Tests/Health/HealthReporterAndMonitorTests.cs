@@ -43,11 +43,13 @@ public sealed class HealthReporterAndMonitorTests
         public ConcurrentQueue<JobStartRequest> JobStarts { get; } = new();
         public ConcurrentQueue<JobFinishRequest> JobFinishes { get; } = new();
         public ConcurrentQueue<IncidentReportRequest> Incidents { get; } = new();
+        public ConcurrentQueue<PanelReportRequest> Panels { get; } = new();
         public ConcurrentQueue<BotShutdownRequest> Shutdowns { get; } = new();
 
         public Func<BotRegisterRequest, BotRegisterResponse> OnRegister { get; set; }
         public Func<HeartbeatRequest, HealthAckResponse> OnHeartbeat { get; set; }
         public Func<IncidentReportRequest, HealthAckResponse> OnIncident { get; set; }
+        public Func<PanelReportRequest, HealthAckResponse> OnPanel { get; set; }
 
         public FakeHealthServer(string? authToken = AuthToken)
         {
@@ -63,6 +65,7 @@ public sealed class HealthReporterAndMonitorTests
             };
             OnHeartbeat = _ => new HealthAckResponse { Accepted = true };
             OnIncident = _ => new HealthAckResponse { Accepted = true };
+            OnPanel = _ => new HealthAckResponse { Accepted = true };
 
             _server = new LocalHttpServer(TestLoggers.Create("FakeHealthServer"), new LocalHttpServerOptions
             {
@@ -118,6 +121,16 @@ public sealed class HealthReporterAndMonitorTests
                 {
                     Incidents.Enqueue(req);
                     return Task.FromResult(RpcResult<HealthAckResponse>.Ok(OnIncident(req)));
+                });
+
+            _server.MapPost(
+                HealthProtoRoutes.Panel,
+                HealthProtoJson.Context.PanelReportRequest,
+                HealthProtoJson.Context.HealthAckResponse,
+                (req, _) =>
+                {
+                    Panels.Enqueue(req);
+                    return Task.FromResult(RpcResult<HealthAckResponse>.Ok(OnPanel(req)));
                 });
 
             _server.MapPost(
@@ -988,6 +1001,68 @@ public sealed class HealthReporterAndMonitorTests
             Assert.True(entry.JobFinish.Important);
             Assert.Equal("全部服务器异常", entry.JobFinish.ErrorMessage);
         }
+    }
+
+    [Fact]
+    public async Task HeadlessHealthMonitor_SendsCustomHeartbeatAndPanel_AndReSendsPanelAfterReRegister()
+    {
+        using var dir = new TempDirectory();
+        await using var server = new FakeHealthServer();
+
+        var needReRegisterOnce = 0;
+        server.OnPanel = req =>
+        {
+            if (Interlocked.Exchange(ref needReRegisterOnce, 1) == 0)
+            {
+                return new HealthAckResponse { Accepted = false, NeedReRegister = true };
+            }
+
+            return new HealthAckResponse { Accepted = true };
+        };
+
+        var currentState = ("Connected", 12);
+        await using var monitor = new HealthMonitor(
+            TestLoggers.Create("HeadlessMonitor"),
+            new HealthConfig
+            {
+                Enabled = true,
+                Host = "127.0.0.1",
+                Port = server.Port,
+                AuthTokenFile = CreateTokenFile(dir.Path),
+                BotId = "Lunarium.Bot.PgSqlMonitor",
+                SystemdUnit = "lunariumbot-pgsqlmonitor.service",
+            },
+            () => currentState,
+            new HealthReporterOptions
+            {
+                MinHeartbeatIntervalSeconds = 1,
+                RegisterRetryInterval = TimeSpan.FromMilliseconds(100),
+            });
+
+        monitor.AddConnectEventHandler(); // 无 Discord 客户端时应安全为空操作并启动上报
+        await WaitUntilAsync(() => server.Heartbeats.Count >= 1, TimeSpan.FromSeconds(5));
+        Assert.True(server.Heartbeats.TryDequeue(out var hb));
+        Assert.Equal("Connected", hb.ConnectionState);
+        Assert.Equal(12, hb.LatencyMs);
+
+        monitor.ReportPanel(
+            "pgsql-primary",
+            "🐘 PostgreSQL 性能与健康监控面板",
+            PanelStatusLevel.Ok,
+            description: "运行正常",
+            fields: [new PanelFieldSpec { Name = "TPS", Value = "42/s", Inline = true }]);
+
+        // 首次触发 NeedReRegister -> 重注册 -> 重发（含重注册自动重放最新快照）
+        await WaitUntilAsync(() => server.Registers.Count >= 2 && server.Panels.Count >= 2, TimeSpan.FromSeconds(5));
+        Assert.All(server.Panels, p =>
+        {
+            Assert.Equal("pgsql-primary", p.PanelId);
+            Assert.Equal("🐘 PostgreSQL 性能与健康监控面板", p.Title);
+            Assert.Equal(PanelStatusLevel.Ok, p.StatusLevel);
+        });
+
+        await monitor.StopReportingAsync("GracefulShutdown");
+        await WaitUntilAsync(() => server.Shutdowns.Count >= 1, TimeSpan.FromSeconds(3));
     }
 
     private sealed class MiniSingletonServiceProvider(IServiceCollection services) : IServiceProvider, IAsyncDisposable

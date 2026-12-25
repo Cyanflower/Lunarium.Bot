@@ -49,12 +49,14 @@ internal sealed class HealthReporter : IAsyncDisposable
     private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly CancellationTokenSource _loopCts = new();
     private readonly Lock _initialJobsLock = new();
+    private readonly Lock _latestPanelsLock = new();
     private readonly Lock _reachabilityLock = new();
     private readonly object _lifecycleLock = new();
     private readonly TaskCompletionSource _stoppedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private List<JobRegistrationSpec> _initialJobs = [];
     private readonly Dictionary<string, string> _knownJobDisplayNames = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PanelReportRequest> _latestPanels = new(StringComparer.Ordinal);
     private DateTimeOffset? _unreachableSince;
     private bool _unreachableAlertSent;
     private string? _lastMonitorError;
@@ -284,6 +286,76 @@ internal sealed class HealthReporter : IAsyncDisposable
         };
 
         _eventChannel.Writer.TryWrite(QueuedReport.ForIncident(payload));
+    }
+
+    public void EnqueuePanel(
+        string panelId,
+        string title,
+        PanelStatusLevel statusLevel,
+        string? description = null,
+        IReadOnlyList<PanelFieldSpec>? fields = null,
+        DateTimeOffset? updatedAt = null)
+    {
+        if (Volatile.Read(ref _stopState) != 0
+            || string.IsNullOrWhiteSpace(panelId)
+            || string.IsNullOrWhiteSpace(title))
+        {
+            return;
+        }
+
+        var normalizedId = HealthProtoLimits.Truncate(panelId.Trim(), HealthProtoLimits.MaxKeyLength)!;
+        List<PanelFieldSpec>? sanitizedFields = null;
+        if (fields is { Count: > 0 })
+        {
+            sanitizedFields = new List<PanelFieldSpec>(Math.Min(fields.Count, HealthProtoLimits.MaxPanelFields));
+            foreach (var field in fields)
+            {
+                if (sanitizedFields.Count >= HealthProtoLimits.MaxPanelFields)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(field.Name) || string.IsNullOrWhiteSpace(field.Value))
+                {
+                    continue;
+                }
+
+                sanitizedFields.Add(new PanelFieldSpec
+                {
+                    Name = HealthProtoLimits.Truncate(field.Name.Trim(), HealthProtoLimits.MaxPanelFieldNameLength)!,
+                    Value = HealthProtoLimits.Truncate(field.Value, HealthProtoLimits.MaxPanelFieldValueLength)!,
+                    Inline = field.Inline,
+                });
+            }
+        }
+
+        var payload = new PanelReportRequest
+        {
+            RunId = string.Empty,
+            PanelId = normalizedId,
+            Title = HealthProtoLimits.Truncate(title.Trim(), HealthProtoLimits.MaxTitleLength)!,
+            StatusLevel = statusLevel,
+            Description = HealthProtoLimits.Truncate(description, HealthProtoLimits.MaxPanelDescriptionLength),
+            Fields = sanitizedFields,
+            UpdatedAt = updatedAt ?? _timeProvider.GetUtcNow(),
+        };
+
+        lock (_latestPanelsLock)
+        {
+            if (!_latestPanels.ContainsKey(normalizedId) && _latestPanels.Count >= HealthProtoLimits.MaxPanelsPerBot)
+            {
+                _logger.Warning(
+                    "附属面板数量已达上限 {Limit}，忽略新面板: BotId={BotId}, PanelId={PanelId}",
+                    HealthProtoLimits.MaxPanelsPerBot,
+                    _identity.BotId,
+                    normalizedId);
+                return;
+            }
+
+            _latestPanels[normalizedId] = payload;
+        }
+
+        _eventChannel.Writer.TryWrite(QueuedReport.ForPanel(payload));
     }
 
     public async Task StopAsync(string? reason = null, CancellationToken cancellationToken = default)
@@ -640,6 +712,12 @@ internal sealed class HealthReporter : IAsyncDisposable
                     HealthProtoJson.Context.IncidentReportRequest,
                     HealthProtoJson.Context.HealthAckResponse,
                     cancellationToken),
+                ReportKind.Panel => await _client.PostAsync(
+                    HealthProtoRoutes.Panel,
+                    report.Panel! with { RunId = runId },
+                    HealthProtoJson.Context.PanelReportRequest,
+                    HealthProtoJson.Context.HealthAckResponse,
+                    cancellationToken),
                 _ => throw new InvalidOperationException($"未知的健康上报类型: {report.Kind}")
             };
 
@@ -861,6 +939,11 @@ internal sealed class HealthReporter : IAsyncDisposable
             if (wakeHeartbeatOnSuccess)
             {
                 SignalWake();
+            }
+
+            if (forceReRegister)
+            {
+                ReEnqueueLatestPanels();
             }
 
             return body.AllocRunId;
@@ -1117,11 +1200,36 @@ internal sealed class HealthReporter : IAsyncDisposable
         DateTimeOffset StartedAt,
         string? SystemdUnit);
 
+    private void ReEnqueueLatestPanels()
+    {
+        if (Volatile.Read(ref _stopState) != 0)
+        {
+            return;
+        }
+
+        List<PanelReportRequest> panels;
+        lock (_latestPanelsLock)
+        {
+            if (_latestPanels.Count == 0)
+            {
+                return;
+            }
+
+            panels = [.. _latestPanels.Values];
+        }
+
+        foreach (var panel in panels)
+        {
+            _eventChannel.Writer.TryWrite(QueuedReport.ForPanel(panel));
+        }
+    }
+
     private enum ReportKind
     {
         JobStart,
         JobFinish,
-        Incident
+        Incident,
+        Panel
     }
 
     private readonly record struct QueuedReport(
@@ -1129,15 +1237,19 @@ internal sealed class HealthReporter : IAsyncDisposable
         string Key,
         JobStartRequest? JobStart,
         JobFinishRequest? JobFinish,
-        IncidentReportRequest? Incident)
+        IncidentReportRequest? Incident,
+        PanelReportRequest? Panel)
     {
         public static QueuedReport ForJobStart(JobStartRequest request) =>
-            new(ReportKind.JobStart, request.JobId, request, null, null);
+            new(ReportKind.JobStart, request.JobId, request, null, null, null);
 
         public static QueuedReport ForJobFinish(JobFinishRequest request) =>
-            new(ReportKind.JobFinish, request.JobId, null, request, null);
+            new(ReportKind.JobFinish, request.JobId, null, request, null, null);
 
         public static QueuedReport ForIncident(IncidentReportRequest request) =>
-            new(ReportKind.Incident, request.Category, null, null, request);
+            new(ReportKind.Incident, request.Category, null, null, request, null);
+
+        public static QueuedReport ForPanel(PanelReportRequest request) =>
+            new(ReportKind.Panel, request.PanelId, null, null, null, request);
     }
 }

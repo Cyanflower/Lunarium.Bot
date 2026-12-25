@@ -35,7 +35,7 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
         }
     }
 
-    private readonly DiscordSocketClient _discordClient;
+    private readonly DiscordSocketClient? _discordClient;
     private readonly ILogger _logger;
     private readonly HealthMonitorConfig? _config;
     private readonly HealthConfig? _healthConfig;
@@ -43,7 +43,7 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
     private readonly HealthReporter.BotIdentity? _identity;
     private readonly IHealthFallbackSink? _fallbackSink;
     private readonly CancellationTokenSource _cts;
-    private readonly Task _heartbeatLoopTask;
+    private readonly Task? _heartbeatLoopTask;
     private readonly Func<Task> _onConnected;
     private readonly Func<Exception, Task> _onDisconnected;
     private bool _handlersAttached = false;
@@ -85,19 +85,54 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
     {
     }
 
+    /// <summary>无 Discord 客户端的轻量探针构造函数（如纯后端监控守护进程）。</summary>
+    public HealthMonitor(
+        ILogger logger,
+        HealthConfig config,
+        Func<(string ConnectionState, int LatencyMs)> stateProvider)
+        : this(
+            discordClient: null,
+            logger: logger,
+            legacyConfig: null,
+            healthConfig: config,
+            reporterOptions: null,
+            fallbackSink: null,
+            customStateProvider: stateProvider ?? throw new ArgumentNullException(nameof(stateProvider)))
+    {
+    }
+
+    internal HealthMonitor(
+        ILogger logger,
+        HealthConfig config,
+        Func<(string ConnectionState, int LatencyMs)> stateProvider,
+        HealthReporterOptions? reporterOptions,
+        IHealthFallbackSink? fallbackSink = null)
+        : this(
+            discordClient: null,
+            logger: logger,
+            legacyConfig: null,
+            healthConfig: config,
+            reporterOptions: reporterOptions,
+            fallbackSink: fallbackSink,
+            customStateProvider: stateProvider ?? throw new ArgumentNullException(nameof(stateProvider)))
+    {
+    }
+
     private HealthMonitor(
-        DiscordSocketClient discordClient,
+        DiscordSocketClient? discordClient,
         ILogger logger,
         HealthMonitorConfig? legacyConfig,
         HealthConfig? healthConfig,
         HealthReporterOptions? reporterOptions,
-        IHealthFallbackSink? fallbackSink)
+        IHealthFallbackSink? fallbackSink,
+        Func<(string ConnectionState, int LatencyMs)>? customStateProvider = null)
     {
         _config = legacyConfig;
         _healthConfig = healthConfig;
         _fallbackSink = fallbackSink;
         _discordClient = discordClient;
         _logger = logger.ForContext("HealthMonitoring");
+        var stateProvider = customStateProvider ?? CaptureDiscordState;
         if (healthConfig is not null)
         {
             _identity = HealthReporter.ResolveIdentity(healthConfig, reporterOptions);
@@ -107,7 +142,7 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
 
             if (healthConfig.Enabled)
             {
-                _reporter = new HealthReporter(healthConfig, _logger, CaptureDiscordState, reporterOptions, _fallbackSink);
+                _reporter = new HealthReporter(healthConfig, _logger, stateProvider, reporterOptions, _fallbackSink);
             }
         }
         else if (legacyConfig is not null)
@@ -117,7 +152,10 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
                 legacyConfig.EnableHttpServer, legacyConfig.HttpPort, legacyConfig.EnableHeartbeat, legacyConfig.HeartbeatTarget);
         }
         _cts = new CancellationTokenSource();
-        _heartbeatLoopTask = Task.Run(() => HeartbeatLoop(_cts.Token), _cts.Token);
+        if (_discordClient is not null)
+        {
+            _heartbeatLoopTask = Task.Run(() => HeartbeatLoop(_cts.Token), _cts.Token);
+        }
         _onConnected = () =>
         {
             ConnectEventHandler("Connected");
@@ -461,8 +499,26 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
             failureReason: null);
     }
 
+    /// <summary>上报通用附属监控面板快照（未启用 Monitor 时为空操作；Monitor 重启重注册后自动重发最新快照）。</summary>
+    public void ReportPanel(
+        string panelId,
+        string title,
+        PanelStatusLevel statusLevel,
+        string? description = null,
+        IReadOnlyList<PanelFieldSpec>? fields = null,
+        DateTimeOffset? updatedAt = null)
+    {
+        _reporter?.EnqueuePanel(panelId, title, statusLevel, description, fields, updatedAt);
+    }
+
     public void AddConnectEventHandler()
     {
+        if (_discordClient is null)
+        {
+            _reporter?.Start();
+            return;
+        }
+
         if (_handlersAttached) return;
         try
         {
@@ -481,7 +537,7 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
 
     public void RemoveConnectEventHandler()
     {
-        if (!_handlersAttached) return;
+        if (!_handlersAttached || _discordClient is null) return;
         try
         {
             if (_onConnected != null)
@@ -585,6 +641,11 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
 
     private void ConnectEventHandler(string connectEvent, Exception? exception = null)
     {
+        if (_discordClient is null)
+        {
+            return;
+        }
+
         try
         {
             var status = _discordClient.ConnectionState switch
@@ -619,6 +680,11 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
 
     private async Task HeartbeatLoop(CancellationToken cancellationToken)
     {
+        if (_discordClient is null)
+        {
+            return;
+        }
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -660,6 +726,11 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
     
     private (string ConnectionState, int LatencyMs) CaptureDiscordState()
     {
+        if (_discordClient is null)
+        {
+            return ("Unknown", 0);
+        }
+
         var status = _discordClient.ConnectionState switch
         {
             ConnectionState.Connected => "Connected",
@@ -742,12 +813,15 @@ public class HealthMonitor : IDisposable, IAsyncDisposable
         }
 
         _cts.Cancel();
-        try
+        if (_heartbeatLoopTask is not null)
         {
-            await _heartbeatLoopTask.WaitAsync(TimeSpan.FromSeconds(60));
-        }
-        catch
-        {
+            try
+            {
+                await _heartbeatLoopTask.WaitAsync(TimeSpan.FromSeconds(60));
+            }
+            catch
+            {
+            }
         }
         _cts.Dispose();
     }
