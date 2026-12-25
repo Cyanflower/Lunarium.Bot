@@ -1,12 +1,15 @@
 using System.Net;
 
 using Lunarium.Bot.Archive.Archiver;
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Archive.Rpc;
 using Lunarium.Bot.Archive.Tests.TestSupport;
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.LocalHttp;
 using Lunarium.Bot.Proto.Archive;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Tests.Rpc;
@@ -309,7 +312,8 @@ public sealed class ArchiveRpcServerTests
             FakeArchiveOperations operations,
             string? clientToken = Token,
             string? serverToken = Token,
-            string? serverTokenFileContent = null)
+            string? serverTokenFileContent = null,
+            IArchiveHealthReporter? healthReporter = null)
         {
             var temp = new TempDirectory();
             EnvironmentVariableScope? environment = null;
@@ -326,7 +330,7 @@ public sealed class ArchiveRpcServerTests
                 environment = new EnvironmentVariableScope("ARCHIVE_RPC_TOKEN", serverToken);
 
                 var configLoader = new ConfigLoader<ArchiveConfig>(logger, configPath);
-                var server = new ArchiveRpcServer(logger, configLoader, operations);
+                var server = new ArchiveRpcServer(logger, configLoader, operations, healthReporter);
                 server.Start();
 
                 var client = new LocalHttpClient(
@@ -395,6 +399,96 @@ public sealed class ArchiveRpcServerTests
                   "IntervalMin": 10
                 }
                 """;
+        }
+    }
+
+    [Fact]
+    public async Task RpcIncidents_ReportedOnlyFor500Errors_AndNotFor400_404_409()
+    {
+        var reporter = new RecordingHealthReporter();
+        var operations = new FakeArchiveOperations();
+        await using var harness = RpcHarness.Start(operations, healthReporter: reporter);
+
+        // 400 (非法 SequenceId)
+        var badReq = await harness.Client.PostAsync(
+            ArchiveProtoRoutes.PriorityAdd,
+            NewAddRequest("   "),
+            ArchiveProtoJson.Context.PriorityArchiveAddRequest,
+            ArchiveProtoJson.Context.PriorityArchiveAddResponse);
+        Assert.Equal(HttpStatusCode.BadRequest, badReq.StatusCode);
+
+        // 404
+        operations.RemoveStatus = HttpStatusCode.NotFound;
+        operations.RemoveMessage = "not found";
+        var notFound = await harness.Client.PostAsync(
+            ArchiveProtoRoutes.PriorityRemove,
+            new PriorityArchiveRemoveRequest { SequenceId = "seq-404", GuildId = 1, ThreadId = 2, OperatorId = 3 },
+            ArchiveProtoJson.Context.PriorityArchiveRemoveRequest,
+            ArchiveProtoJson.Context.SimpleArchiveResponse);
+        Assert.Equal(HttpStatusCode.NotFound, notFound.StatusCode);
+
+        // 409
+        operations.LockStatus = HttpStatusCode.Conflict;
+        operations.LockMessage = "pinned";
+        var conflict = await harness.Client.PostAsync(
+            ArchiveProtoRoutes.ThreadLock,
+            new ThreadLockRequest { SequenceId = "seq-409", GuildId = 1, ThreadId = 2, OperatorId = 3, Reason = "test" },
+            ArchiveProtoJson.Context.ThreadLockRequest,
+            ArchiveProtoJson.Context.ThreadLockResponse);
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+
+        Assert.Empty(reporter.Incidents);
+
+        // 500（操作服务返回 InternalServerError）
+        operations.UnlockStatus = HttpStatusCode.InternalServerError;
+        operations.UnlockMessage = "internal boom";
+        var status500 = await harness.Client.PostAsync(
+            ArchiveProtoRoutes.ThreadUnlock,
+            new ThreadUnlockRequest { SequenceId = "seq-500-status", GuildId = 1, ThreadId = 2, OperatorId = 3 },
+            ArchiveProtoJson.Context.ThreadUnlockRequest,
+            ArchiveProtoJson.Context.ThreadUnlockResponse);
+        Assert.Equal(HttpStatusCode.InternalServerError, status500.StatusCode);
+
+        // 500（未捕获异常）
+        operations.AddException = new InvalidOperationException("unexpected crash");
+        var exception500 = await harness.Client.PostAsync(
+            ArchiveProtoRoutes.PriorityAdd,
+            NewAddRequest("seq-500-ex"),
+            ArchiveProtoJson.Context.PriorityArchiveAddRequest,
+            ArchiveProtoJson.Context.PriorityArchiveAddResponse);
+        Assert.Equal(HttpStatusCode.InternalServerError, exception500.StatusCode);
+
+        Assert.Equal(2, reporter.Incidents.Count);
+        Assert.Equal("Rpc", reporter.Incidents[0].Category);
+        Assert.Equal(IncidentSeverity.Error, reporter.Incidents[0].Severity);
+        Assert.Equal($"rpc-error:{ArchiveProtoRoutes.ThreadUnlock}", reporter.Incidents[0].DedupeKey);
+
+        Assert.Equal("Rpc", reporter.Incidents[1].Category);
+        Assert.Equal(IncidentSeverity.Error, reporter.Incidents[1].Severity);
+        Assert.Equal($"rpc-error:{ArchiveProtoRoutes.PriorityAdd}", reporter.Incidents[1].DedupeKey);
+        Assert.Contains("unexpected crash", reporter.Incidents[1].Detail);
+    }
+
+    private sealed class RecordingHealthReporter : IArchiveHealthReporter
+    {
+        public List<(string Category, IncidentSeverity Severity, string Title, string? Detail, string? DedupeKey)> Incidents { get; } = [];
+
+        public void RegisterJobs(IEnumerable<JobRegistrationSpec> jobs)
+        {
+        }
+
+        public Task RunJobAsync(
+            string jobId,
+            Func<HealthJobContext, Task> action,
+            HealthJobOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => action(new HealthJobContext(jobId, string.Empty, DateTimeOffset.UtcNow));
+
+        public void ReportIncident(string category, IncidentSeverity severity, string title, string? detail = null, string? dedupeKey = null)
+            => Incidents.Add((category, severity, title, detail, dedupeKey));
+
+        public void ResolveIncidentIfActive(string category, string dedupeKey, string title, string? detail = null)
+        {
         }
     }
 
