@@ -36,6 +36,7 @@
     <Project Path="tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Proto.Tests/Lunarium.Bot.Proto.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Archive.Tests/Lunarium.Bot.Archive.Tests.csproj" />
+    <Project Path="tests/Lunarium.Bot.HealthMonitor.Tests/Lunarium.Bot.HealthMonitor.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Moderation.Tests/Lunarium.Bot.Moderation.Tests.csproj" />
   </Folder>
 </Solution>
