@@ -10,10 +10,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj" />
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.Core/Discord.Net.Core.csproj" />
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.Interactions/Discord.Net.Interactions.csproj" />
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.Rest/Discord.Net.Rest.csproj" />
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.WebSocket/Discord.Net.WebSocket.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Lunarium.Bot.Framework.Tests" />
   </ItemGroup>
   
 </Project>

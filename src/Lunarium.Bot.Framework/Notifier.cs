@@ -1,67 +1,68 @@
-using Lunarium.Scheduler;
 using System.Text;
-using System.Text.Encodings.Web;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 using Discord;
-using Discord.Interactions;
-using Discord.Net.Rest;
-using Discord.Net.WebSockets;
 using Discord.WebSocket;
 
-using Lunarium.Logging;
 using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.Interaction;
-using System.ComponentModel;
+using Lunarium.Bot.Framework.Notifications;
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Logging;
+
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Lunarium.Bot.Framework;
 
 public sealed class Notifier
 {
+    private const int MaxSectionLength = 1800;
+
     private readonly ILogger _logger;
     private readonly DiscordSocketClient _client;
+    private readonly IDiscordNotificationSender _sender;
+
     public Notifier(ILogger logger, DiscordSocketClient client)
+        : this(logger, client, new DiscordNotificationSender(logger, client))
     {
-        _logger = logger;
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public Notifier(ILogger logger, DiscordSocketClient client, IDiscordNotificationSender sender)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(sender);
+
+        _logger = logger.ForContext("Notifier");
         _client = client;
+        _sender = sender;
     }
 
     public async Task ReConnect(ulong maintainerId, HealthMonitor? healthMonitor = null)
     {
         try
         {
-            // 获取监控日志字符串
             var latencyLogs = healthMonitor?.GetLatencyLogs(5) ?? ["HealthMonitor Not Running"];
             var connectStateLogs = healthMonitor?.GetConnectStateLogs(5) ?? ["HealthMonitor Not Running"];
 
-            _logger.Warning("BOT 客户端重新连接, 登录 BOT : {ClientCurrentUserUsername}({ClientCurrentUserId})", _client.CurrentUser.Username, _client.CurrentUser.Id);
+            var botName = _client.CurrentUser?.Username ?? "UnknownBot";
+            var botId = _client.CurrentUser?.Id ?? 0;
+
+            _logger.Warning("BOT 客户端重新连接, 登录 BOT : {ClientCurrentUserUsername}({ClientCurrentUserId})", botName, botId);
             _logger.Warning("检测到 BOT 客户端在运行时重新连接 Discord API 网关事件");
-            var sb = new StringBuilder();
-            sb.Append($"""
-            ### BOT 客户端重新连接
-            登录 BOT : {_client.CurrentUser.Username}({_client.CurrentUser.Id})
-            检测到 BOT 客户端在运行时重新连接 Discord API 网关事件
-            """);
+
             if (healthMonitor is not null)
             {
                 foreach (var log in latencyLogs)
                 {
                     _logger.Warning(log);
-                    sb.AppendLine(log);
                 }
+
                 foreach (var log in connectStateLogs)
                 {
                     _logger.Warning(log);
-                    sb.AppendLine(log);
                 }
             }
-
-            var loginEmbed = new EmbedBuilder()
-                .WithTitle("重新连接通知")
-                .WithAuthor(_client.CurrentUser)
-                .WithDescription(sb.ToString())
-                .Build();
 
             if (maintainerId == 0)
             {
@@ -69,23 +70,21 @@ public sealed class Notifier
                 return;
             }
 
-            // 向维护者发送私信通知
-            try
+            var component = BuildReconnectComponent(
+                botName,
+                botId,
+                healthMonitor is not null ? latencyLogs : null,
+                healthMonitor is not null ? connectStateLogs : null,
+                DateTimeOffset.UtcNow);
+
+            var sent = await _sender.TrySendDirectMessageAsync(maintainerId, component, AllowedMentions.None);
+            if (sent)
             {
-                var maintainer = await _client.GetUserAsync(maintainerId);
-                if (maintainer is not null)
-                {
-                    await maintainer.SendMessageAsync(embed: loginEmbed);
-                    _logger.Info("已向维护者{MaintainerName}({MaintainerId})发送重连通知私信", maintainer.GlobalName, maintainerId);
-                }
-                else
-                {
-                    _logger.Warning("无法获取维护者用户({MaintainerId}), 重连通知私信未发送", maintainerId);
-                }
+                _logger.Info("已向维护者({MaintainerId})发送重连通知私信", maintainerId);
             }
-            catch (Exception ex)
+            else
             {
-                _logger.Error(ex, "向维护者({MaintainerId})发送重连通知私信失败", maintainerId);
+                _logger.Warning("向维护者({MaintainerId})发送重连通知私信未成功", maintainerId);
             }
         }
         catch (Exception ex)
@@ -102,68 +101,44 @@ public sealed class Notifier
             return;
         }
 
-        var statusChannel = await _client.GetChannelAsync(statusChannelId);
-        if (statusChannel is IMessageChannel statusMessageChannel)
+        var botName = _client.CurrentUser?.Username ?? "UnknownBot";
+        var botId = _client.CurrentUser?.Id ?? 0;
+        var validGuilds = new List<(string Name, ulong Id)>();
+        var invalidGuildIds = new List<ulong>();
+
+        if (DeployGuildList is not null)
         {
-            var loginLogStatusSB = new StringBuilder();
-            loginLogStatusSB.AppendLine($"""
-                ### 服务已启动
-                登录 BOT : {_client.CurrentUser.Username}({_client.CurrentUser.Id})
-                """);
-
-            if (DeployGuildList is not null)
+            foreach (var id in DeployGuildList)
             {
-                var guildInfoList = new List<(IGuild guild, ulong id)>();
-                var invalidConfig = new List<ulong>();
-                foreach (var id in DeployGuildList)
+                var guild = _client.GetGuild(id);
+                if (guild is not null)
                 {
-                    var guild = _client.GetGuild(id);
-
-                    if (guild != null)
-                    {
-                        guildInfoList.Add((guild, id));
-                    }
-                    else
-                    {
-                        _logger.Warning($"警告: 机器人不在配置的服务器 {id} 中，已跳过。");
-                        invalidConfig.Add(id);
-                    }
+                    validGuilds.Add((guild.Name, id));
                 }
-                loginLogStatusSB.AppendLine("部署服务器:");
-                foreach (var guildInfo in guildInfoList)
+                else
                 {
-                    loginLogStatusSB.AppendLine($"""
-                        > - {guildInfo.guild.Name}
-                        > -# ID: {guildInfo.guild.Id}
-                        """);
-                }
-                if (invalidConfig.Count > 0)
-                {
-                    loginLogStatusSB.AppendLine("发现以下无效配置, 当前所登录 BOT 并不处于这些服务器中");
-                    foreach (var guildInfo in guildInfoList)
-                    {
-                        loginLogStatusSB.AppendLine($"> - ID: {guildInfo.guild.Id}: {guildInfo.id}");
-                    }
+                    _logger.Warning("警告: 机器人不在配置的服务器 {GuildId} 中，已跳过。", id);
+                    invalidGuildIds.Add(id);
                 }
             }
+        }
 
-            if (!string.IsNullOrWhiteSpace(appendDescription))
-            {
-                loginLogStatusSB.AppendLine(appendDescription);
-            }
+        var component = BuildLoginNotificationComponent(
+            botName,
+            botId,
+            DeployGuildList is not null ? validGuilds : null,
+            invalidGuildIds,
+            appendDescription,
+            DateTimeOffset.UtcNow);
 
-            var embed = new EmbedBuilder()
-                .WithTitle("Bot 上线通知")
-                .WithDescription(loginLogStatusSB.ToString())
-                .WithTimestamp(DateTimeOffset.UtcNow)
-                .Build();
-
-            await statusMessageChannel.SendMessageAsync(embed: embed);
-            _logger.Info("成功发送登录消息通知");
+        var sent = await _sender.SendChannelComponentAsync(statusChannelId, component, AllowedMentions.None);
+        if (sent is not null)
+        {
+            _logger.Info("成功发送登录消息通知: ChannelId={ChannelId}, MessageId={MessageId}", statusChannelId, sent.Id);
         }
         else
         {
-            _logger.Warning("ReadyAsync 出现异常: 配置的 Status 频道({channelId})不是可发消息频道类型(IMessageChannel)", statusChannelId);
+            _logger.Warning("发送登录消息通知未成功: ChannelId={ChannelId}", statusChannelId);
         }
     }
 
@@ -175,37 +150,130 @@ public sealed class Notifier
             return;
         }
 
-        var statusChannel = await _client.GetChannelAsync(statusChannelId);
-        if (statusChannel is IMessageChannel statusMessageChannel)
-        {
-            var message = await statusMessageChannel.SendMessageAsync(
-                components: MessagePrefab.EntryKey(customId, content));
+        var message = await _sender.SendChannelComponentAsync(
+            statusChannelId,
+            MessagePrefab.EntryKey(customId, content),
+            AllowedMentions.None);
 
+        if (message is not null)
+        {
             _logger.Info("已发送密钥输入提示: ChannelId={ChannelId}, MessageId={MessageId}, CustomId={CustomId}",
                 statusChannelId, message.Id, customId);
         }
         else
         {
-            _logger.Warning("无法发送密钥输入提示: 频道({ChannelId})不存在或不是可发消息频道类型(IMessageChannel)",
-                statusChannelId);
+            _logger.Warning("无法发送密钥输入提示: ChannelId={ChannelId}", statusChannelId);
         }
     }
 
-    public async Task SendAuditMessageToMaintainer(ulong maintainerId, string message)
+    internal static MessageComponent BuildReconnectComponent(
+        string? botName,
+        ulong botId,
+        IReadOnlyList<string>? latencyLogs,
+        IReadOnlyList<string>? connectStateLogs,
+        DateTimeOffset occurredAt)
     {
-        var embed = new EmbedBuilder()
-            .WithTitle("Bot 审计通知")
-            .WithDescription(message)
-            .WithTimestamp(DateTimeOffset.UtcNow)
+        var displayName = string.IsNullOrWhiteSpace(botName) ? "UnknownBot" : botName;
+        var sb = new StringBuilder();
+        sb.AppendLine($"**登录 Bot**: {displayName} (`{botId}`)");
+        sb.AppendLine($"**时间**: <t:{occurredAt.ToUnixTimeSeconds()}:R>");
+        sb.AppendLine("检测到 Bot 客户端在运行时重新连接 Discord API 网关。");
+
+        if (latencyLogs is { Count: > 0 } || connectStateLogs is { Count: > 0 })
+        {
+            var logSb = new StringBuilder();
+            if (latencyLogs is { Count: > 0 })
+            {
+                foreach (var log in latencyLogs)
+                {
+                    logSb.AppendLine(log);
+                }
+            }
+
+            if (connectStateLogs is { Count: > 0 })
+            {
+                foreach (var log in connectStateLogs)
+                {
+                    logSb.AppendLine(log);
+                }
+            }
+
+            var logText = HealthProtoLimits.Truncate(logSb.ToString().TrimEnd(), MaxSectionLength);
+            if (!string.IsNullOrWhiteSpace(logText))
+            {
+                sb.AppendLine();
+                sb.AppendLine("```text");
+                sb.AppendLine(logText);
+                sb.Append("```");
+            }
+        }
+
+        return new ComponentBuilderV2()
+            .WithContainer(container =>
+            {
+                container.WithAccentColor(Color.Gold);
+                container.WithTextDisplay("### 🔄 Bot 客户端重新连接");
+                container.WithSeparator();
+                container.WithTextDisplay(HealthProtoLimits.Truncate(sb.ToString().TrimEnd(), 3500) ?? string.Empty);
+            })
             .Build();
     }
-    
-    public async Task SendAuditMessageToChannel(ulong channelId, string message)
+
+    internal static MessageComponent BuildLoginNotificationComponent(
+        string? botName,
+        ulong botId,
+        IReadOnlyList<(string Name, ulong Id)>? validGuilds,
+        IReadOnlyList<ulong>? invalidGuildIds,
+        string? appendDescription,
+        DateTimeOffset occurredAt)
     {
-        var embed = new EmbedBuilder()
-            .WithTitle("Bot 审计通知")
-            .WithDescription(message)
-            .WithTimestamp(DateTimeOffset.UtcNow)
+        var displayName = string.IsNullOrWhiteSpace(botName) ? "UnknownBot" : botName;
+        var sb = new StringBuilder();
+        sb.AppendLine($"**登录 Bot**: {displayName} (`{botId}`)");
+        sb.AppendLine($"**时间**: <t:{occurredAt.ToUnixTimeSeconds()}:R>");
+
+        if (validGuilds is not null)
+        {
+            sb.AppendLine();
+            sb.AppendLine("**部署服务器**:");
+            if (validGuilds.Count == 0)
+            {
+                sb.AppendLine("> - （无有效部署服务器）");
+            }
+            else
+            {
+                foreach (var (name, id) in validGuilds)
+                {
+                    sb.AppendLine($"> - {name}");
+                    sb.AppendLine($"> -# ID: `{id}`");
+                }
+            }
+        }
+
+        if (invalidGuildIds is { Count: > 0 })
+        {
+            sb.AppendLine();
+            sb.AppendLine("**⚠️ 无效配置（当前 Bot 不在以下服务器中）**:");
+            foreach (var invalidId in invalidGuildIds)
+            {
+                sb.AppendLine($"> - ID: `{invalidId}`");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(appendDescription))
+        {
+            sb.AppendLine();
+            sb.Append(HealthProtoLimits.Truncate(appendDescription.TrimEnd(), MaxSectionLength));
+        }
+
+        return new ComponentBuilderV2()
+            .WithContainer(container =>
+            {
+                container.WithAccentColor(Color.DarkGreen);
+                container.WithTextDisplay("### 🚀 Bot 上线通知");
+                container.WithSeparator();
+                container.WithTextDisplay(HealthProtoLimits.Truncate(sb.ToString().TrimEnd(), 3500) ?? string.Empty);
+            })
             .Build();
     }
 }
