@@ -12,21 +12,29 @@
     <Project Path="Discord.Net/src/Discord.Net.Webhook/Discord.Net.Webhook.csproj" />
     <Project Path="Discord.Net/src/Discord.Net.WebSocket/Discord.Net.WebSocket.csproj" />
   </Folder>
+  <Folder Name="/Discord.Net/tools/">
+    <Project Path="Discord.Net/tools/Discord.Net.Dave/Discord.Net.Dave.csproj" />
+  </Folder>
   <Folder Name="/src/">
     <Project Path="src/Lunarium.Bot.AI/Lunarium.Bot.AI.csproj" />
+    <Project Path="src/Lunarium.Bot.AI.Interaction/Lunarium.Bot.AI.Interaction.csproj" />
     <Project Path="src/Lunarium.Bot.Archive/Lunarium.Bot.Archive.csproj" />
     <Project Path="src/Lunarium.Bot.DataCenter/Lunarium.Bot.DataCenter.csproj" />
     <Project Path="src/Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj" />
     <Project Path="src/Lunarium.Bot.Lum/Lunarium.Bot.Lum.csproj" />
+    <Project Path="src/Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj" />
     <Project Path="src/Lunarium.Bot.SearchBot/Lunarium.Bot.SearchBot.csproj" />
     <Project Path="src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj" />
+    <Project Path="src/Lunarium.Bot.Moderation/Lunarium.Bot.Moderation.csproj" />
   </Folder>
   <Folder Name="/src/_template/">
     <Project Path="src/_template/Lunarium.Bot.Template.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Lunarium.Bot.AI.Tests/Lunarium.Bot.AI.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Framework.Tests/Lunarium.Bot.Framework.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Proto.Tests/Lunarium.Bot.Proto.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Archive.Tests/Lunarium.Bot.Archive.Tests.csproj" />
+    <Project Path="tests/Lunarium.Bot.Moderation.Tests/Lunarium.Bot.Moderation.Tests.csproj" />
   </Folder>
 </Solution>
