@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
@@ -35,6 +37,7 @@ public class TicketManager : IAsyncDisposable
     public const string DataDirectory = "storage";
 
     private readonly ILogger _logger;
+    private readonly ITicketHealthReporter _healthReporter;
     private readonly TicketLocalData _localData;
     private readonly TicketCooldownStore _cooldowns;
     private readonly KeyValueStore _cacheStore;
@@ -46,15 +49,26 @@ public class TicketManager : IAsyncDisposable
     private volatile bool _isDisposed = false;
 
     public TicketManager(ILogger logger, TicketLocalData localData, TicketCooldownStore cooldowns)
+        : this(logger, localData, cooldowns, healthReporter: null, kvStorageDirectory: null)
+    {
+    }
+
+    internal TicketManager(
+        ILogger logger,
+        TicketLocalData localData,
+        TicketCooldownStore cooldowns,
+        ITicketHealthReporter? healthReporter = null,
+        string? kvStorageDirectory = null)
     {
         _logger = logger.ForContext("TicketService.TicketManager");
+        _healthReporter = healthReporter ?? NullTicketHealthReporter.Instance;
         _localData = localData;
         _cooldowns = cooldowns;
         _cacheStore = new(
             cacheNamespace: "TicketId",
             logError: HandleOnError,
             allowCorruptRebuild: false,
-            storageDirectory: DataDirectory);
+            storageDirectory: kvStorageDirectory ?? localData.RootDirectory);
 
         _ticketId.LastTicketId = _cacheStore.Get<int>("TicketId", 0);
     }
@@ -173,10 +187,17 @@ public class TicketManager : IAsyncDisposable
             try
             {
                 await _cooldowns.SaveAsync();
+                _healthReporter.ResolveIncidentIfActive("Storage", "cooldown-save", "冷却记录写盘已恢复正常");
             }
             catch (Exception ex)
             {
                 _logger.Error(ex, "保存冷却记录失败（内存中的冷却仍然生效，重启后会丢失）");
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Error,
+                    "保存冷却记录失败",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "cooldown-save");
             }
 
             _logger.Info("工单已创建: {Ticket} GuildId={GuildId} Type={Type} Category={Category} 创建人={CreatorId}",
@@ -279,6 +300,12 @@ public class TicketManager : IAsyncDisposable
     private void HandleOnError(Exception ex)
     {
         _logger.Error(ex, "内部缓存储存发生错误");
+        _healthReporter.ReportIncident(
+            "Storage",
+            IncidentSeverity.Error,
+            "工单发号器 KeyValueStore 异常",
+            $"{ex.GetType().Name}: {ex.Message}",
+            "kv-store-error");
     }
 
     public async ValueTask DisposeAsync()

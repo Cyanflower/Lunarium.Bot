@@ -3,6 +3,8 @@ using Lunarium.Logging;
 using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework;
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Bot.Ticket.TicketService;
 using Lunarium.Bot.Ticket.AppInteraction;
@@ -32,6 +34,7 @@ public class TicketBotService : IHostedService
     private readonly InteractionService _interactions;
     private readonly DiscordLogAdapter _discordLogAdapter;
     private readonly HealthMonitor _healthMonitoring;
+    private readonly ITicketHealthReporter _healthReporter;
     private readonly Notifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly TicketManager _ticketManager;
@@ -56,6 +59,7 @@ public class TicketBotService : IHostedService
             _client = _privateServices.GetRequiredService<DiscordSocketClient>();
             _interactions = _privateServices.GetRequiredService<InteractionService>();
             _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _healthReporter = _privateServices.GetRequiredService<ITicketHealthReporter>();
             _notifier = _privateServices.GetRequiredService<Notifier>();
             _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
             _ticketManager = _privateServices.GetRequiredService<TicketManager>();
@@ -76,16 +80,26 @@ public class TicketBotService : IHostedService
 
         var services = new ServiceCollection()
             // ==== 核心部分 ====
-            // 注册日志
-            .AddSingleton(logger)
-            // 注册 ConfigLoader
-            .AddSingleton<ConfigLoader<TicketConfig>>()
             // 注册 Discord 客户端，并按需配置代理
             // MessageContent 是特权意图（需在开发者后台开启），工单归档/对话抓取必须读取正文
             .AddDiscordSocketClient(proxyUrl, config =>
             {
                 config.GatewayIntents = GatewayIntents.AllUnprivileged | GatewayIntents.MessageContent;
             })
+            .AddSingleton<ConfigLoader<TicketConfig>>();
+
+        return RegisterTicketCoreServices(services, logger, proxyUrl).BuildServiceProvider();
+    }
+
+    internal static IServiceCollection RegisterTicketCoreServices(
+        IServiceCollection services,
+        ILogger logger,
+        ProxyUrl? proxyUrl = null,
+        string? storageDirectory = null)
+    {
+        return services
+            // 注册日志
+            .AddSingleton(logger)
             // 注册交互服务
             .AddInteractionService()
             // 注册可选支持服务
@@ -93,33 +107,73 @@ public class TicketBotService : IHostedService
             .AddStatusNotifier()
             .AddCommandSynchronizer()
             .AddHealthMonitor<TicketConfig>()
+            .AddSingleton<ITicketHealthReporter>(sp =>
+                new TicketHealthReporter(sp.GetRequiredService<HealthMonitor>()))
             .AddSessionManager()
             // ==== 业务部分 ====
             // 工单本地存储（纯 IO）与业务编排（发号 / 索引 / 落盘）
-            .AddSingleton<TicketLocalData>()
-            .AddSingleton<TicketCooldownStore>()
-            .AddSingleton<TicketManager>()
+            .AddSingleton(sp =>
+                storageDirectory is null
+                    ? new TicketLocalData(
+                        sp.GetRequiredService<ILogger>(),
+                        sp.GetRequiredService<ITicketHealthReporter>())
+                    : new TicketLocalData(
+                        sp.GetRequiredService<ILogger>(),
+                        storageDirectory,
+                        sp.GetRequiredService<ITicketHealthReporter>()))
+            .AddSingleton(sp => new TicketCooldownStore(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<TicketLocalData>(),
+                sp.GetRequiredService<ITicketHealthReporter>()))
+            .AddSingleton(sp => new TicketManager(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<TicketLocalData>(),
+                sp.GetRequiredService<TicketCooldownStore>(),
+                sp.GetRequiredService<ITicketHealthReporter>(),
+                storageDirectory))
             // 工单卡片投递与 LLM 审核建议
-            .AddSingleton<TicketSuggestionService>()
-            .AddSingleton<TicketCardService>()
-            // 审核通过 / 拒绝的生命周期编排
-            .AddSingleton<TicketWorkflowService>()
+            .AddSingleton(sp => new TicketSuggestionService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ConfigLoader<TicketConfig>>(),
+                sp.GetRequiredService<IAiClient>(),
+                sp.GetRequiredService<ITicketHealthReporter>()))
+            .AddSingleton(sp => new TicketCardService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<TicketManager>(),
+                sp.GetRequiredService<TicketSuggestionService>(),
+                sp.GetRequiredService<ITicketHealthReporter>()))
             // 归档：资源下载 / 对话抓取 / HTML+ZIP 打包
             .AddSingleton<TicketResourceDownloader>()
             .AddSingleton<TicketCrawler>()
             .AddSingleton<TicketArchiveService>()
             // 归档频道删除队列（跨重启）
-            .AddSingleton<TicketDeletionQueue>()
+            .AddSingleton(sp => new TicketDeletionQueue(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<TicketLocalData>(),
+                sp.GetRequiredService<ITicketHealthReporter>()))
+            // 审核通过 / 拒绝的生命周期编排
+            .AddSingleton(sp => new TicketWorkflowService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<TicketManager>(),
+                sp.GetRequiredService<TicketCrawler>(),
+                sp.GetRequiredService<TicketArchiveService>(),
+                sp.GetRequiredService<TicketDeletionQueue>(),
+                sp.GetRequiredService<ITicketHealthReporter>()))
             // 自动通过后的“无人回复”安抚（固定文案，定时驱动）
             .AddSingleton<TicketSootheService>()
             // 启动对账 + 自动通过 + 自动安抚后台任务
-            .AddSingleton<TicketMaintenanceService>()
+            .AddSingleton(sp => new TicketMaintenanceService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<DiscordSocketClient>(),
+                sp.GetRequiredService<ConfigLoader<TicketConfig>>(),
+                sp.GetRequiredService<TicketManager>(),
+                sp.GetRequiredService<TicketWorkflowService>(),
+                sp.GetRequiredService<TicketCardService>(),
+                sp.GetRequiredService<TicketDeletionQueue>(),
+                sp.GetRequiredService<TicketSootheService>(),
+                sp.GetRequiredService<ITicketHealthReporter>()))
             .AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<TicketConfig>>().Value.AiConfig)
-            .AddLunariumAiInteraction<TicketConfig>()
-            // 构建 DI
-            .BuildServiceProvider();
-
-        return services;
+            .AddLunariumAiInteraction<TicketConfig>();
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -179,6 +233,7 @@ public class TicketBotService : IHostedService
         _client.MessageReceived -= HandleMessageCommandAsync;
 
         _healthMonitoring.RemoveConnectEventHandler();
+        await _healthMonitoring.StopReportingAsync("GracefulShutdown", CancellationToken.None);
 
         await _maintenance.StopAsync(CancellationToken.None);
 
@@ -195,11 +250,14 @@ public class TicketBotService : IHostedService
 
     private async Task ReadyAsync()
     {
+        var wasFirstTime = _isFirstTime;
         try
         {
             _logger.Info("🎉 Bot 已就绪！已连接为: {_client.CurrentUser.Username}#{_client.CurrentUser.Discriminator}", _client.CurrentUser.Username, _client.CurrentUser.Discriminator);
             if (_isFirstTime == true)
             {
+                // 注册周期维护任务声明后再启动健康上报
+                _maintenance.RegisterHealthJobs();
                 // 注册连接事件处理器(否则连接状态队列恒为空)
                 _healthMonitoring.AddConnectEventHandler();
                 _isFirstTime = false;
@@ -234,6 +292,12 @@ public class TicketBotService : IHostedService
         catch (Exception ex)
         {
             _logger.Error(ex, "ReadyAsync 出现异常:");
+            _healthReporter.ReportIncident(
+                "Lifecycle",
+                wasFirstTime ? IncidentSeverity.Critical : IncidentSeverity.Error,
+                wasFirstTime ? "TicketBot 首次就绪初始化失败" : "TicketBot 重连就绪处理失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "ready-init-fail");
         }
 
     }

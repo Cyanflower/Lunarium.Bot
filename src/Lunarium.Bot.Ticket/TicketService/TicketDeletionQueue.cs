@@ -2,6 +2,8 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Ticket.TicketService;
@@ -67,14 +69,24 @@ public sealed class TicketDeletionQueue
     });
 
     private readonly ILogger _logger;
+    private readonly ITicketHealthReporter _healthReporter;
     private readonly string _filePath;
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly List<PendingDeletion> _entries = new();
 
     public TicketDeletionQueue(ILogger logger, TicketLocalData localData)
+        : this(logger, localData, healthReporter: null)
+    {
+    }
+
+    internal TicketDeletionQueue(
+        ILogger logger,
+        TicketLocalData localData,
+        ITicketHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("TicketService.TicketDeletionQueue");
+        _healthReporter = healthReporter ?? NullTicketHealthReporter.Instance;
         _filePath = Path.Combine(localData.RootDirectory, "pending-deletions.json");
     }
 
@@ -112,6 +124,12 @@ public sealed class TicketDeletionQueue
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.Error(ex, "加载删除队列失败，按空队列启动: {Path}", _filePath);
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Warning,
+                    "删除队列文件损坏已按空队列启动",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "deletion-queue-load");
             }
         }
     }

@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Logging;
 
@@ -30,16 +32,30 @@ public sealed class TicketLocalData
     public const string TicketFileName = "ticket.json";
 
     private readonly ILogger _logger;
+    private readonly ITicketHealthReporter _healthReporter;
     private readonly string _root;
     private readonly string _activeRoot;
     private readonly string _archiveRoot;
 
     public TicketLocalData(ILogger logger)
+        : this(logger, healthReporter: null)
+    {
+    }
+
+    internal TicketLocalData(ILogger logger, ITicketHealthReporter? healthReporter)
+        : this(
+            logger,
+            Path.GetFullPath(TicketManager.DataDirectory, AppContext.BaseDirectory),
+            healthReporter)
+    {
+    }
+
+    internal TicketLocalData(ILogger logger, string rootDirectory, ITicketHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("TicketService.TicketLocalData");
+        _healthReporter = healthReporter ?? NullTicketHealthReporter.Instance;
 
-        _root = Path.TrimEndingDirectorySeparator(
-            Path.GetFullPath(TicketManager.DataDirectory, AppContext.BaseDirectory));
+        _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDirectory));
         _activeRoot = Path.Combine(_root, ActiveDirectoryName);
         _archiveRoot = Path.Combine(_root, ArchiveDirectoryName);
     }
@@ -266,6 +282,12 @@ public sealed class TicketLocalData
         {
             // 单张力损不应拖死整个 Bot：记录后跳过，人工修复
             _logger.Error(ex, "加载工单文件失败，已跳过: {Path}", path);
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Error,
+                "工单数据文件损坏无法加载",
+                $"路径: {Path.GetFileName(Path.GetDirectoryName(path) ?? string.Empty)}/{Path.GetFileName(path)}\n错误: {ex.GetType().Name}: {ex.Message}",
+                "ticket-load-corrupt");
             return null;
         }
     }

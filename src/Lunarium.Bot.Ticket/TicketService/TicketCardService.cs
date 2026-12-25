@@ -2,7 +2,9 @@ using Discord;
 using Discord.WebSocket;
 
 using Lunarium.Bot.Framework;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Bot.Ticket.Component;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Logging;
 
@@ -43,16 +45,27 @@ public sealed class TicketCardService
     private readonly ILogger _logger;
     private readonly TicketManager _ticketManager;
     private readonly TicketSuggestionService _suggestionService;
+    private readonly ITicketHealthReporter _healthReporter;
     private readonly AsyncRetryPolicy _retryPolicy;
 
     public TicketCardService(
         ILogger logger,
         TicketManager ticketManager,
         TicketSuggestionService suggestionService)
+        : this(logger, ticketManager, suggestionService, healthReporter: null)
+    {
+    }
+
+    internal TicketCardService(
+        ILogger logger,
+        TicketManager ticketManager,
+        TicketSuggestionService suggestionService,
+        ITicketHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("TicketService.TicketCardService");
         _ticketManager = ticketManager;
         _suggestionService = suggestionService;
+        _healthReporter = healthReporter ?? NullTicketHealthReporter.Instance;
         _retryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(_logger);
     }
 
@@ -87,11 +100,23 @@ public sealed class TicketCardService
 
     private async Task<bool> PublishStatusCardAsync(SocketGuild guild, ulong channelId, TicketData ticket)
     {
+        if (channelId == 0)
+        {
+            _logger.Warning("投诉记录频道未配置，跳过状态卡片: {Ticket}", ticket);
+            return false;
+        }
+
         var channel = ResolveTextChannel(guild, channelId);
         if (channel is null)
         {
             _logger.Warning("投诉记录频道无效或不是文字频道，跳过状态卡片: {Ticket} ChannelId={ChannelId}",
                 ticket, channelId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Warning,
+                "工单状态频道配置无效",
+                $"工单 {ticket}（GuildId={guild.Id}, ChannelId={channelId}）目标频道不存在或不是文字频道。",
+                $"card-status-fail:{guild.Id}");
             return false;
         }
 
@@ -104,6 +129,7 @@ public sealed class TicketCardService
             ticket.StatusMessageId = message.Id;
             await _ticketManager.SaveAsync(ticket);
 
+            _healthReporter.ResolveIncidentIfActive("Discord", $"card-status-fail:{guild.Id}", "工单状态卡片投递已恢复正常");
             _logger.Info("状态卡片已发送: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
                 ticket, channel.Id, message.Id);
             return true;
@@ -111,6 +137,12 @@ public sealed class TicketCardService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.Error(ex, "发送状态卡片失败: {Ticket} ChannelId={ChannelId}", ticket, channel.Id);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Warning,
+                "发送工单状态卡片失败",
+                $"工单 {ticket}（GuildId={guild.Id}, ChannelId={channel.Id}）: {ex.GetType().Name}: {ex.Message}",
+                $"card-status-fail:{guild.Id}");
             return false;
         }
     }
@@ -122,6 +154,12 @@ public sealed class TicketCardService
         {
             _logger.Warning("审核频道无效或不是文字频道，跳过审核卡片: {Ticket} ChannelId={ChannelId}",
                 ticket, channelId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                "工单审核频道配置无效",
+                $"工单 {ticket}（GuildId={guild.Id}, ChannelId={channelId}）目标频道不存在或不是文字频道，管理组将无法收到新工单通知。",
+                $"card-audit-fail:{guild.Id}");
             return false;
         }
 
@@ -143,6 +181,7 @@ public sealed class TicketCardService
             ticket.AuditMessageId = message.Id;
             await _ticketManager.SaveAsync(ticket);
 
+            _healthReporter.ResolveIncidentIfActive("Discord", $"card-audit-fail:{guild.Id}", "工单审核卡片投递已恢复正常");
             _logger.Info("审核卡片已发送: {Ticket} ChannelId={ChannelId} MessageId={MessageId}",
                 ticket, channel.Id, message.Id);
             return true;
@@ -150,6 +189,12 @@ public sealed class TicketCardService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.Error(ex, "发送审核卡片失败: {Ticket} ChannelId={ChannelId}", ticket, channel.Id);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                "发送工单审核卡片失败",
+                $"工单 {ticket}（GuildId={guild.Id}, ChannelId={channel.Id}）: {ex.GetType().Name}: {ex.Message}",
+                $"card-audit-fail:{guild.Id}");
             return false;
         }
     }

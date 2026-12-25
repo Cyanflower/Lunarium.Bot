@@ -9,6 +9,8 @@ using Lunarium.Bot.Ticket.Model;
 using Lunarium.Bot.Framework.Interaction;
 using Lunarium.Bot.Ticket.InteractionSession;
 using Lunarium.Bot.Framework;
+using Lunarium.Bot.Framework.Health;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Bot.Ticket.Component;
 using Lunarium.Common.UID;
 using Lunarium.Bot.Ticket.TicketService;
@@ -29,17 +31,20 @@ public sealed class TicketModalHandle : InteractionModuleBase<SocketInteractionC
     private readonly ConfigLoader<TicketConfig> _configLoader;
     private readonly TicketManager _ticketManager;
     private readonly TicketCardService _ticketCardService;
+    private readonly HealthMonitor _healthMonitor;
 
     public TicketModalHandle(
         ILogger logger,
         ConfigLoader<TicketConfig> configLoader,
         TicketManager ticketManager,
-        TicketCardService ticketCardService)
+        TicketCardService ticketCardService,
+        HealthMonitor healthMonitor)
     {
         _logger = logger.ForContext("AppInteraction.TicketModalHandle");
         _configLoader = configLoader;
         _ticketManager = ticketManager;
         _ticketCardService = ticketCardService;
+        _healthMonitor = healthMonitor;
     }
 
     [ModalInteraction(ComponentTemplate.ComplaintModal.ModalCustomId)]
@@ -198,6 +203,12 @@ public sealed class TicketModalHandle : InteractionModuleBase<SocketInteractionC
         catch (Exception ex)
         {
             track.Error(ex);
+            _healthMonitor.ReportIncident(
+                "Interaction",
+                IncidentSeverity.Error,
+                "提交工单处理发生内部错误",
+                $"GuildId={Context.Guild?.Id ?? 0}, UserId={Context.User.Id}, Action={actionCustomId}: {ex.GetType().Name}: {ex.Message}",
+                $"ticket-submit:{Context.Guild?.Id ?? 0}");
 
             // 已经 DeferAsync 过，必须给用户一个明确的结束态，避免交互一直转圈
             try

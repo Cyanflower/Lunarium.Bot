@@ -2,7 +2,9 @@ using Discord;
 using Discord.WebSocket;
 
 using Lunarium.Bot.Framework;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Bot.Ticket.Component;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Logging;
 
@@ -99,6 +101,7 @@ public sealed class TicketWorkflowService
     private readonly TicketCrawler _crawler;
     private readonly TicketArchiveService _archiveService;
     private readonly TicketDeletionQueue _deletions;
+    private readonly ITicketHealthReporter _healthReporter;
     private readonly AsyncRetryPolicy _retryPolicy;
 
     /// <summary>审计日志：通过/拒绝/关闭/归档等写操作只进 Audit.log。</summary>
@@ -110,6 +113,17 @@ public sealed class TicketWorkflowService
         TicketCrawler crawler,
         TicketArchiveService archiveService,
         TicketDeletionQueue deletions)
+        : this(logger, ticketManager, crawler, archiveService, deletions, healthReporter: null)
+    {
+    }
+
+    internal TicketWorkflowService(
+        ILogger logger,
+        TicketManager ticketManager,
+        TicketCrawler crawler,
+        TicketArchiveService archiveService,
+        TicketDeletionQueue deletions,
+        ITicketHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("TicketService.TicketWorkflowService");
         _audit = logger.ForContext("Audit.TicketWorkflow");
@@ -117,6 +131,7 @@ public sealed class TicketWorkflowService
         _crawler = crawler;
         _archiveService = archiveService;
         _deletions = deletions;
+        _healthReporter = healthReporter ?? NullTicketHealthReporter.Instance;
         _retryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(_logger);
     }
 
@@ -304,10 +319,17 @@ public sealed class TicketWorkflowService
             {
                 await _crawler.CrawlAsync(source, ticket);
                 await _ticketManager.SaveAsync(ticket);
+                _healthReporter.ResolveIncidentIfActive("Ticket", $"archive-crawl:{guild.Id}", "归档对话抓取已恢复正常");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.Error(ex, "归档前抓取对话失败: {Ticket}", ticket);
+                _healthReporter.ReportIncident(
+                    "Ticket",
+                    IncidentSeverity.Error,
+                    "归档前抓取工单对话失败",
+                    $"工单 {ticket}（GuildId={guild.Id}）归档已中止: {ex.GetType().Name}: {ex.Message}",
+                    $"archive-crawl:{guild.Id}");
                 ticket.ArchiveInfo = null;
                 return WorkflowResult.Fail("抓取工单对话失败，请稍后重试");
             }
@@ -322,10 +344,17 @@ public sealed class TicketWorkflowService
         try
         {
             await _archiveService.EnsureArchiveZipAsync(ticket);
+            _healthReporter.ResolveIncidentIfActive("Ticket", $"archive-zip:{guild.Id}", "工单归档 ZIP 打包已恢复正常");
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "归档打包失败，稍后可重试: {Ticket}", ticket);
+            _healthReporter.ReportIncident(
+                "Ticket",
+                IncidentSeverity.Warning,
+                "工单归档 ZIP 打包失败",
+                $"工单 {ticket}（GuildId={guild.Id}）: {ex.GetType().Name}: {ex.Message}",
+                $"archive-zip:{guild.Id}");
         }
 
         // 先通告再收权限，保证频道里能看到最后一条
@@ -348,10 +377,17 @@ public sealed class TicketWorkflowService
                 try
                 {
                     await _deletions.SaveAsync();
+                    _healthReporter.ResolveIncidentIfActive("Storage", "deletion-queue-save", "归档删除队列写盘已恢复正常");
                 }
                 catch (Exception ex)
                 {
                     _logger.Error(ex, "保存删除队列失败（重启后将不会继续删除该频道）: {Ticket}", ticket);
+                    _healthReporter.ReportIncident(
+                        "Storage",
+                        IncidentSeverity.Error,
+                        "保存归档删除队列失败",
+                        $"工单 {ticket}（GuildId={guild.Id}）: {ex.GetType().Name}: {ex.Message}",
+                        "deletion-queue-save");
                 }
             }
             else
@@ -376,6 +412,12 @@ public sealed class TicketWorkflowService
         if (guild.GetChannel(config.TicketCategory) is not ICategoryChannel category)
         {
             _logger.Warning("工单频道分组不存在: {Ticket} CategoryId={CategoryId}", ticket, config.TicketCategory);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                "工单频道分组不存在",
+                $"工单 {ticket}（GuildId={guild.Id}, CategoryId={config.TicketCategory}）无法创建工单频道。",
+                $"channel-create:{guild.Id}");
             return null;
         }
 
@@ -386,6 +428,7 @@ public sealed class TicketWorkflowService
         if (existing is not null)
         {
             _logger.Warning("发现同名工单频道，直接接管: {Ticket} ChannelId={ChannelId}", ticket, existing.Id);
+            _healthReporter.ResolveIncidentIfActive("Discord", $"channel-create:{guild.Id}", "创建工单频道已恢复正常");
             return existing;
         }
 
@@ -401,6 +444,7 @@ public sealed class TicketWorkflowService
                 props.IsNsfw = true;
             }));
 
+            _healthReporter.ResolveIncidentIfActive("Discord", $"channel-create:{guild.Id}", "创建工单频道已恢复正常");
             _logger.Info("工单频道已创建: {Ticket} ChannelId={ChannelId} ChannelName={ChannelName}",
                 ticket, channel.Id, name);
             return channel;
@@ -408,6 +452,12 @@ public sealed class TicketWorkflowService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.Error(ex, "创建工单频道失败: {Ticket} ChannelName={ChannelName}", ticket, name);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                "创建工单频道失败",
+                $"工单 {ticket}（GuildId={guild.Id}, ChannelName={name}）: {ex.GetType().Name}: {ex.Message}",
+                $"channel-create:{guild.Id}");
             return null;
         }
     }

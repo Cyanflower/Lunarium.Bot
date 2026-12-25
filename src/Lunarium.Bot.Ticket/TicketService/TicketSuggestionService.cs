@@ -1,5 +1,7 @@
 using Lunarium.Bot.AI;
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Bot.Ticket.Health;
 using Lunarium.Bot.Ticket.Model;
 using Lunarium.Logging;
 
@@ -17,15 +19,26 @@ public sealed class TicketSuggestionService
     private readonly ILogger _logger;
     private readonly ConfigLoader<TicketConfig> _configLoader;
     private readonly IAiClient _ai;
+    private readonly ITicketHealthReporter _healthReporter;
 
     public TicketSuggestionService(
         ILogger logger,
         ConfigLoader<TicketConfig> configLoader,
         IAiClient ai)
+        : this(logger, configLoader, ai, healthReporter: null)
+    {
+    }
+
+    internal TicketSuggestionService(
+        ILogger logger,
+        ConfigLoader<TicketConfig> configLoader,
+        IAiClient ai,
+        ITicketHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("TicketService.TicketSuggestionService");
         _configLoader = configLoader;
         _ai = ai;
+        _healthReporter = healthReporter ?? NullTicketHealthReporter.Instance;
     }
 
     /// <summary>AI 建议开关已启用且已配置可用 API Key；未启用时调用方应直接跳过。</summary>
@@ -75,16 +88,59 @@ public sealed class TicketSuggestionService
             _logger.Info("LLM 建议已生成: {Ticket} 建议={Suggestion} 建议拒绝={HasRejectReason}",
                 ticket, suggestion.Suggestion, suggestion.RejectReason is not null);
 
+            _healthReporter.ResolveIncidentIfActive("AI", "ai-auth", "LLM 审核建议鉴权已恢复正常");
+            _healthReporter.ResolveIncidentIfActive("AI", "ai-balance", "LLM 审核建议余额已恢复正常");
+            _healthReporter.ResolveIncidentIfActive("AI", "ai-transient", "LLM 审核建议调用已恢复正常");
+
             return suggestion;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.Warning("LLM 建议生成超时（{Timeout} 秒）: {Ticket}", suggestTimeout.TotalSeconds, ticket);
+            _healthReporter.ReportIncident(
+                "AI",
+                IncidentSeverity.Warning,
+                "LLM 审核建议生成超时",
+                $"工单 {ticket}，超时阈值 {suggestTimeout.TotalSeconds:F0}s",
+                "ai-transient");
+            return null;
+        }
+        catch (AiAuthenticationException ex)
+        {
+            _logger.Error(ex, "LLM 建议生成鉴权失败: {Ticket}", ticket);
+            _healthReporter.ReportIncident(
+                "AI",
+                IncidentSeverity.Error,
+                "LLM API 密钥鉴权失败",
+                $"工单 {ticket}: {ex.Message}",
+                "ai-auth");
+            return null;
+        }
+        catch (AiInsufficientBalanceException ex)
+        {
+            _logger.Error(ex, "LLM 建议生成失败（余额不足）: {Ticket}", ticket);
+            _healthReporter.ReportIncident(
+                "AI",
+                IncidentSeverity.Error,
+                "LLM 账户余额不足",
+                $"工单 {ticket}: {ex.Message}",
+                "ai-balance");
+            return null;
+        }
+        catch (AiNotConfiguredException ex)
+        {
+            _logger.Warning("LLM 未配置 API Key，跳过建议生成: {Ticket} {Message}", ticket, ex.Message);
             return null;
         }
         catch (AiException ex)
         {
             _logger.Warning("LLM 建议生成失败: {Ticket} {ErrorType}: {Message}", ticket, ex.GetType().Name, ex.Message);
+            _healthReporter.ReportIncident(
+                "AI",
+                IncidentSeverity.Warning,
+                "LLM 审核建议生成失败",
+                $"工单 {ticket} ({ex.GetType().Name}): {ex.Message}",
+                "ai-transient");
             return null;
         }
     }
