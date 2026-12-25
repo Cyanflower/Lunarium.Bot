@@ -176,9 +176,9 @@ if (job is not null)
 
 | 项目 | 状态 |
 | --- | --- |
-| `Lunarium.Bot.Framework` | csproj 引用 `Lunarium.Scheduler`，`Notifier.cs` / `HealthMonitoring.cs` 各有一行未使用的 `using Lunarium.Scheduler;`，实际未使用调度器 |
+| `Lunarium.Bot.Framework` | `HealthMonitoring.cs` 已通过 `RegisterScheduledJobs` / `RunScheduledJobAsync` 接入 `LunariumScheduler`（自动读取任务名与 `NextRun`） |
 | `Lunarium.Bot.DataCenter` | 现有真实消费者：Program 四段式 + Framework 私有容器 + `Lunarium.Logging` + `Lunarium.Scheduler`；`SchedulerJob/*` 实现 `IAsyncJob`，`StartAsync` 注册并启动、`StopAsync` 调用 `Stop()`（未调用 `DisposeAsync()`）；剩余 ConfigLoader / AuthUtils / 消息模板仍是旧写法，不要照抄 |
-| `Lunarium.Bot.Moderation` | 真实消费者：`GhostBumpScanJob`（`IJob`）/ `CacheMaintenanceJob`（`IAsyncJob`）在私有容器内按间隔调度；`StopAsync` 先 `Stop()` 再 `await DisposeAsync()`，随后释放私有容器 |
+| `Lunarium.Bot.Moderation` | 真实消费者：`CacheMaintenanceJob` / `ModerationCaseArchiveJob`（均为 `IAsyncJob`）在私有容器内按间隔调度，并接入 `HealthMonitor` 任务上报；`StopAsync` 先 `Stop()` 再 `await DisposeAsync()`，随后释放私有容器 |
 | `Lunarium.Bot.SearchBot` | 仍引用已删除的 `Lunarium.Bot.Scheduler`，与 NuGet 版 API 不一致，当前无法编译 |
 | `Lunarium.Bot.Ticket` / `_template` | 尚未使用 Scheduler；新代码接入请按 §3 的私有容器模式 |
 

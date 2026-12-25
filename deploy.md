@@ -14,6 +14,8 @@
 |---|---|---|---|
 | Ticket | `Lunarium.Bot.Ticket` | `/home/cyanflower/services/Lunarium.Bot/Lunarium.Bot.Ticket` | `lunariumbot-ticket` |
 | Archive | `Lunarium.Bot.Archive` | `…/Lunarium.Bot.Archive` | `lunariumbot-archive` |
+| Moderation | `Lunarium.Bot.Moderation` | `…/Lunarium.Bot.Moderation` | `lunariumbot-moderation` |
+| HealthMonitor | `Lunarium.Bot.HealthMonitor` | `…/Lunarium.Bot.HealthMonitor` | `lunariumbot-healthmonitor` |
 | DataCenter | `Lunarium.Bot.DataCenter` | `…/Lunarium.Bot.DataCenter` | `lunariumbot-datacenter` |
 
 SSH 别名 **`BotCenterVPS-Jump`**（`User=cyanflower`，`Port 22`，`ProxyJump Lunarium-Orbit`，`BatchMode` 可用）。
@@ -69,7 +71,7 @@ Host BotCenterVPS-Jump
 ```bash
 ssh BotCenterVPS-Jump '
   echo "--- 单元 ---"
-  for u in lunariumbot-ticket lunariumbot-archive lunariumbot-datacenter; do
+  for u in lunariumbot-healthmonitor lunariumbot-ticket lunariumbot-archive lunariumbot-moderation lunariumbot-datacenter; do
     printf "%-28s %-8s %s\n" "$u" "$(systemctl --user is-active $u)" \
       "$(systemctl --user show $u -p ExecStart --value | sed "s/.*path=//;s/ ;.*//")"
   done
@@ -101,7 +103,7 @@ ssh BotCenterVPS-Jump '
 | 开机自启 | `loginctl` linger 已开启（`Linger=yes`） |
 | 服务器运行时 | **没有 .NET**，只能跑自包含单文件 |
 | 单文件解压目录 | 单元里设了 `DOTNET_BUNDLE_EXTRACT_BASE_DIR=<部署目录>/.bundle` |
-| Token 位置 | 标准 Bot 支持 `DeployerConfig.BotTokenFile` 独立 `0600` 绝对路径密钥文件（优先）或回落到 `~/.config/lunariumbot/<slug>.env` 环境变量（`600 cyanflower:cyanflower`，slug = ticket / archive / datacenter） |
+| Token 位置 | 标准 Bot 支持 `DeployerConfig.BotTokenFile` 独立 `0600` 绝对路径密钥文件（优先）或回落到 `~/.config/lunariumbot/<slug>.env` 环境变量（`600 cyanflower:cyanflower`，slug = ticket / archive / moderation / healthmonitor / datacenter） |
 | 服务依赖 | 单元 `After=`/`Wants=` 含用户单元 `LunariumBot.NET.DB.service` |
 | 停机预算 | 单元 `TimeoutStopSec=150`，程序 `ShutdownTimeout=120` |
 | 重启策略 | `Restart=always` + `RestartSec=10` + `StartLimitIntervalSec=300`/`Burst=10` |
@@ -160,7 +162,7 @@ dotnet publish src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj \
 
 CLI：`python3 build-deploy-tools/deploy.py build Ticket`
 
-**通过标准**：`rm` 后的目录里只包含 1 个可执行文件 + 配置模板——采用统一 `HealthConfig` 的标准 Bot（`Ticket` / `Archive` / `Moderation` / `_template`）共 **2 个文件**（可执行 + `appsettings.template.json`）；仍使用独立健康配置文件的存量 Bot（如 `DataCenter`）共 **3 个文件**（另含 `appsettings.health.template.json`）。出现 `.dll` / `.pdb` 即为发布形态错误，停下。
+**通过标准**：`rm` 后的目录里只包含 1 个可执行文件 + 配置模板——采用统一 `HealthConfig` 的标准 Bot（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `_template`）共 **2 个文件**（可执行 + `appsettings.template.json`）；仍使用独立健康配置文件的存量 Bot（如 `DataCenter`）共 **3 个文件**（另含 `appsettings.health.template.json`）。出现 `.dll` / `.pdb` 即为发布形态错误，停下。
 
 ### Step 2 剔除本地配置
 
@@ -330,4 +332,4 @@ ssh BotCenterVPS-Jump '
 2. `appsettings*`、`Logs/`、`storage/`、`.bundle/` 是否原样存在（mtime 不变）？
 3. 单元文件是否未被修改（除显式获准）？
 4. 回滚点是否创建、路径是否写进报告？
-5. 三个服务的最终状态（`systemctl --user is-active`）是否都还是 `active`（含**未部署**的那些）？
+5. 全部五个服务的最终状态（`systemctl --user is-active`）是否都还是 `active`（含**未部署**的那些）？
