@@ -22,6 +22,7 @@
     <Project Path="src/Lunarium.Bot.DataCenter/Lunarium.Bot.DataCenter.csproj" />
     <Project Path="src/Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj" />
     <Project Path="src/Lunarium.Bot.Lum/Lunarium.Bot.Lum.csproj" />
+    <Project Path="src/Lunarium.Bot.PgSqlMonitor/Lunarium.Bot.PgSqlMonitor.csproj" />
     <Project Path="src/Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj" />
     <Project Path="src/Lunarium.Bot.SearchBot/Lunarium.Bot.SearchBot.csproj" />
     <Project Path="src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj" />
@@ -38,6 +39,7 @@
     <Project Path="tests/Lunarium.Bot.Archive.Tests/Lunarium.Bot.Archive.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.HealthMonitor.Tests/Lunarium.Bot.HealthMonitor.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Moderation.Tests/Lunarium.Bot.Moderation.Tests.csproj" />
+    <Project Path="tests/Lunarium.Bot.PgSqlMonitor.Tests/Lunarium.Bot.PgSqlMonitor.Tests.csproj" />
     <Project Path="tests/Lunarium.Bot.Ticket.Tests/Lunarium.Bot.Ticket.Tests.csproj" />
   </Folder>
 </Solution>
