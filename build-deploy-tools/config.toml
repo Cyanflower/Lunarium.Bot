@@ -42,3 +42,9 @@ host = "BotCenterVPS"
 csproj = "src/Lunarium.Bot.Moderation/Lunarium.Bot.Moderation.csproj"
 service = "lunariumbot-moderation"
 restart_timeout = 180
+
+[projects.HealthMonitor]
+host = "BotCenterVPS"
+csproj = "src/Lunarium.Bot.HealthMonitor/Lunarium.Bot.HealthMonitor.csproj"
+service = "lunariumbot-healthmonitor"
+restart_timeout = 180
