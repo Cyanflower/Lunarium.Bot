@@ -1,4 +1,6 @@
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Debounce;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
@@ -21,6 +23,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
 
     private readonly ILogger _logger;
     private readonly DocumentStore<MessageWindowDocument> _store;
+    private readonly IModerationHealthReporter _healthReporter;
     private readonly DirtyDebouncer _persistDebouncer;
     private readonly object _gate = new();
     private readonly Dictionary<ulong, GuildCacheState> _guilds = new();
@@ -30,7 +33,7 @@ public sealed class ForumMessageCache : IAsyncDisposable
     public ForumMessageCache(
         ILogger logger,
         DocumentStore<MessageWindowDocument> store)
-        : this(logger, store, DefaultPersistInterval)
+        : this(logger, store, DefaultPersistInterval, pruneOnLoad: true, healthReporter: null)
     {
     }
 
@@ -38,16 +41,27 @@ public sealed class ForumMessageCache : IAsyncDisposable
         ILogger logger,
         DocumentStore<MessageWindowDocument> store,
         TimeSpan persistInterval,
-        bool pruneOnLoad = true)
+        bool pruneOnLoad = true,
+        IModerationHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("Detection.ForumMessageCache");
         _store = store;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
         _persistDebouncer = Debouncer.CreateDirty(
             PersistSnapshotAsync,
             persistInterval,
             new DirtyDebouncer.Options
             {
-                OnError = ex => _logger.Error(ex, "论坛消息滑窗缓存防抖落盘失败"),
+                OnError = ex =>
+                {
+                    _logger.Error(ex, "论坛消息滑窗缓存防抖落盘失败");
+                    _healthReporter.ReportIncident(
+                        "Storage",
+                        IncidentSeverity.Warning,
+                        "论坛消息滑窗缓存防抖落盘失败",
+                        $"{ex.GetType().Name}: {ex.Message}",
+                        "message-cache-store");
+                },
             });
 
         LoadFromStore(pruneOnLoad);
@@ -400,6 +414,12 @@ public sealed class ForumMessageCache : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "退出时刷新论坛消息缓存失败");
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Warning,
+                "退出时刷新论坛消息缓存失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "message-cache-store");
         }
         finally
         {
@@ -472,6 +492,10 @@ public sealed class ForumMessageCache : IAsyncDisposable
 
         _store.Set(document);
         await _store.FlushAsync();
+        _healthReporter.ResolveIncidentIfActive(
+            "Storage",
+            "message-cache-store",
+            "论坛消息滑窗缓存持久化已恢复正常");
     }
 
     private MessageWindowDocument BuildDocumentLocked() => new()

@@ -5,7 +5,9 @@ using Discord.Rest;
 using Discord.WebSocket;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 using Polly.Retry;
 
@@ -40,16 +42,27 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
     private readonly DiscordSocketClient _client;
     private readonly RateLimitedExecutor _rateLimiter;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
+    private readonly IModerationHealthReporter _healthReporter;
 
     public DiscordAuditLogDeleteAuditor(
         ILogger logger,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimiter)
+        : this(logger, client, rateLimiter, healthReporter: null)
+    {
+    }
+
+    internal DiscordAuditLogDeleteAuditor(
+        ILogger logger,
+        DiscordSocketClient client,
+        RateLimitedExecutor rateLimiter,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Detection.DiscordAuditLogDeleteAuditor");
         _client = client;
         _rateLimiter = rateLimiter;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
     }
 
     public async Task<DeleteActorKind> ResolveDeleteActorAsync(
@@ -76,6 +89,11 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
                     token),
                 cancellationToken);
 
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"audit-log-perm:{guildId}",
+                "删消息 Audit Log 权限已恢复正常");
+
             foreach (var entry in entries)
             {
                 if (entry.Data is not MessageDeleteAuditLogData data)
@@ -100,6 +118,12 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
         {
             _logger.Warning("缺少 ViewAuditLog 权限，无法区分自删与管理删消息，已降级为 Unknown: GuildId={GuildId}", guildId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Warning,
+                "缺少 ViewAuditLog 权限，秒删脚本检测降级",
+                $"GuildId={guildId} 返回 403，无法区分自删与管理删消息",
+                $"audit-log-perm:{guildId}");
             return DeleteActorKind.Unknown;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

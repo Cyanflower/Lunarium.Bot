@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Moderation.Enforcement;
@@ -25,18 +27,28 @@ public sealed class ModerationCaseLocalData
     private const string CaseFileSuffix = ".json";
 
     private readonly ILogger _logger;
+    private readonly IModerationHealthReporter _healthReporter;
     private readonly string _root;
     private readonly string _activeRoot;
     private readonly string _archiveRoot;
 
     public ModerationCaseLocalData(ILogger logger)
-        : this(logger, null)
+        : this(logger, null, healthReporter: null)
     {
     }
 
     public ModerationCaseLocalData(ILogger logger, string? storageDirectory)
+        : this(logger, storageDirectory, healthReporter: null)
+    {
+    }
+
+    internal ModerationCaseLocalData(
+        ILogger logger,
+        string? storageDirectory,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Enforcement.ModerationCaseLocalData");
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
 
         var defaultRoot = Path.Combine(AppContext.BaseDirectory, "storage", "ModerationCases");
         _root = Path.TrimEndingDirectorySeparator(
@@ -230,6 +242,12 @@ public sealed class ModerationCaseLocalData
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
             _logger.Error(ex, "加载风控单据文件失败，已跳过: {Path}", path);
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Warning,
+                "风控单据文件读取失败",
+                $"文件 {Path.GetFileName(path)}: {ex.GetType().Name}: {ex.Message}",
+                "case-file-load");
             return null;
         }
     }

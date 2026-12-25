@@ -1,7 +1,9 @@
 using System.Net;
 using Discord;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Proto.Archive;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Moderation.Enforcement;
@@ -116,6 +118,7 @@ public sealed class EnforcementExecutor
     private readonly ScriptPenaltyService? _scriptPenalties;
     private readonly IArchiveRpcClient _archiveRpc;
     private readonly IDiscordEnforcementGateway _discordGateway;
+    private readonly IModerationHealthReporter _healthReporter;
 
     public EnforcementExecutor(
         ILogger logger,
@@ -124,6 +127,18 @@ public sealed class EnforcementExecutor
         IArchiveRpcClient archiveRpc,
         IDiscordEnforcementGateway discordGateway,
         ScriptPenaltyService? scriptPenalties = null)
+        : this(logger, caseStore, ledger, archiveRpc, discordGateway, scriptPenalties, healthReporter: null)
+    {
+    }
+
+    internal EnforcementExecutor(
+        ILogger logger,
+        ModerationCaseStore caseStore,
+        ViolationLedgerService ledger,
+        IArchiveRpcClient archiveRpc,
+        IDiscordEnforcementGateway discordGateway,
+        ScriptPenaltyService? scriptPenalties,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Enforcement.EnforcementExecutor");
         _audit = logger.ForContext("Audit.Enforcement");
@@ -132,6 +147,7 @@ public sealed class EnforcementExecutor
         _scriptPenalties = scriptPenalties;
         _archiveRpc = archiveRpc;
         _discordGateway = discordGateway;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
     }
 
     /// <summary>
@@ -412,6 +428,10 @@ public sealed class EnforcementExecutor
             {
                 exec.PublicitySent = true;
                 exec.PublicityError = null;
+                _healthReporter.ResolveIncidentIfActive(
+                    "Discord",
+                    $"publicity-send:{current.GuildId}",
+                    "处罚脱敏公示发送已恢复正常");
                 await _caseStore.UpdateCaseAsync(caseId, c =>
                 {
                     c.PublicityMessageId = pubMessageId;
@@ -421,6 +441,12 @@ public sealed class EnforcementExecutor
             else
             {
                 exec.PublicityError = pubError ?? "发送公示卡片失败";
+                _healthReporter.ReportIncident(
+                    "Discord",
+                    IncidentSeverity.Warning,
+                    "发送处罚脱敏公示失败",
+                    $"单据 {current}，频道 {current.PublicityChannelId}: {pubError ?? "未知错误"}",
+                    $"publicity-send:{current.GuildId}");
                 await _caseStore.UpdateCaseAsync(caseId, c => c.Execution = exec.Clone());
             }
         }
@@ -543,7 +569,7 @@ public sealed class EnforcementExecutor
                 },
                 cancellationToken);
 
-            ApplyRpcOutcome(step, result.IsSuccess, result.StatusCode, result.ErrorMessage,
+            ApplyRpcOutcome(modCase, step, result.IsSuccess, result.StatusCode, result.ErrorMessage,
                 $"已立即优先归档（{PunishmentTierTable.FormatDurationOrPermanent(step.DurationMinutes)}）");
         }
         else if (step.Action == ThreadEnforcementAction.ThreadLock)
@@ -561,7 +587,7 @@ public sealed class EnforcementExecutor
                 },
                 cancellationToken);
 
-            ApplyRpcOutcome(step, result.IsSuccess, result.StatusCode, result.ErrorMessage,
+            ApplyRpcOutcome(modCase, step, result.IsSuccess, result.StatusCode, result.ErrorMessage,
                 $"已归档并锁帖（{PunishmentTierTable.FormatDurationOrPermanent(step.DurationMinutes)}）");
         }
         else
@@ -571,7 +597,8 @@ public sealed class EnforcementExecutor
         }
     }
 
-    private static void ApplyRpcOutcome(
+    private void ApplyRpcOutcome(
+        ModerationCase modCase,
         ThreadExecutionStep step,
         bool isSuccess,
         HttpStatusCode? statusCode,
@@ -582,6 +609,8 @@ public sealed class EnforcementExecutor
         {
             step.Status = ExecutionStepStatus.Succeeded;
             step.Detail = successDetail;
+            _healthReporter.ResolveIncidentIfActive("Rpc", "archive-rpc-auth", "Archive RPC 鉴权已恢复正常");
+            _healthReporter.ResolveIncidentIfActive("Rpc", "archive-rpc-unavailable", "Archive RPC 调用已恢复正常");
             return;
         }
 
@@ -597,6 +626,24 @@ public sealed class EnforcementExecutor
         step.Detail = statusCode is { } code
             ? $"Archive RPC 失败（HTTP {(int)code}: {errorMessage ?? "未知错误"}）"
             : $"Archive RPC 连接失败（{errorMessage ?? "未知错误"}）";
+
+        if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            _healthReporter.ReportIncident(
+                "Rpc",
+                IncidentSeverity.Error,
+                "Archive RPC 鉴权失败",
+                $"单据 {modCase} 帖子 {step.ThreadId} ({step.Action}) 返回 HTTP {(int)statusCode}: {errorMessage ?? "未知错误"}",
+                "archive-rpc-auth");
+            return;
+        }
+
+        _healthReporter.ReportIncident(
+            "Rpc",
+            IncidentSeverity.Warning,
+            "Archive RPC 调用失败",
+            $"单据 {modCase} 帖子 {step.ThreadId} ({step.Action}): {step.Detail}",
+            "archive-rpc-unavailable");
     }
 
     private static CaseExecutionState BuildInitialExecutionState(

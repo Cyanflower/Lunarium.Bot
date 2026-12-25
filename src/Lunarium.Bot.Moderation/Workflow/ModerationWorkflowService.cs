@@ -6,8 +6,10 @@ using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Moderation.Component;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Moderation.Triage;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Moderation.Workflow;
@@ -35,6 +37,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
     private readonly ModerationCaseStore _caseStore;
     private readonly EnforcementExecutor _executor;
     private readonly IDiscordEnforcementGateway _discordGateway;
+    private readonly IModerationHealthReporter _healthReporter;
 
     private readonly Channel<DetectionTrigger> _triageChannel = Channel.CreateBounded<DetectionTrigger>(
         new BoundedChannelOptions(512)
@@ -66,6 +69,35 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         EnforcementExecutor executor,
         IDiscordEnforcementGateway discordGateway,
         ScriptPenaltyService? scriptPenalties = null)
+        : this(
+            logger,
+            configLoader,
+            cache,
+            ruleEngine,
+            deleteTracker,
+            triageService,
+            ledger,
+            caseStore,
+            executor,
+            discordGateway,
+            scriptPenalties,
+            healthReporter: null)
+    {
+    }
+
+    internal ModerationWorkflowService(
+        ILogger logger,
+        ConfigLoader<ModerationConfig> configLoader,
+        ForumMessageCache cache,
+        RuleDetectionEngine ruleEngine,
+        MessageDeleteTracker deleteTracker,
+        ModerationTriageService triageService,
+        ViolationLedgerService ledger,
+        ModerationCaseStore caseStore,
+        EnforcementExecutor executor,
+        IDiscordEnforcementGateway discordGateway,
+        ScriptPenaltyService? scriptPenalties,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Workflow.ModerationWorkflowService");
         _audit = logger.ForContext("Audit.ModerationWorkflow");
@@ -79,6 +111,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         _caseStore = caseStore;
         _executor = executor;
         _discordGateway = discordGateway;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
     }
 
     public void Start()
@@ -234,6 +267,12 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "处理论坛消息检测异常: MessageId={MessageId}", rawMessage.Id);
+            _healthReporter.ReportIncident(
+                "Workflow",
+                IncidentSeverity.Warning,
+                "处理论坛消息检测异常",
+                $"MessageId={rawMessage.Id} ({ex.GetType().Name}): {ex.Message}",
+                "message-pipeline");
         }
     }
 
@@ -281,12 +320,24 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 {
                     _logger.Error(ex, "处理删消息追踪与脚本检测异常: GuildId={GuildId}, MessageId={MessageId}",
                         guildId, cachedMessage.Id);
+                    _healthReporter.ReportIncident(
+                        "Workflow",
+                        IncidentSeverity.Warning,
+                        "处理删消息追踪与脚本检测异常",
+                        $"GuildId={guildId}, MessageId={cachedMessage.Id} ({ex.GetType().Name}): {ex.Message}",
+                        "message-pipeline");
                 }
             }, CancellationToken.None);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "派发删消息事件失败: MessageId={MessageId}", cachedMessage.Id);
+            _healthReporter.ReportIncident(
+                "Workflow",
+                IncidentSeverity.Warning,
+                "处理删消息追踪与脚本检测异常",
+                $"MessageId={cachedMessage.Id} ({ex.GetType().Name}): {ex.Message}",
+                "message-pipeline");
         }
 
         return Task.CompletedTask;
@@ -558,12 +609,22 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         if (reviewMsgId != 0)
         {
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"review-card-send:{updated.GuildId}",
+                "待审卡片发送已恢复正常");
             updated = (await _caseStore.UpdateCaseAsync(caseId, c => c.ReviewMessageId = reviewMsgId))!;
         }
         else
         {
             _logger.Error("人工捞回发送待审卡片失败: Case={Case}, ChannelId={ChannelId}, Error={Error}",
                 updated, guildConfig.ReviewChannelId, sendErr ?? "unknown");
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                "发送管理待审卡片失败",
+                $"Case={updated}, ChannelId={guildConfig.ReviewChannelId}, Error={sendErr ?? "unknown"}",
+                $"review-card-send:{updated.GuildId}");
         }
 
         // 2. 原地把日志频道里的 AI 灰卡更新为「已人工捞回」
@@ -943,6 +1004,22 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 _inFlightUsers.Remove(key);
                 _logger.Warning("AI 预审队列已满或已关闭，本次触发未入队: GuildId={GuildId}, UserId={UserId}, Rules={Rules}",
                     trigger.GuildId, trigger.UserId, string.Join(',', trigger.MatchedRules));
+                if (Volatile.Read(ref _started) != 0)
+                {
+                    _healthReporter.ReportIncident(
+                        "Workflow",
+                        IncidentSeverity.Error,
+                        "AI 预审队列已满，触发被丢弃",
+                        $"GuildId={trigger.GuildId}, UserId={trigger.UserId}, Rules={string.Join(',', trigger.MatchedRules)}",
+                        "triage-queue-full");
+                }
+            }
+            else
+            {
+                _healthReporter.ResolveIncidentIfActive(
+                    "Workflow",
+                    "triage-queue-full",
+                    "AI 预审队列已恢复正常入队");
             }
         }
     }
@@ -957,6 +1034,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 try
                 {
                     await ProcessSingleTriggerAsync(trigger, cancellationToken);
+                    _healthReporter.ResolveIncidentIfActive(
+                        "Workflow",
+                        "triage-worker",
+                        "AI 预审 Worker 已恢复正常");
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -966,6 +1047,12 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 {
                     _logger.Error(ex, "AI 预审 Worker-{WorkerId} 处理触发失败: GuildId={GuildId}, UserId={UserId}",
                         workerId, trigger.GuildId, trigger.UserId);
+                    _healthReporter.ReportIncident(
+                        "Workflow",
+                        IncidentSeverity.Error,
+                        $"AI 预审 Worker-{workerId} 处理触发异常",
+                        $"GuildId={trigger.GuildId}, UserId={trigger.UserId} ({ex.GetType().Name}): {ex.Message}",
+                        "triage-worker");
                 }
                 finally
                 {
@@ -994,6 +1081,10 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
                     if (_triageChannel.Writer.TryWrite(next))
                     {
+                        _healthReporter.ResolveIncidentIfActive(
+                            "Workflow",
+                            "triage-queue-full",
+                            "AI 预审队列已恢复正常入队");
                         if (queue.Count == 0)
                         {
                             _deferredQueues.Remove(key);
@@ -1005,6 +1096,15 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
                     _logger.Warning("AI 预审队列已满或已关闭，暂存触发重新回队失败: GuildId={GuildId}, UserId={UserId}, Rules={Rules}",
                         next.GuildId, next.UserId, string.Join(',', next.MatchedRules));
+                    if (Volatile.Read(ref _started) != 0)
+                    {
+                        _healthReporter.ReportIncident(
+                            "Workflow",
+                            IncidentSeverity.Error,
+                            "AI 预审队列已满，触发被丢弃",
+                            $"GuildId={next.GuildId}, UserId={next.UserId}, Rules={string.Join(',', next.MatchedRules)}",
+                            "triage-queue-full");
+                    }
                     break;
                 }
 
@@ -1191,6 +1291,12 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 if (!autoResult.Accepted)
                 {
                     _logger.Error("自动提醒第 {Tier} 档未被接受: Case={Case}, Error={Error}", autoTier, autoCase, autoResult.Error);
+                    _healthReporter.ReportIncident(
+                        "Workflow",
+                        IncidentSeverity.Warning,
+                        "自动温和提醒执行被状态机拒绝",
+                        $"Case={autoCase}, Tier={autoTier}, Error={autoResult.Error ?? "unknown"}",
+                        $"auto-notify:{trigger.GuildId}");
                 }
 
                 await PostOrSyncTerminalCardsAsync(finalCase, guildConfig, cancellationToken);
@@ -1223,12 +1329,22 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
             if (reviewMsgId != 0)
             {
+                _healthReporter.ResolveIncidentIfActive(
+                    "Discord",
+                    $"review-card-send:{pendingCase.GuildId}",
+                    "待审卡片发送已恢复正常");
                 pendingCase = (await _caseStore.UpdateCaseAsync(pendingCase.CaseId, c => c.ReviewMessageId = reviewMsgId))!;
             }
             else
             {
                 _logger.Error("发送待审卡片失败: Case={Case}, ChannelId={ChannelId}, Error={Error}",
                     pendingCase, guildConfig.ReviewChannelId, reviewErr ?? "unknown");
+                _healthReporter.ReportIncident(
+                    "Discord",
+                    IncidentSeverity.Error,
+                    "发送管理待审卡片失败",
+                    $"Case={pendingCase}, ChannelId={guildConfig.ReviewChannelId}, Error={reviewErr ?? "unknown"}",
+                    $"review-card-send:{pendingCase.GuildId}");
             }
 
             // 若日志频道与审批频道分离，同步在日志频道发状态追踪卡
@@ -1418,10 +1534,25 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId == 0)
         {
             var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus);
-            var (reviewMsgId, _) = await _discordGateway.SendCardAsync(modCase.ReviewChannelId, reviewCard, cancellationToken);
+            var (reviewMsgId, reviewErr) = await _discordGateway.SendCardAsync(modCase.ReviewChannelId, reviewCard, cancellationToken);
             if (reviewMsgId != 0)
             {
+                _healthReporter.ResolveIncidentIfActive(
+                    "Discord",
+                    $"review-card-send:{modCase.GuildId}",
+                    "待审卡片发送已恢复正常");
                 modCase = (await _caseStore.UpdateCaseAsync(modCase.CaseId, c => c.ReviewMessageId = reviewMsgId))!;
+            }
+            else
+            {
+                _logger.Error("发送终态待审卡片失败: Case={Case}, ChannelId={ChannelId}, Error={Error}",
+                    modCase, modCase.ReviewChannelId, reviewErr ?? "unknown");
+                _healthReporter.ReportIncident(
+                    "Discord",
+                    IncidentSeverity.Error,
+                    "发送管理待审卡片失败",
+                    $"Case={modCase}, ChannelId={modCase.ReviewChannelId}, Error={reviewErr ?? "unknown"}",
+                    $"review-card-send:{modCase.GuildId}");
             }
         }
 

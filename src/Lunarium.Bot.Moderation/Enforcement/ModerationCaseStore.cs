@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -17,6 +19,7 @@ public sealed class ModerationCaseStore : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly ILogger _audit;
     private readonly ModerationCaseLocalData _localData;
+    private readonly IModerationHealthReporter _healthReporter;
     private readonly KeyValueStore _idStore;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly object _gate = new();
@@ -28,13 +31,31 @@ public sealed class ModerationCaseStore : IAsyncDisposable
     public ModerationCaseStore(
         ILogger logger,
         ModerationCaseLocalData localData)
+        : this(logger, localData, healthReporter: null)
+    {
+    }
+
+    internal ModerationCaseStore(
+        ILogger logger,
+        ModerationCaseLocalData localData,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Enforcement.ModerationCaseStore");
         _audit = logger.ForContext("Audit.ModerationCaseStore");
         _localData = localData;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
         _idStore = new KeyValueStore(
             cacheNamespace: "CaseId",
-            logError: ex => _logger.Error(ex, "风控单据发号器存储失败"),
+            logError: ex =>
+            {
+                _logger.Error(ex, "风控单据发号器存储失败");
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Error,
+                    "风控单据发号器存储失败",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "case-id-store");
+            },
             allowCorruptRebuild: false,
             storageDirectory: localData.RootDirectory);
 
@@ -63,6 +84,7 @@ public sealed class ModerationCaseStore : IAsyncDisposable
             // 先持久化发号器：即使随后文件写入失败或进程崩溃，也宁可跳号也不能复用旧号。
             _idStore.Set<int>(CaseIdCounterKey, id);
             await _idStore.FlushAsync();
+            _healthReporter.ResolveIncidentIfActive("Storage", "case-id-store", "风控单据发号器存储已恢复正常");
             _lastCaseId = id;
 
             _localData.Save(created);
@@ -199,6 +221,13 @@ public sealed class ModerationCaseStore : IAsyncDisposable
     /// <summary>把超过保留期的活跃终态单据移动到归档目录，返回成功归档数量。</summary>
     public async Task<int> ArchiveTerminalCasesAsync(DateTimeOffset now, TimeSpan retention)
     {
+        var (archived, _) = await ArchiveTerminalCasesWithStatsAsync(now, retention);
+        return archived;
+    }
+
+    /// <summary>把超过保留期的活跃终态单据移动到归档目录，返回成功与失败数量。</summary>
+    internal async Task<(int Archived, int Failed)> ArchiveTerminalCasesWithStatsAsync(DateTimeOffset now, TimeSpan retention)
+    {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         await _writeGate.WaitAsync();
@@ -214,6 +243,8 @@ public sealed class ModerationCaseStore : IAsyncDisposable
             }
 
             var archived = 0;
+            var failed = 0;
+            string? firstError = null;
             foreach (var candidate in candidates)
             {
                 try
@@ -230,11 +261,30 @@ public sealed class ModerationCaseStore : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
+                    failed++;
+                    firstError ??= $"{ModerationCase.FormatId(candidate.CaseId)} ({ex.GetType().Name}: {ex.Message})";
                     _logger.Error(ex, "归档风控单据失败: Case={Case}", candidate.CaseId);
                 }
             }
 
-            return archived;
+            if (failed > 0)
+            {
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Warning,
+                    "归档风控历史单据部分失败",
+                    $"成功 {archived} 单，失败 {failed} 单；首个错误: {firstError}",
+                    "case-archive-io");
+            }
+            else
+            {
+                _healthReporter.ResolveIncidentIfActive(
+                    "Storage",
+                    "case-archive-io",
+                    "风控历史单据归档已恢复正常");
+            }
+
+            return (archived, failed);
         }
         finally
         {
@@ -257,6 +307,12 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "退出时刷新风控单据发号器失败");
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Error,
+                "风控单据发号器存储失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "case-id-store");
         }
         finally
         {
@@ -296,6 +352,12 @@ public sealed class ModerationCaseStore : IAsyncDisposable
                 catch (Exception ex)
                 {
                     _logger.Error(ex, "持久化重启恢复后的单据失败: Case={Case}", item.CaseId);
+                    _healthReporter.ReportIncident(
+                        "Storage",
+                        IncidentSeverity.Warning,
+                        "持久化重启恢复后的风控单据失败",
+                        $"单据 {ModerationCase.FormatId(item.CaseId)}: {ex.GetType().Name}: {ex.Message}",
+                        "case-archive-io");
                 }
 
                 _audit.Warning(

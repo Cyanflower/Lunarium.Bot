@@ -7,6 +7,8 @@ using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Bot.Moderation.Component;
 using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Health;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 using Polly.Retry;
 
@@ -22,16 +24,27 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
     private readonly DiscordSocketClient _client;
     private readonly RateLimitedExecutor _rateLimiter;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
+    private readonly IModerationHealthReporter _healthReporter;
 
     public DiscordEnforcementGateway(
         ILogger logger,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimiter)
+        : this(logger, client, rateLimiter, healthReporter: null)
+    {
+    }
+
+    internal DiscordEnforcementGateway(
+        ILogger logger,
+        DiscordSocketClient client,
+        RateLimitedExecutor rateLimiter,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Enforcement.DiscordEnforcementGateway");
         _client = client;
         _rateLimiter = rateLimiter;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
     }
 
     public async Task<(bool Sent, string? Error)> SendDmReminderAsync(
@@ -109,6 +122,10 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
                     token),
                 cancellationToken);
 
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"timeout-exec:{guildId}",
+                "Discord 禁言/解禁操作已恢复正常");
             return (true, null);
         }
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
@@ -123,6 +140,12 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
         catch (Exception ex)
         {
             _logger.Error(ex, "执行禁言失败: GuildId={GuildId}, UserId={UserId}", guildId, userId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Warning,
+                "Discord 禁言/解禁操作异常",
+                $"GuildId={guildId}, UserId={userId} ({ex.GetType().Name}): {ex.Message}",
+                $"timeout-exec:{guildId}");
             return (false, ex.Message.Slice(120));
         }
     }
@@ -148,6 +171,10 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
                     token),
                 cancellationToken);
 
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"timeout-exec:{guildId}",
+                "Discord 禁言/解禁操作已恢复正常");
             return (true, null);
         }
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
@@ -162,6 +189,12 @@ public sealed class DiscordEnforcementGateway : IDiscordEnforcementGateway
         catch (Exception ex)
         {
             _logger.Error(ex, "解除禁言失败: GuildId={GuildId}, UserId={UserId}", guildId, userId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Warning,
+                "Discord 禁言/解禁操作异常",
+                $"GuildId={guildId}, UserId={userId} ({ex.GetType().Name}): {ex.Message}",
+                $"timeout-exec:{guildId}");
             return (false, ex.Message.Slice(120));
         }
     }

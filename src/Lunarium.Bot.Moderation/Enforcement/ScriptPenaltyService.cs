@@ -1,4 +1,6 @@
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -15,6 +17,7 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
 {
     private readonly ILogger _logger;
     private readonly DocumentStore<ScriptPenaltyDocument> _store;
+    private readonly IModerationHealthReporter _healthReporter;
     private readonly object _gate = new();
     private readonly Dictionary<ulong, Dictionary<ulong, UserScriptPenaltyBucket>> _guilds = new();
     private int _nextRecordId = 1;
@@ -22,9 +25,18 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
     public ScriptPenaltyService(
         ILogger logger,
         DocumentStore<ScriptPenaltyDocument> store)
+        : this(logger, store, healthReporter: null)
+    {
+    }
+
+    internal ScriptPenaltyService(
+        ILogger logger,
+        DocumentStore<ScriptPenaltyDocument> store,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Enforcement.ScriptPenaltyService");
         _store = store;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
 
         LoadFromStore();
     }
@@ -117,6 +129,7 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
         }
 
         await _store.FlushAsync();
+        _healthReporter.ResolveIncidentIfActive("Storage", "script-penalty-store", "脚本处罚档案持久化已恢复正常");
         _logger.Info(
             "已记入脚本处罚档案: GuildId={GuildId}, UserId={UserId}, ScriptRecordId={ScriptRecordId}, LedgerRecordId={LedgerRecordId}, CaseId={CaseId}, Tier={Tier}",
             guildId, userId, ScriptPenaltyRecord.FormatId(record.RecordId), ledgerRecordId, caseId, appliedTier);
@@ -166,6 +179,7 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
         if (changed)
         {
             await _store.FlushAsync();
+            _healthReporter.ResolveIncidentIfActive("Storage", "script-penalty-store", "脚本处罚档案持久化已恢复正常");
             _logger.Info(
                 "已联动撤销脚本处罚记录: GuildId={GuildId}, ScriptRecordId={ScriptRecordId}, LedgerRecordId={LedgerRecordId}, ActorId={ActorId}",
                 guildId, ScriptPenaltyRecord.FormatId(target!.RecordId), ledgerRecordId, actorId);
@@ -217,6 +231,7 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
         if (changed)
         {
             await _store.FlushAsync();
+            _healthReporter.ResolveIncidentIfActive("Storage", "script-penalty-store", "脚本处罚档案持久化已恢复正常");
             _logger.Info(
                 "已撤销脚本处罚记录: GuildId={GuildId}, ScriptRecordId={ScriptRecordId}, ActorId={ActorId}",
                 guildId, ScriptPenaltyRecord.FormatId(target!.RecordId), actorId);
@@ -234,6 +249,12 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "退出时刷新脚本处罚档案失败");
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Error,
+                "脚本处罚档案持久化失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "script-penalty-store");
         }
     }
 
@@ -325,6 +346,12 @@ public sealed class ScriptPenaltyService : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "序列化脚本处罚档案失败");
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Error,
+                "脚本处罚档案持久化失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "script-penalty-store");
         }
     }
 }

@@ -11,10 +11,12 @@ using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Bot.Moderation.AppInteraction;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Jobs;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Moderation.Triage;
 using Lunarium.Bot.Moderation.Workflow;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Net;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
@@ -44,6 +46,7 @@ public sealed class ModerationBotService : IHostedService
     private readonly InteractionService _interactions;
     private readonly DiscordLogAdapter _discordLogAdapter;
     private readonly HealthMonitor _healthMonitoring;
+    private readonly IModerationHealthReporter _healthReporter;
     private readonly Notifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly ModerationWorkflowService _workflow;
@@ -67,6 +70,7 @@ public sealed class ModerationBotService : IHostedService
             _client = _privateServices.GetRequiredService<DiscordSocketClient>();
             _interactions = _privateServices.GetRequiredService<InteractionService>();
             _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _healthReporter = _privateServices.GetRequiredService<IModerationHealthReporter>();
             _notifier = _privateServices.GetRequiredService<Notifier>();
             _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
             _workflow = _privateServices.GetRequiredService<ModerationWorkflowService>();
@@ -87,21 +91,51 @@ public sealed class ModerationBotService : IHostedService
     {
         _logger.Info("配置 ModerationBotService 私有服务容器...");
 
-        return new ServiceCollection()
-            // ==== 核心基础设施 ====
-            .AddSingleton(logger)
+        var services = new ServiceCollection()
             .AddSingleton<ConfigLoader<ModerationConfig>>()
             .AddDiscordSocketClient(proxyUrl, config =>
             {
                 // 需要读取论坛帖内普通消息正文，因此显式开启 MessageContent 特权意图。
                 config.GatewayIntents = GatewayIntents.AllUnprivileged | GatewayIntents.MessageContent;
                 config.MessageCacheSize = 256;
-            })
+            });
+
+        return RegisterModerationCoreServices(services, logger, proxyUrl).BuildServiceProvider();
+    }
+
+    internal static IServiceCollection RegisterModerationCoreServices(
+        IServiceCollection services,
+        ILogger logger,
+        ProxyUrl? proxyUrl = null,
+        string? storageDirectory = null)
+    {
+        static void ReportInfraError(
+            IServiceProvider provider,
+            string category,
+            IncidentSeverity severity,
+            string title,
+            Exception ex,
+            string dedupeKey)
+        {
+            // 必须在回调执行体内延迟解析，避免与 HealthFallbackSink -> IDiscordNotificationSender -> RateLimitedExecutor 形成 DI 循环依赖。
+            provider.GetService<IModerationHealthReporter>()?.ReportIncident(
+                category,
+                severity,
+                title,
+                $"{ex.GetType().Name}: {ex.Message}",
+                dedupeKey);
+        }
+
+        return services
+            // ==== 核心基础设施 ====
+            .AddSingleton(logger)
             .AddInteractionService()
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
             .AddCommandSynchronizer()
             .AddHealthMonitor<ModerationConfig>()
+            .AddSingleton<IModerationHealthReporter>(sp =>
+                new ModerationHealthReporter(sp.GetRequiredService<HealthMonitor>()))
             .AddSessionManager()
             .AddLunariumAi(proxyUrl, sp => sp.GetRequiredService<ConfigLoader<ModerationConfig>>().Value.AiConfig)
             .AddLunariumAiInteraction<ModerationConfig>()
@@ -110,43 +144,127 @@ public sealed class ModerationBotService : IHostedService
                 concurrency: 10,
                 qps: 30,
                 channelSize: 2048,
-                onError: ex => provider.GetRequiredService<ILogger>().Error(ex, "Moderation 限速器异常")))
+                onError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "Moderation 限速器异常");
+                    ReportInfraError(provider, "Discord", IncidentSeverity.Error, "Moderation 限速器异常", ex, "rate-limiter");
+                }))
             .AddSingleton(provider => new DocumentStore<MessageWindowDocument>(
                 documentName: "ModerationMessageWindow",
                 typeInfo: ModerationJsonContext.Relaxed.MessageWindowDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "论坛消息滑窗缓存持久化失败"),
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "论坛消息滑窗缓存持久化失败");
+                    ReportInfraError(provider, "Storage", IncidentSeverity.Warning, "论坛消息滑窗缓存持久化失败", ex, "message-cache-store");
+                },
                 allowCorruptRebuild: true))
             .AddSingleton(provider => new DocumentStore<ViolationLedgerDocument>(
                 documentName: "ModerationViolationLedger",
                 typeInfo: ModerationJsonContext.Relaxed.ViolationLedgerDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "违规账本持久化失败"),
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "违规账本持久化失败");
+                    ReportInfraError(provider, "Storage", IncidentSeverity.Error, "违规账本持久化失败", ex, "ledger-store");
+                },
                 allowCorruptRebuild: true))
             .AddSingleton(provider => new DocumentStore<ScriptPenaltyDocument>(
                 documentName: "ModerationScriptPenalties",
                 typeInfo: ModerationJsonContext.Relaxed.ScriptPenaltyDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "脚本处罚档案持久化失败"),
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "脚本处罚档案持久化失败");
+                    ReportInfraError(provider, "Storage", IncidentSeverity.Error, "脚本处罚档案持久化失败", ex, "script-penalty-store");
+                },
                 allowCorruptRebuild: true))
             // ==== 检测、预审、执行与工作流 ====
-            .AddSingleton<ForumMessageCache>()
+            .AddSingleton(sp => new ForumMessageCache(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<DocumentStore<MessageWindowDocument>>(),
+                TimeSpan.FromSeconds(30),
+                pruneOnLoad: true,
+                sp.GetRequiredService<IModerationHealthReporter>()))
             .AddSingleton<RuleDetectionEngine>()
-            .AddSingleton<IMessageDeleteAuditor, DiscordAuditLogDeleteAuditor>()
+            .AddSingleton<IMessageDeleteAuditor>(sp => new DiscordAuditLogDeleteAuditor(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<DiscordSocketClient>(),
+                sp.GetRequiredService<RateLimitedExecutor>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
             .AddSingleton<MessageDeleteTracker>()
-            .AddSingleton<ViolationLedgerService>()
-            .AddSingleton<ScriptPenaltyService>()
-            .AddSingleton<ModerationCaseLocalData>()
-            .AddSingleton<ModerationCaseStore>()
+            .AddSingleton(sp => new ViolationLedgerService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<DocumentStore<ViolationLedgerDocument>>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
+            .AddSingleton(sp => new ScriptPenaltyService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<DocumentStore<ScriptPenaltyDocument>>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
+            .AddSingleton(sp =>
+                storageDirectory is null
+                    ? new ModerationCaseLocalData(
+                        sp.GetRequiredService<ILogger>(),
+                        storageDirectory: null,
+                        sp.GetRequiredService<IModerationHealthReporter>())
+                    : new ModerationCaseLocalData(
+                        sp.GetRequiredService<ILogger>(),
+                        Path.Combine(storageDirectory, "ModerationCases"),
+                        sp.GetRequiredService<IModerationHealthReporter>()))
+            .AddSingleton(sp => new ModerationCaseStore(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ModerationCaseLocalData>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
             .AddSingleton<IArchiveRpcClient, LocalArchiveRpcClient>()
-            .AddSingleton<DiscordEnforcementGateway>()
+            .AddSingleton(sp => new DiscordEnforcementGateway(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<DiscordSocketClient>(),
+                sp.GetRequiredService<RateLimitedExecutor>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
             .AddSingleton<IDiscordEnforcementGateway>(sp => sp.GetRequiredService<DiscordEnforcementGateway>())
-            .AddSingleton<ModerationTriageService>()
-            .AddSingleton<EnforcementExecutor>()
-            .AddSingleton<ModerationWorkflowService>()
+            .AddSingleton(sp => new ModerationTriageService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ConfigLoader<ModerationConfig>>(),
+                sp.GetRequiredService<IAiAgentRunner>(),
+                sp.GetRequiredService<ForumMessageCache>(),
+                sp.GetRequiredService<ViolationLedgerService>(),
+                sp.GetService<IAiClient>(),
+                sp.GetService<ScriptPenaltyService>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
+            .AddSingleton(sp => new EnforcementExecutor(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ModerationCaseStore>(),
+                sp.GetRequiredService<ViolationLedgerService>(),
+                sp.GetRequiredService<IArchiveRpcClient>(),
+                sp.GetRequiredService<IDiscordEnforcementGateway>(),
+                sp.GetService<ScriptPenaltyService>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
+            .AddSingleton(sp => new ModerationWorkflowService(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ConfigLoader<ModerationConfig>>(),
+                sp.GetRequiredService<ForumMessageCache>(),
+                sp.GetRequiredService<RuleDetectionEngine>(),
+                sp.GetRequiredService<MessageDeleteTracker>(),
+                sp.GetRequiredService<ModerationTriageService>(),
+                sp.GetRequiredService<ViolationLedgerService>(),
+                sp.GetRequiredService<ModerationCaseStore>(),
+                sp.GetRequiredService<EnforcementExecutor>(),
+                sp.GetRequiredService<IDiscordEnforcementGateway>(),
+                sp.GetService<ScriptPenaltyService>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
             // ==== 定时调度任务（Lunarium.Scheduler） ====
-            .AddSingleton<CacheMaintenanceJob>()
-            .AddSingleton<ModerationCaseArchiveJob>()
+            .AddSingleton(sp => new CacheMaintenanceJob(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ModerationWorkflowService>(),
+                sp.GetRequiredService<LunariumScheduler>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
+            .AddSingleton(sp => new ModerationCaseArchiveJob(
+                sp.GetRequiredService<ILogger>(),
+                sp.GetRequiredService<ModerationCaseStore>(),
+                sp.GetRequiredService<LunariumScheduler>(),
+                sp.GetRequiredService<IModerationHealthReporter>()))
             .AddSingleton<LunariumScheduler>(provider =>
-                new LunariumScheduler(provider, logger.ToMicrosoftLogger("Scheduler")))
-            .BuildServiceProvider();
+                new LunariumScheduler(provider, logger.ToMicrosoftLogger("Scheduler")));
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -175,7 +293,10 @@ public sealed class ModerationBotService : IHostedService
     {
         _logger.Info("正在停止 ModerationBotService...");
 
-        // 1. 先停调度器并断开 Gateway 事件，避免停机期间继续调度任务或写入缓存/入队
+        // 0. 优先向 HealthMonitor 优雅停机报备，避免重启/停机期间触发 BotOffline 误报
+        await _healthMonitoring.StopReportingAsync("GracefulShutdown", CancellationToken.None);
+
+        // 1. 停止调度器并断开 Gateway 事件，避免停机期间继续调度任务或写入缓存/入队
         _scheduler.Stop();
         _client.Log -= _discordLogAdapter.Handle;
         _client.Ready -= ReadyAsync;
@@ -203,6 +324,7 @@ public sealed class ModerationBotService : IHostedService
 
     private async Task ReadyAsync()
     {
+        var wasFirstTime = _isFirstTime;
         try
         {
             _logger.Info("🎉 Bot 已就绪: {User}#{Discriminator}",
@@ -210,15 +332,30 @@ public sealed class ModerationBotService : IHostedService
 
             if (_isFirstTime)
             {
-                _healthMonitoring.AddConnectEventHandler();
                 _workflow.Start();
 
                 var timeZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
                 _scheduler
-                    .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: "消息缓存维护", timeZone: timeZone)
-                    .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 30, name: "历史单据归档", timeZone: timeZone);
+                    .ScheduleIntervalAsync<CacheMaintenanceJob>(intervalMinutes: 10, name: CacheMaintenanceJob.JobName, timeZone: timeZone)
+                    .ScheduleIntervalAsync<ModerationCaseArchiveJob>(intervalMinutes: 30, name: ModerationCaseArchiveJob.JobName, timeZone: timeZone);
                 _scheduler.Start();
                 _logger.Info("定时任务调度器已启动:\n{Jobs}", _scheduler.GetAllJobsInfo());
+
+                // 等待调度器计算初始 NextRun，确保首次健康注册携带完整的 InitialJobs
+                var waitDeadline = DateTimeOffset.UtcNow.AddSeconds(2);
+                while (DateTimeOffset.UtcNow < waitDeadline)
+                {
+                    var jobs = _scheduler.GetJobs();
+                    if (jobs.Count > 0 && jobs.All(j => j.NextRun is not null))
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(20);
+                }
+
+                _healthReporter.RegisterScheduledJobs(_scheduler, TimeSpan.FromMinutes(3));
+                _healthMonitoring.AddConnectEventHandler();
 
                 _isFirstTime = false;
 
@@ -247,6 +384,12 @@ public sealed class ModerationBotService : IHostedService
         catch (Exception ex)
         {
             _logger.Error(ex, "ReadyAsync 出现异常");
+            _healthReporter.ReportIncident(
+                "Lifecycle",
+                IncidentSeverity.Error,
+                wasFirstTime ? "ModerationBot 首次就绪初始化失败" : "ModerationBot 重连就绪处理失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "ready-init");
         }
     }
 

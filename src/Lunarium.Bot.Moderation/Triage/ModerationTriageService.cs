@@ -4,7 +4,9 @@ using Lunarium.Bot.AI;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Moderation.Detection;
 using Lunarium.Bot.Moderation.Enforcement;
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Moderation.Triage;
@@ -33,6 +35,7 @@ public sealed class ModerationTriageService
     private readonly ForumMessageCache _cache;
     private readonly ViolationLedgerService _ledger;
     private readonly ScriptPenaltyService? _scriptPenalties;
+    private readonly IModerationHealthReporter _healthReporter;
 
     public ModerationTriageService(
         ILogger logger,
@@ -42,6 +45,19 @@ public sealed class ModerationTriageService
         ViolationLedgerService ledger,
         IAiClient? aiClient = null,
         ScriptPenaltyService? scriptPenalties = null)
+        : this(logger, configLoader, agentRunner, cache, ledger, aiClient, scriptPenalties, healthReporter: null)
+    {
+    }
+
+    internal ModerationTriageService(
+        ILogger logger,
+        ConfigLoader<ModerationConfig> configLoader,
+        IAiAgentRunner agentRunner,
+        ForumMessageCache cache,
+        ViolationLedgerService ledger,
+        IAiClient? aiClient,
+        ScriptPenaltyService? scriptPenalties,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Triage.ModerationTriageService");
         _configLoader = configLoader;
@@ -50,6 +66,7 @@ public sealed class ModerationTriageService
         _cache = cache;
         _ledger = ledger;
         _scriptPenalties = scriptPenalties;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
     }
 
     /// <summary>执行 AI 预审；永不抛出业务异常，故障时自动降级为转交人工审批。</summary>
@@ -97,7 +114,7 @@ public sealed class ModerationTriageService
             try
             {
                 var magiRunner = new MagiCouncilTriageRunner(_logger, _aiClient, _cache, _ledger, _scriptPenalties);
-                return await magiRunner.RunAsync(
+                var outcome = await magiRunner.RunAsync(
                     trigger,
                     aiConfig,
                     cleanResetDays,
@@ -105,27 +122,16 @@ public sealed class ModerationTriageService
                     newThreadMaxAgeDays,
                     burstMergeMinutes,
                     cancellationToken);
+                ResolveAiIncidents();
+                return outcome;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
-            catch (AiResponseFormatException ex)
-            {
-                _logger.Warning(
-                    ex,
-                    "MAGI 合议输出格式异常，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}, ResponseLength={Length}, ResponseHash={Hash}",
-                    trigger.GuildId,
-                    trigger.UserId,
-                    ex.ResponseBody?.Length ?? 0,
-                    ShortResponseHash(ex.ResponseBody));
-                return BuildFallback(trigger, "AI 预审异常（AiResponseFormatException），已自动转交人工审批");
-            }
             catch (Exception ex)
             {
-                _logger.Warning(ex, "MAGI 合议失败，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
-                    trigger.GuildId, trigger.UserId);
-                return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
+                return HandleTriageException(ex, trigger, "MAGI 合议");
             }
         }
 
@@ -207,6 +213,8 @@ public sealed class ModerationTriageService
                 "AI 预审完成: GuildId={GuildId}, UserId={UserId}, Decision={Decision}, Confidence={Confidence}, Escalate={Escalate}, Turns={Turns}, Tools={ToolCount}",
                 trigger.GuildId, trigger.UserId, verdict.Decision, verdict.Confidence, shouldEscalate, agentResult.TurnsUsed, agentResult.Traces.Count);
 
+            ResolveAiIncidents();
+
             return new TriageOutcome
             {
                 ShouldEscalate = shouldEscalate,
@@ -219,22 +227,88 @@ public sealed class ModerationTriageService
         {
             throw;
         }
-        catch (AiResponseFormatException ex)
-        {
-            _logger.Warning(
-                ex,
-                "AI 预审输出格式异常，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}, ResponseLength={Length}, ResponseHash={Hash}",
-                trigger.GuildId,
-                trigger.UserId,
-                ex.ResponseBody?.Length ?? 0,
-                ShortResponseHash(ex.ResponseBody));
-            return BuildFallback(trigger, "AI 预审异常（AiResponseFormatException），已自动转交人工审批");
-        }
         catch (Exception ex)
         {
-            _logger.Warning(ex, "AI 预审失败，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
-                trigger.GuildId, trigger.UserId);
-            return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
+            return HandleTriageException(ex, trigger, "AI 预审");
+        }
+    }
+
+    private void ResolveAiIncidents()
+    {
+        _healthReporter.ResolveIncidentIfActive("AI", "ai-auth", "风控 AI 预审鉴权已恢复正常");
+        _healthReporter.ResolveIncidentIfActive("AI", "ai-balance", "风控 AI 预审余额已恢复正常");
+        _healthReporter.ResolveIncidentIfActive("AI", "ai-transient", "风控 AI 预审调用已恢复正常");
+    }
+
+    private TriageOutcome HandleTriageException(Exception ex, DetectionTrigger trigger, string modeLabel)
+    {
+        switch (ex)
+        {
+            case AiNotConfiguredException:
+                _logger.Warning("{Mode} 未配置 API Key，已降级转人工: GuildId={GuildId}, UserId={UserId}, Message={Message}",
+                    modeLabel, trigger.GuildId, trigger.UserId, ex.Message);
+                return BuildFallback(trigger, "未配置 AI API Key（密钥文件、环境变量与运行期均未设置），已跳过 AI 预审并转人工审批");
+
+            case AiAuthenticationException:
+                _logger.Error(ex, "{Mode} API 密钥鉴权失败，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
+                    modeLabel, trigger.GuildId, trigger.UserId);
+                _healthReporter.ReportIncident(
+                    "AI",
+                    IncidentSeverity.Error,
+                    "风控 AI 预审 API 密钥鉴权失败",
+                    $"模式 {modeLabel}, GuildId={trigger.GuildId}, UserId={trigger.UserId}: {ex.Message}",
+                    "ai-auth");
+                return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
+
+            case AiInsufficientBalanceException:
+                _logger.Error(ex, "{Mode} 账户余额不足，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
+                    modeLabel, trigger.GuildId, trigger.UserId);
+                _healthReporter.ReportIncident(
+                    "AI",
+                    IncidentSeverity.Error,
+                    "风控 AI 预审账户余额不足",
+                    $"模式 {modeLabel}, GuildId={trigger.GuildId}, UserId={trigger.UserId}: {ex.Message}",
+                    "ai-balance");
+                return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
+
+            case AiResponseFormatException formatEx:
+                _logger.Warning(
+                    formatEx,
+                    "{Mode} 输出格式异常，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}, ResponseLength={Length}, ResponseHash={Hash}",
+                    modeLabel,
+                    trigger.GuildId,
+                    trigger.UserId,
+                    formatEx.ResponseBody?.Length ?? 0,
+                    ShortResponseHash(formatEx.ResponseBody));
+                _healthReporter.ReportIncident(
+                    "AI",
+                    IncidentSeverity.Warning,
+                    "风控 AI 预审输出格式异常（已降级人工）",
+                    $"模式 {modeLabel}, GuildId={trigger.GuildId}, UserId={trigger.UserId}, Hash={ShortResponseHash(formatEx.ResponseBody)}: {formatEx.Message}",
+                    "ai-transient");
+                return BuildFallback(trigger, "AI 预审异常（AiResponseFormatException），已自动转交人工审批");
+
+            case OperationCanceledException:
+                _logger.Warning(ex, "{Mode} 超时，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
+                    modeLabel, trigger.GuildId, trigger.UserId);
+                _healthReporter.ReportIncident(
+                    "AI",
+                    IncidentSeverity.Warning,
+                    "风控 AI 预审超时（已降级人工）",
+                    $"模式 {modeLabel}, GuildId={trigger.GuildId}, UserId={trigger.UserId}: {ex.Message}",
+                    "ai-transient");
+                return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
+
+            default:
+                _logger.Warning(ex, "{Mode} 失败，已自动降级转人工审批: GuildId={GuildId}, UserId={UserId}",
+                    modeLabel, trigger.GuildId, trigger.UserId);
+                _healthReporter.ReportIncident(
+                    "AI",
+                    IncidentSeverity.Warning,
+                    "风控 AI 预审调用失败（已降级人工）",
+                    $"模式 {modeLabel}, GuildId={trigger.GuildId}, UserId={trigger.UserId} ({ex.GetType().Name}): {ex.Message}",
+                    "ai-transient");
+                return BuildFallback(trigger, $"AI 预审异常（{ex.GetType().Name}），已自动转交人工审批");
         }
     }
 

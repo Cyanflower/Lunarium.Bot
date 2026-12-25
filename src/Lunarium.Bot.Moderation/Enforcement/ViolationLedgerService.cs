@@ -1,4 +1,6 @@
+using Lunarium.Bot.Moderation.Health;
 using Lunarium.Bot.Moderation.Model;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -11,6 +13,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
 {
     private readonly ILogger _logger;
     private readonly DocumentStore<ViolationLedgerDocument> _store;
+    private readonly IModerationHealthReporter _healthReporter;
     private readonly object _gate = new();
     private readonly Dictionary<ulong, Dictionary<ulong, UserViolationBucket>> _guilds = new();
     private int _nextRecordId = 1;
@@ -18,9 +21,18 @@ public sealed class ViolationLedgerService : IAsyncDisposable
     public ViolationLedgerService(
         ILogger logger,
         DocumentStore<ViolationLedgerDocument> store)
+        : this(logger, store, healthReporter: null)
+    {
+    }
+
+    internal ViolationLedgerService(
+        ILogger logger,
+        DocumentStore<ViolationLedgerDocument> store,
+        IModerationHealthReporter? healthReporter)
     {
         _logger = logger.ForContext("Enforcement.ViolationLedgerService");
         _store = store;
+        _healthReporter = healthReporter ?? NullModerationHealthReporter.Instance;
 
         LoadFromStore();
     }
@@ -90,6 +102,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         }
 
         await _store.FlushAsync();
+        _healthReporter.ResolveIncidentIfActive("Storage", "ledger-store", "违规账本持久化已恢复正常");
         _logger.Info(
             "已记入违规账本: GuildId={GuildId}, UserId={UserId}, RecordId={RecordId}, CaseId={CaseId}, Tier={Tier}",
             guildId, userId, record.RecordId, caseId, effectiveTier);
@@ -134,6 +147,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         if (changed)
         {
             await _store.FlushAsync();
+            _healthReporter.ResolveIncidentIfActive("Storage", "ledger-store", "违规账本持久化已恢复正常");
         }
     }
 
@@ -181,6 +195,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         }
 
         await _store.FlushAsync();
+        _healthReporter.ResolveIncidentIfActive("Storage", "ledger-store", "违规账本持久化已恢复正常");
         _logger.Info(
             "已撤销违规记录: GuildId={GuildId}, RecordId={RecordId}, UserId={UserId}, ActorId={ActorId}",
             guildId, recordId, target.UserId, actorId);
@@ -211,6 +226,7 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         }
 
         await _store.FlushAsync();
+        _healthReporter.ResolveIncidentIfActive("Storage", "ledger-store", "违规账本持久化已恢复正常");
         _logger.Info(
             "已手工清零用户违规计数: GuildId={GuildId}, UserId={UserId}, ActorId={ActorId}",
             guildId, userId, actorId);
@@ -226,6 +242,12 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "退出时刷新违规账本失败");
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Error,
+                "违规账本持久化失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "ledger-store");
         }
     }
 
@@ -380,6 +402,12 @@ public sealed class ViolationLedgerService : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "序列化违规账本失败");
+            _healthReporter.ReportIncident(
+                "Storage",
+                IncidentSeverity.Error,
+                "违规账本持久化失败",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "ledger-store");
         }
     }
 }
