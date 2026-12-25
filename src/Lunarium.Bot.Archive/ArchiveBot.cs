@@ -15,12 +15,14 @@ using Discord.Net.WebSockets;
 using Discord.WebSocket;
 
 // 项目内命名空间
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Archive.AppInteractionService;
 using Lunarium.Bot.Archive.Archiver;
 using ArchiveEngine = Lunarium.Bot.Archive.Archiver.Archiver;
 using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Archive.Rpc;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 
 using FrameworkNotifier = Lunarium.Bot.Framework.Notifier;
@@ -39,6 +41,7 @@ public sealed class ArchiveBotService : IHostedService
     private readonly InteractionService _interactions;
     private readonly DiscordLogAdapter _discordLogAdapter;
     private readonly HealthMonitor _healthMonitoring;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly FrameworkNotifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly ArchiverManager _archiverManager;
@@ -65,6 +68,7 @@ public sealed class ArchiveBotService : IHostedService
             _client = _privateServices.GetRequiredService<DiscordSocketClient>();
             _interactions = _privateServices.GetRequiredService<InteractionService>();
             _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
+            _healthReporter = _privateServices.GetRequiredService<IArchiveHealthReporter>();
             _notifier = _privateServices.GetRequiredService<FrameworkNotifier>();
             _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
             // ==== 业务部分 ====
@@ -80,69 +84,151 @@ public sealed class ArchiveBotService : IHostedService
         _logger.Info("✅ ArchiveBot 服务初始化完成。");
     }
 
+    internal static IServiceCollection RegisterArchiveCoreServices(
+        IServiceCollection services,
+        ILogger logger,
+        string? storageDirectory = null)
+    {
+        static void ReportInfraError(
+            IServiceProvider provider,
+            string category,
+            string title,
+            Exception ex,
+            string dedupeKey)
+        {
+            // 必须在回调执行体内延迟解析，避免与 IDiscordNotificationSender -> RateLimitedExecutor 形成 DI 循环依赖。
+            provider.GetService<IArchiveHealthReporter>()?.ReportIncident(
+                category,
+                IncidentSeverity.Error,
+                title,
+                $"{ex.GetType().Name}: {ex.Message}",
+                dedupeKey);
+        }
+
+        return services
+            // ==== 核心部分 ====
+            .AddSingleton(logger)
+            .AddInteractionService()
+            .AddDiscordLogAdapter()
+            .AddStatusNotifier()
+            .AddCommandSynchronizer()
+            .AddHealthMonitor<ArchiveConfig>()
+            .AddSingleton<IArchiveHealthReporter, ArchiveHealthReporter>()
+            .AddSessionManager()
+            // ==== 存储与限流 ====
+            .AddSingleton(provider => new KeyValueStore(
+                cacheNamespace: "archive-status-v2",
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "状态报告 KeyValueStore 异常");
+                    ReportInfraError(provider, "Storage", "状态报告 KeyValueStore 异常", ex, "storage:archive-status");
+                },
+                allowCorruptRebuild: true))
+            .AddSingleton(provider => RateLimitedExecutor.CreateSmoothPerRequest(
+                concurrency: 20,
+                qps: 45,
+                channelSize: 4096,
+                onError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "归档限速器异常");
+                    ReportInfraError(provider, "RateLimit", "归档限速器异常", ex, "ratelimit-executor");
+                }))
+            // ==== 业务部分 ====
+            .AddSingleton(provider => new DocumentStore<PinnedMonitoringDocument>(
+                documentName: "PinnedMonitoring",
+                typeInfo: PinnedJsonContext.Default.PinnedMonitoringDocument,
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "置顶监控缓存持久化失败");
+                    ReportInfraError(provider, "Storage", "置顶监控缓存持久化失败", ex, "storage:pinned-monitoring");
+                },
+                allowCorruptRebuild: true))
+            .AddSingleton(provider => new DocumentStore<PriorityArchiveDocument>(
+                documentName: "PriorityArchive",
+                typeInfo: PriorityArchiveJsonContext.Default.PriorityArchiveDocument,
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "优先归档缓存持久化失败");
+                    ReportInfraError(provider, "Storage", "优先归档缓存持久化失败", ex, "storage:priority-archive");
+                },
+                allowCorruptRebuild: true))
+            .AddSingleton(provider => new DocumentStore<ThreadLockDocument>(
+                documentName: "ThreadLock",
+                typeInfo: ThreadLockJsonContext.Default.ThreadLockDocument,
+                storageDirectory: storageDirectory,
+                logError: ex =>
+                {
+                    provider.GetRequiredService<ILogger>().Error(ex, "临时锁帖缓存持久化失败");
+                    ReportInfraError(provider, "Storage", "临时锁帖缓存持久化失败", ex, "storage:thread-lock");
+                },
+                allowCorruptRebuild: true))
+            .AddSingleton<PriorityArchiveService>()
+            .AddSingleton<ThreadLockService>()
+            .AddSingleton<NotifierManager>(provider => new NotifierManager(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<ArchiveConfig>>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredService<RateLimitedExecutor>(),
+                provider.GetRequiredService<KeyValueStore>(),
+                provider.GetRequiredService<IArchiveHealthReporter>()))
+            .AddSingleton<PinnedMonitoring>(provider => new PinnedMonitoring(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<ArchiveConfig>>(),
+                provider.GetRequiredService<NotifierManager>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredService<RateLimitedExecutor>(),
+                provider.GetRequiredService<DocumentStore<PinnedMonitoringDocument>>(),
+                provider.GetRequiredService<IArchiveHealthReporter>()))
+            .AddSingleton<ArchiveOperationService>(provider => new ArchiveOperationService(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<ArchiveConfig>>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredService<RateLimitedExecutor>(),
+                provider.GetRequiredService<NotifierManager>(),
+                provider.GetRequiredService<PinnedMonitoring>(),
+                provider.GetRequiredService<PriorityArchiveService>(),
+                provider.GetRequiredService<ThreadLockService>(),
+                provider.GetRequiredService<IArchiveHealthReporter>()))
+            .AddSingleton<IArchiveOperations>(provider => provider.GetRequiredService<ArchiveOperationService>())
+            .AddSingleton<ArchiveEngine>(provider => new ArchiveEngine(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<ArchiveConfig>>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredService<RateLimitedExecutor>(),
+                provider.GetRequiredService<NotifierManager>(),
+                provider.GetRequiredService<PinnedMonitoring>(),
+                provider.GetRequiredService<PriorityArchiveService>(),
+                provider.GetRequiredService<ArchiveOperationService>(),
+                provider.GetRequiredService<IArchiveHealthReporter>()))
+            .AddSingleton<ArchiverManager>(provider => new ArchiverManager(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<ArchiveConfig>>(),
+                provider.GetRequiredService<ArchiveEngine>(),
+                provider.GetRequiredService<NotifierManager>(),
+                provider.GetRequiredService<IArchiveHealthReporter>()))
+            .AddSingleton<ArchiveRpcServer>(provider => new ArchiveRpcServer(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<ArchiveConfig>>(),
+                provider.GetRequiredService<IArchiveOperations>(),
+                provider.GetRequiredService<IArchiveHealthReporter>()));
+    }
+
     // 封装的私有服务配置方法
     private IServiceProvider ConfigurePrivateServices(ILogger logger, ProxyUrl? proxyUrl)
     {
         _logger.Info("配置 ArchiveBot 的私有服务容器...");
 
         var services = new ServiceCollection()
-            // ==== 核心部分 ====
-            // 注册日志
-            .AddSingleton(logger)
-            // 注册 ConfigLoader
             .AddSingleton<ConfigLoader<ArchiveConfig>>()
-            // 注册 Discord 客户端，并按需配置代理
             // 保持默认意图（AllUnprivileged）：Discord 对「直接提及 Bot」的消息始终下发正文，
             // 所以 @Bot 文本命令不需要 MessageContent 特权意图；
             // 只有要读「未提及 Bot」的消息正文时才需要在开发者后台开启该意图
-            .AddDiscordSocketClient(proxyUrl)
-            // 注册交互服务
-            .AddInteractionService()
-            // 注册可选支持服务
-            .AddDiscordLogAdapter()
-            .AddStatusNotifier()
-            .AddCommandSynchronizer()
-            .AddHealthMonitor<ArchiveConfig>()
-            .AddSessionManager()
-            // ==== 存储与限流 ====
-            .AddSingleton(provider => new KeyValueStore(
-                cacheNamespace: "archive-status-v2",
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "状态报告 KeyValueStore 异常"),
-                allowCorruptRebuild: true))
-            .AddSingleton(provider => RateLimitedExecutor.CreateSmoothPerRequest(
-                concurrency: 20,
-                qps: 45,
-                channelSize: 4096,
-                onError: ex => provider.GetRequiredService<ILogger>().Error(ex, "归档限速器异常")))
-            // ==== 业务部分 ====
-            .AddSingleton(provider => new DocumentStore<PinnedMonitoringDocument>(
-                documentName: "PinnedMonitoring",
-                typeInfo: PinnedJsonContext.Default.PinnedMonitoringDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "置顶监控缓存持久化失败"),
-                allowCorruptRebuild: true))
-            .AddSingleton(provider => new DocumentStore<PriorityArchiveDocument>(
-                documentName: "PriorityArchive",
-                typeInfo: PriorityArchiveJsonContext.Default.PriorityArchiveDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "优先归档缓存持久化失败"),
-                allowCorruptRebuild: true))
-            .AddSingleton(provider => new DocumentStore<ThreadLockDocument>(
-                documentName: "ThreadLock",
-                typeInfo: ThreadLockJsonContext.Default.ThreadLockDocument,
-                logError: ex => provider.GetRequiredService<ILogger>().Error(ex, "临时锁帖缓存持久化失败"),
-                allowCorruptRebuild: true))
-            .AddSingleton<PriorityArchiveService>()
-            .AddSingleton<ThreadLockService>()
-            .AddSingleton<NotifierManager>()
-            .AddSingleton<PinnedMonitoring>()
-            .AddSingleton<ArchiveOperationService>()
-            .AddSingleton<IArchiveOperations>(provider => provider.GetRequiredService<ArchiveOperationService>())
-            .AddSingleton<ArchiveEngine>()
-            .AddSingleton<ArchiverManager>()
-            .AddSingleton<ArchiveRpcServer>()
-            // 构建 DI
-            .BuildServiceProvider();
-        
-        return services;
+            .AddDiscordSocketClient(proxyUrl);
+
+        return RegisterArchiveCoreServices(services, logger).BuildServiceProvider();
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -180,6 +266,8 @@ public sealed class ArchiveBotService : IHostedService
         _client.MessageReceived -= HandleMessageCommandAsync;
 
         _healthMonitoring.RemoveConnectEventHandler();
+        // 先向 HealthMonitor 报备优雅停机，确保后续排空期间进入 Restarting 宽限窗不误报失联。
+        await _healthMonitoring.StopReportingAsync("GracefulShutdown");
 
         // 先停止 RPC 并排空在途请求，再停止归档与 Discord 客户端。
         await _rpcServer.StopAsync(CancellationToken.None);
@@ -204,7 +292,8 @@ public sealed class ArchiveBotService : IHostedService
             _logger.Info("🎉 Bot 已就绪！已连接为: {Username}#{Discriminator}", _client.CurrentUser.Username, _client.CurrentUser.Discriminator);
             if (_isFirstTime == true)
             {
-                // 注册连接事件处理器(否则连接状态队列恒为空)
+                // 先声明周期归档任务，再挂载连接事件并自动启动健康上报
+                _archiverManager.RegisterHealthJobs();
                 _healthMonitoring.AddConnectEventHandler();
 
                 // 启动归档调度（内部会先启动通知器，再进入周期循环）
@@ -219,6 +308,12 @@ public sealed class ArchiveBotService : IHostedService
                 catch (Exception ex)
                 {
                     _logger.Error(ex, "启动内部 RPC 服务端失败，归档主流程继续运行");
+                    _healthReporter.ReportIncident(
+                        "Rpc",
+                        IncidentSeverity.Critical,
+                        "内部 RPC 服务端启动失败",
+                        $"{ex.GetType().Name}: {ex.Message}",
+                        "rpc-server-start");
                 }
 
                 _isFirstTime = false;

@@ -4,10 +4,12 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using Lunarium.Bot.Archive.Archiver;
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.LocalHttp;
 using Lunarium.Bot.Proto.Archive;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Rpc;
@@ -58,6 +60,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
 
     private readonly ILogger _logger;
     private readonly IArchiveOperations _operationService;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly bool _enabled;
     private readonly int _port;
     private readonly LocalHttpServer? _server;
@@ -70,13 +73,15 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
     private int _started;
     private int _disposed;
 
-    public ArchiveRpcServer(
+    internal ArchiveRpcServer(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
-        IArchiveOperations operationService)
+        IArchiveOperations operationService,
+        IArchiveHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("Rpc.Archive");
         _operationService = operationService;
+        _healthReporter = healthReporter ?? NullArchiveHealthReporter.Instance;
 
         var localRpc = configLoader.Value.RpcConfig?.Local;
         _enabled = localRpc?.Enabled == true;
@@ -240,6 +245,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         {
             track.Error(ex, "RPC 优先归档失败: GuildId={GuildId}, ThreadId={ThreadId}",
                 request.GuildId, request.ThreadId);
+            ReportRpcError(ArchiveProtoRoutes.PriorityAdd, ex);
             return RpcResult<PriorityArchiveAddResponse>.Status(
                 HttpStatusCode.InternalServerError,
                 new PriorityArchiveAddResponse { Message = "服务内部错误" });
@@ -283,6 +289,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         {
             track.Error(ex, "RPC 优先归档移除失败: GuildId={GuildId}, ThreadId={ThreadId}",
                 request.GuildId, request.ThreadId);
+            ReportRpcError(ArchiveProtoRoutes.PriorityRemove, ex);
             return RpcResult<SimpleArchiveResponse>.Status(
                 HttpStatusCode.InternalServerError,
                 new SimpleArchiveResponse { Message = "服务内部错误" });
@@ -326,6 +333,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         {
             track.Error(ex, "RPC 锁帖失败: GuildId={GuildId}, ThreadId={ThreadId}",
                 request.GuildId, request.ThreadId);
+            ReportRpcError(ArchiveProtoRoutes.ThreadLock, ex);
             return RpcResult<ThreadLockResponse>.Status(
                 HttpStatusCode.InternalServerError,
                 new ThreadLockResponse { Message = "服务内部错误" });
@@ -369,6 +377,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         {
             track.Error(ex, "RPC 解锁失败: GuildId={GuildId}, ThreadId={ThreadId}",
                 request.GuildId, request.ThreadId);
+            ReportRpcError(ArchiveProtoRoutes.ThreadUnlock, ex);
             return RpcResult<ThreadUnlockResponse>.Status(
                 HttpStatusCode.InternalServerError,
                 new ThreadUnlockResponse { Message = "服务内部错误" });
@@ -393,6 +402,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         CancellationToken shutdownToken)
     {
         return RunWithExecutionTimeoutAsync(
+            ArchiveProtoRoutes.PriorityAdd,
             async token =>
             {
                 var result = await _operationService.AddPriorityAsync(
@@ -414,6 +424,11 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
                     });
                 }
 
+                if (result.StatusCode == HttpStatusCode.InternalServerError)
+                {
+                    ReportRpcError(ArchiveProtoRoutes.PriorityAdd, result.Message);
+                }
+
                 return RpcResult<PriorityArchiveAddResponse>.Status(
                     result.StatusCode,
                     new PriorityArchiveAddResponse { Message = result.Message });
@@ -427,6 +442,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         CancellationToken shutdownToken)
     {
         return RunWithExecutionTimeoutAsync(
+            ArchiveProtoRoutes.PriorityRemove,
             async token =>
             {
                 var result = await _operationService.RemovePriorityAsync(
@@ -438,6 +454,11 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
                 if (result.StatusCode == HttpStatusCode.OK)
                 {
                     return RpcResult<SimpleArchiveResponse>.Ok(new SimpleArchiveResponse());
+                }
+
+                if (result.StatusCode == HttpStatusCode.InternalServerError)
+                {
+                    ReportRpcError(ArchiveProtoRoutes.PriorityRemove, result.Message);
                 }
 
                 return RpcResult<SimpleArchiveResponse>.Status(
@@ -453,6 +474,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         CancellationToken shutdownToken)
     {
         return RunWithExecutionTimeoutAsync(
+            ArchiveProtoRoutes.ThreadLock,
             async token =>
             {
                 var result = await _operationService.LockThreadAsync(
@@ -473,6 +495,11 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
                     });
                 }
 
+                if (result.StatusCode == HttpStatusCode.InternalServerError)
+                {
+                    ReportRpcError(ArchiveProtoRoutes.ThreadLock, result.Message);
+                }
+
                 return RpcResult<ThreadLockResponse>.Status(
                     result.StatusCode,
                     new ThreadLockResponse { Message = result.Message });
@@ -486,6 +513,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         CancellationToken shutdownToken)
     {
         return RunWithExecutionTimeoutAsync(
+            ArchiveProtoRoutes.ThreadUnlock,
             async token =>
             {
                 var result = await _operationService.UnlockThreadAsync(
@@ -503,6 +531,11 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
                     });
                 }
 
+                if (result.StatusCode == HttpStatusCode.InternalServerError)
+                {
+                    ReportRpcError(ArchiveProtoRoutes.ThreadUnlock, result.Message);
+                }
+
                 return RpcResult<ThreadUnlockResponse>.Status(
                     result.StatusCode,
                     new ThreadUnlockResponse { Message = result.Message });
@@ -514,6 +547,7 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
     #endregion
 
     private async Task<RpcResult<TResponse>> RunWithExecutionTimeoutAsync<TResponse>(
+        string route,
         Func<CancellationToken, Task<RpcResult<TResponse>>> action,
         Func<string, TResponse> errorFactory,
         CancellationToken shutdownToken)
@@ -528,11 +562,30 @@ public sealed class ArchiveRpcServer : IAsyncDisposable
         }
         catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested && execCts.IsCancellationRequested)
         {
-            _logger.Warning("RPC 执行超过 {TimeoutSeconds}s 上限，已超时返回", ExecutionTimeout.TotalSeconds);
+            _logger.Warning("RPC 执行超过 {TimeoutSeconds}s 上限，已超时返回: Route={Route}", ExecutionTimeout.TotalSeconds, route);
+            _healthReporter.ReportIncident(
+                "Rpc",
+                IncidentSeverity.Error,
+                $"内部 RPC 执行超时: {route}",
+                $"处理超过 {ExecutionTimeout.TotalSeconds:F0}s 上限",
+                $"rpc-timeout:{route}");
             return RpcResult<TResponse>.Status(
                 HttpStatusCode.GatewayTimeout,
                 errorFactory("请求处理超时"));
         }
+    }
+
+    private void ReportRpcError(string route, Exception ex)
+        => ReportRpcError(route, $"{ex.GetType().Name}: {ex.Message}");
+
+    private void ReportRpcError(string route, string? detail)
+    {
+        _healthReporter.ReportIncident(
+            "Rpc",
+            IncidentSeverity.Error,
+            $"内部 RPC 处理异常: {route}",
+            detail,
+            $"rpc-error:{route}");
     }
 
     private static string? NormalizeSequenceId(string? sequenceId)

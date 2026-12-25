@@ -6,11 +6,13 @@ using Discord.Net;
 using Discord.Rest;
 using Discord.WebSocket;
 
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -44,19 +46,21 @@ public sealed class PinnedMonitoring : IAsyncDisposable
     private readonly NotifierManager _notifierManager;
     private readonly DiscordSocketClient _client;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly DocumentStore<PinnedMonitoringDocument> _store;
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<GuildKey, Dictionary<PinnedChannel, PinnedThread>> _track = new();
     private readonly ConcurrentDictionary<PinnedAlertKey, PinnedAlert> _alerts = new();
 
-    public PinnedMonitoring(
+    internal PinnedMonitoring(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         NotifierManager notifierManager,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimitedExecutor,
-        DocumentStore<PinnedMonitoringDocument> store)
+        DocumentStore<PinnedMonitoringDocument> store,
+        IArchiveHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("PinnedMonitoring");
         _configLoader = configLoader;
@@ -64,6 +68,7 @@ public sealed class PinnedMonitoring : IAsyncDisposable
         _client = client;
         _rateLimitedExecutor = rateLimitedExecutor;
         _store = store;
+        _healthReporter = healthReporter ?? NullArchiveHealthReporter.Instance;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
 
         var document = _store.Read();
@@ -164,11 +169,22 @@ public sealed class PinnedMonitoring : IAsyncDisposable
             _track[guildBucket] = newTrack;
             Save();
 
+            _healthReporter.ResolveIncidentIfActive(
+                "Pinned",
+                $"pinned-scan:{guildId}",
+                $"服务器 {guildId} 置顶扫描已恢复");
+
             return new PinnedReconcileResult(results);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "置顶扫描失败: GuildId={GuildId}", guildId);
+            _healthReporter.ReportIncident(
+                "Pinned",
+                IncidentSeverity.Error,
+                $"置顶扫描失败: GuildId={guildId}",
+                $"{ex.GetType().Name}: {ex.Message}",
+                $"pinned-scan:{guildId}");
 
             try
             {
@@ -366,6 +382,12 @@ public sealed class PinnedMonitoring : IAsyncDisposable
                 }
 
                 detail = $"{restoreResult.Message}（已连续失败 {alert.Attempts} 次，停止重试）";
+                _healthReporter.ReportIncident(
+                    "Pinned",
+                    IncidentSeverity.Warning,
+                    $"置顶自动恢复重试耗尽: 频道 {alert.ChannelId}",
+                    detail,
+                    $"pinned-restore-exhausted:{alert.GuildId}:{alert.ChannelId}");
 
                 // 放弃恢复：从跟踪里移除，否则下一轮会重新报一次 Lost
                 if (alert.Kind == PinnedAlertKind.Lost)
@@ -418,6 +440,10 @@ public sealed class PinnedMonitoring : IAsyncDisposable
 
             _logger.Info("已恢复置顶: GuildId={GuildId}, ChannelId={ChannelId}, ThreadId={ThreadId}",
                 alert.GuildId, alert.ChannelId, targetId);
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"perm-403:{alert.GuildId}",
+                $"服务器 {alert.GuildId} 管理线程权限已恢复");
 
             return PinnedDecisionResult.Ok(alert.Kind == PinnedAlertKind.Updated ? "已恢复旧置顶帖" : "已恢复置顶");
         }
@@ -425,6 +451,12 @@ public sealed class PinnedMonitoring : IAsyncDisposable
         {
             _logger.Error(ex, "恢复置顶被拒绝(403)，Bot 可能缺少「管理线程 / 管理帖子」权限: GuildId={GuildId}, ChannelId={ChannelId}, ThreadId={ThreadId}",
                 alert.GuildId, alert.ChannelId, targetId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                $"缺少管理线程权限 (403): GuildId={alert.GuildId}",
+                $"恢复置顶被拒绝: ChannelId={alert.ChannelId}, ThreadId={targetId}",
+                $"perm-403:{alert.GuildId}");
             return PinnedDecisionResult.Fail("恢复置顶被 Discord 拒绝：Bot 缺少「管理线程」权限");
         }
         catch (Exception ex)

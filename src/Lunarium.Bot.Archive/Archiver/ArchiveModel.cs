@@ -78,3 +78,62 @@ public sealed record ArchiveOutcome(
     int DeferredPriorityCount = 0,
     int SkippedPinnedPriorityCount = 0,
     bool NormalSafetyLimitTriggered = false);
+
+// 单轮归档跨全部服务器的汇总（供健康上报与展示板摘要使用）
+public sealed record ArchiveRunSummary(
+    int ConfiguredGuildCount,
+    int ProcessedGuildCount,
+    int MissingGuildCount,
+    int FailedGuildCount,
+    int TotalActiveThreads,
+    int ArchivedSucceeded,
+    int ArchivedFailed,
+    int PriorityArchivedCount,
+    int PinnedChangeCount,
+    int ExpiredUnlockedCount,
+    IReadOnlyList<string> GuildErrors)
+{
+    private const int MaxSummaryErrorChars = 400;
+
+    public bool HasGuildFailure => FailedGuildCount > 0;
+
+    public bool AllGuildsFailed => ConfiguredGuildCount > 0 && FailedGuildCount >= ConfiguredGuildCount;
+
+    public string BuildFormatInfo()
+    {
+        var totalAttempted = ArchivedSucceeded + ArchivedFailed;
+        var summary =
+            $"服 {ProcessedGuildCount}/{ConfiguredGuildCount} · 活跃 {TotalActiveThreads} · 归档 {ArchivedSucceeded}/{totalAttempted} (优先 {PriorityArchivedCount}) · 置顶变动 {PinnedChangeCount} · 解锁 {ExpiredUnlockedCount}";
+
+        if (FailedGuildCount > 0)
+        {
+            summary += $" · 异常服 {FailedGuildCount}";
+        }
+
+        if (MissingGuildCount > 0)
+        {
+            summary += $" · 缺失服 {MissingGuildCount}";
+        }
+
+        return summary;
+    }
+
+    public string BuildFailureSummary()
+    {
+        if (GuildErrors.Count == 0)
+        {
+            return $"共 {FailedGuildCount} 个服务器归档异常";
+        }
+
+        var shown = GuildErrors.Take(3).ToList();
+        var joined = string.Join("；", shown);
+        if (GuildErrors.Count > shown.Count)
+        {
+            joined += $"（其余 {GuildErrors.Count - shown.Count} 个省略）";
+        }
+
+        return joined.Length > MaxSummaryErrorChars
+            ? joined[..MaxSummaryErrorChars]
+            : joined;
+    }
+}

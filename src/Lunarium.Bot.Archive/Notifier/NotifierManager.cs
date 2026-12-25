@@ -7,10 +7,12 @@ using Discord.Net;
 using Discord.WebSocket;
 
 using Lunarium.Bot.Archive.Archiver;
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 using Polly.Retry;
@@ -38,23 +40,26 @@ public sealed class NotifierManager : IAsyncDisposable
     private readonly DiscordSocketClient _client;
     private readonly KeyValueStore _statusStore;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly Dictionary<ulong, StatusMessageRef> _statusMessages = new();
     private readonly ConcurrentDictionary<ulong, IMessageChannel> _channelCache = new();
     private bool _started;
 
-    public NotifierManager(
+    internal NotifierManager(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimitedExecutor,
-        KeyValueStore statusStore)
+        KeyValueStore statusStore,
+        IArchiveHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("Notifier");
         _configLoader = configLoader;
         _client = client;
         _statusStore = statusStore;
         _rateLimitedExecutor = rateLimitedExecutor;
+        _healthReporter = healthReporter ?? NullArchiveHealthReporter.Instance;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
     }
 
@@ -287,6 +292,12 @@ public sealed class NotifierManager : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "获取仪表盘频道 {ChannelId} 失败: GuildId={GuildId}", channelId, context.Guild.Id);
+            _healthReporter.ReportIncident(
+                "Archive",
+                IncidentSeverity.Warning,
+                $"归档仪表盘更新失败: {context.Guild.Name}",
+                $"{ex.GetType().Name}: {ex.Message}",
+                $"dashboard-fail:{context.Guild.Id}");
             return;
         }
 
@@ -295,7 +306,7 @@ public sealed class NotifierManager : IAsyncDisposable
         if (_statusMessages.TryGetValue(context.Guild.Id, out var cached)
             && cached.ChannelId == channel.Id)
         {
-            await EditStatusMessageAsync(context.Guild.Id, channel, cached.Message, embed, cancellationToken);
+            await EditStatusMessageAsync(context.Guild.Name, context.Guild.Id, channel, cached.Message, embed, cancellationToken);
             return;
         }
 
@@ -305,11 +316,11 @@ public sealed class NotifierManager : IAsyncDisposable
         if (claimed is not null)
         {
             _statusMessages[context.Guild.Id] = new StatusMessageRef(channel.Id, claimed);
-            await EditStatusMessageAsync(context.Guild.Id, channel, claimed, embed, cancellationToken);
+            await EditStatusMessageAsync(context.Guild.Name, context.Guild.Id, channel, claimed, embed, cancellationToken);
             return;
         }
 
-        await SendStatusMessageAsync(context.Guild.Id, channel, embed, cancellationToken);
+        await SendStatusMessageAsync(context.Guild.Name, context.Guild.Id, channel, embed, cancellationToken);
     }
 
     private async Task<IUserMessage?> TryClaimStatusMessageAsync(
@@ -366,6 +377,7 @@ public sealed class NotifierManager : IAsyncDisposable
     }
 
     private async Task SendStatusMessageAsync(
+        string guildName,
         ulong guildId,
         IMessageChannel channel,
         Embed embed,
@@ -385,14 +397,25 @@ public sealed class NotifierManager : IAsyncDisposable
             _statusStore.Set(StatusMessageKey(guildId), message.Id);
             await _statusStore.FlushAsync();
             _logger.Info("服务器 {GuildId} 的状态报告已发送: {MessageId}", guildId, message.Id);
+            _healthReporter.ResolveIncidentIfActive(
+                "Archive",
+                $"dashboard-fail:{guildId}",
+                $"归档仪表盘已恢复更新: {guildName}");
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "服务器 {GuildId} 的状态报告发送失败", guildId);
+            _healthReporter.ReportIncident(
+                "Archive",
+                IncidentSeverity.Warning,
+                $"归档仪表盘更新失败: {guildName}",
+                $"{ex.GetType().Name}: {ex.Message}",
+                $"dashboard-fail:{guildId}");
         }
     }
 
     private async Task EditStatusMessageAsync(
+        string guildName,
         ulong guildId,
         IMessageChannel channel,
         IUserMessage message,
@@ -411,17 +434,27 @@ public sealed class NotifierManager : IAsyncDisposable
                 cancellationToken);
 
             _logger.Info("服务器 {GuildId} 的状态报告已更新", guildId);
+            _healthReporter.ResolveIncidentIfActive(
+                "Archive",
+                $"dashboard-fail:{guildId}",
+                $"归档仪表盘已恢复更新: {guildName}");
         }
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
         {
             _logger.Warning("服务器 {GuildId} 的状态报告消息已被删除，重新发送", guildId);
             _statusMessages.Remove(guildId);
             _statusStore.Remove(StatusMessageKey(guildId));
-            await SendStatusMessageAsync(guildId, channel, embed, cancellationToken);
+            await SendStatusMessageAsync(guildName, guildId, channel, embed, cancellationToken);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "服务器 {GuildId} 的状态报告更新失败，下一轮重试", guildId);
+            _healthReporter.ReportIncident(
+                "Archive",
+                IncidentSeverity.Warning,
+                $"归档仪表盘更新失败: {guildName}",
+                $"{ex.GetType().Name}: {ex.Message}",
+                $"dashboard-fail:{guildId}");
         }
     }
 

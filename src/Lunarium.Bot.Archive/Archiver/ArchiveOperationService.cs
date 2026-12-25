@@ -5,11 +5,13 @@ using Discord.Net;
 using Discord.Rest;
 using Discord.WebSocket;
 
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 using Polly.Retry;
@@ -95,9 +97,10 @@ public sealed class ArchiveOperationService : IArchiveOperations
     private readonly PinnedMonitoring _pinnedMonitoring;
     private readonly PriorityArchiveService _priorityArchive;
     private readonly ThreadLockService _threadLock;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
 
-    public ArchiveOperationService(
+    internal ArchiveOperationService(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         DiscordSocketClient client,
@@ -105,7 +108,8 @@ public sealed class ArchiveOperationService : IArchiveOperations
         NotifierManager notifier,
         PinnedMonitoring pinnedMonitoring,
         PriorityArchiveService priorityArchive,
-        ThreadLockService threadLock)
+        ThreadLockService threadLock,
+        IArchiveHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("ArchiveOperation");
         _configLoader = configLoader;
@@ -115,6 +119,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
         _pinnedMonitoring = pinnedMonitoring;
         _priorityArchive = priorityArchive;
         _threadLock = threadLock;
+        _healthReporter = healthReporter ?? NullArchiveHealthReporter.Instance;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
     }
 
@@ -585,18 +590,20 @@ public sealed class ArchiveOperationService : IArchiveOperations
     }
 
     /// <summary>
-    /// 处理本服所有到期的临时锁帖（每轮归档调用）。
+    /// 处理本服所有到期的临时锁帖（每轮归档调用），返回本轮成功自动解锁的帖子数量。
     /// 内部完整兜底，任何失败都不会打断主归档流程。
     /// </summary>
-    public async Task ProcessExpiredLocksAsync(ulong guildId, CancellationToken cancellationToken)
+    public async Task<int> ProcessExpiredLocksAsync(ulong guildId, CancellationToken cancellationToken)
     {
+        var unlockedCount = 0;
+
         try
         {
             var now = DateTimeOffset.UtcNow;
             var due = _threadLock.GetDueUnlocks(guildId, now);
             if (due.Count == 0)
             {
-                return;
+                return 0;
             }
 
             _logger.Info("发现 {Count} 个到期锁帖待处理: GuildId={GuildId}", due.Count, guildId);
@@ -607,7 +614,10 @@ public sealed class ArchiveOperationService : IArchiveOperations
 
                 try
                 {
-                    await ProcessSingleExpiredLockAsync(guildId, entry, cancellationToken);
+                    if (await ProcessSingleExpiredLockAsync(guildId, entry, cancellationToken))
+                    {
+                        unlockedCount++;
+                    }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -627,9 +637,11 @@ public sealed class ArchiveOperationService : IArchiveOperations
         {
             _logger.Error(ex, "处理到期锁帖时发生未预期异常: GuildId={GuildId}", guildId);
         }
+
+        return unlockedCount;
     }
 
-    private async Task ProcessSingleExpiredLockAsync(
+    private async Task<bool> ProcessSingleExpiredLockAsync(
         ulong guildId,
         ThreadLockEntry entry,
         CancellationToken cancellationToken)
@@ -648,7 +660,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
                 _logger.Info(
                     "到期锁帖的目标帖子已删除，自动清理本地记录: GuildId={GuildId}, ThreadId={ThreadId}, Removed={Removed}",
                     guildId, entry.ThreadId, removed.Removed);
-                return;
+                return false;
             }
 
             if (lookup.ErrorKind is ArchiveOperationErrorKind.InvalidInput
@@ -662,7 +674,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
                 _logger.Warning(
                     "到期锁帖的目标不是本服帖子，自动清理本地记录: GuildId={GuildId}, ThreadId={ThreadId}, Removed={Removed}",
                     guildId, entry.ThreadId, removed.Removed);
-                return;
+                return false;
             }
 
             throw lookup.Error ?? new InvalidOperationException(lookup.Message ?? "获取帖子失败");
@@ -713,7 +725,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
             _logger.Warning(
                 "到期自动解锁期间该帖锁帖记录已被并发更新或移除，跳过本地清理与通知: GuildId={GuildId}, ThreadId={ThreadId}",
                 guildId, entry.ThreadId);
-            return;
+            return false;
         }
 
         await SendAuditCardAsync(
@@ -724,6 +736,7 @@ public sealed class ArchiveOperationService : IArchiveOperations
         _logger.Info(
             "到期锁帖已自动解锁: GuildId={GuildId}, ThreadId={ThreadId}, WasLocked={WasLocked}",
             guildId, entry.ThreadId, wasLocked);
+        return true;
     }
 
     private async Task HandleUnlockFailureAsync(
@@ -757,6 +770,12 @@ public sealed class ArchiveOperationService : IArchiveOperations
                 exception,
                 "自动解锁连续失败 {Attempts} 次，已停止重试: GuildId={GuildId}, ThreadId={ThreadId}",
                 failure.Attempts, guildId, entry.ThreadId);
+            _healthReporter.ReportIncident(
+                "ThreadLock",
+                IncidentSeverity.Warning,
+                $"到期锁帖自动解锁重试耗尽: 帖子 {entry.ThreadId}",
+                detail,
+                $"unlock-exhausted:{guildId}:{entry.ThreadId}");
 
             await SendAuditCardAsync(
                 NotifierComponent.ThreadAutoUnlockFailed(guildId, entry, failure.Attempts, detail),
@@ -900,6 +919,12 @@ public sealed class ArchiveOperationService : IArchiveOperations
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
         {
             _logger.Warning("获取帖子被拒绝(403): ThreadId={ThreadId}", threadId);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                $"缺少访问帖子权限 (403): GuildId={guildId}",
+                $"获取帖子被拒绝: ThreadId={threadId}",
+                $"perm-403:{guildId}");
             return new ThreadLookup(
                 null,
                 HttpStatusCode.Forbidden,
@@ -936,6 +961,10 @@ public sealed class ArchiveOperationService : IArchiveOperations
                     token),
                 cancellationToken);
 
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"perm-403:{thread.GuildId}",
+                $"服务器 {thread.GuildId} 管理线程权限已恢复");
             return new ModifyOutcome(true, HttpStatusCode.OK, null, ArchiveOperationErrorKind.None, null);
         }
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
@@ -954,6 +983,12 @@ public sealed class ArchiveOperationService : IArchiveOperations
                 ex,
                 "修改帖子被拒绝(403)，Bot 可能缺少「管理线程 / 管理帖子」权限: ThreadId={ThreadId}",
                 thread.Id);
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                $"缺少管理线程权限 (403): GuildId={thread.GuildId}",
+                $"修改帖子被拒绝: ThreadId={thread.Id}",
+                $"perm-403:{thread.GuildId}");
             return new ModifyOutcome(
                 false,
                 HttpStatusCode.Forbidden,

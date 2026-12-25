@@ -1,6 +1,9 @@
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.Health;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.Archive.Archiver;
@@ -14,10 +17,18 @@ namespace Lunarium.Bot.Archive.Archiver;
 /// </summary>
 public sealed class ArchiverManager : IAsyncDisposable
 {
+    public const string CycleJobId = "archive-cycle";
+    public const string CycleDisplayName = "定时归档巡检";
+    public const string ManualJobId = "archive-manual";
+    public const string ManualDisplayName = "手动归档";
+    public static readonly TimeSpan JobTimeout = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan JobGracePeriod = TimeSpan.FromMinutes(3);
+
     private readonly ILogger _logger;
     private readonly ConfigLoader<ArchiveConfig> _configLoader;
     private readonly Archiver _archiver;
     private readonly NotifierManager _notifier;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly PeriodicTimer _timer;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _lock = new(1, 1);
@@ -25,17 +36,39 @@ public sealed class ArchiverManager : IAsyncDisposable
     private Task? _archiveLoop;
     private bool _started;
 
-    public ArchiverManager(
+    internal ArchiverManager(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         Archiver archiver,
-        NotifierManager notifier)
+        NotifierManager notifier,
+        IArchiveHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("ArchiverManager");
         _configLoader = configLoader;
         _archiver = archiver;
         _notifier = notifier;
+        _healthReporter = healthReporter ?? NullArchiveHealthReporter.Instance;
         _timer = new PeriodicTimer(TimeSpan.FromMinutes(_configLoader.Value.IntervalMin));
+    }
+
+    /// <summary>向健康监控注册周期归档任务初始声明（应在 <c>StartReporting</c> 之前调用）。</summary>
+    public void RegisterHealthJobs()
+    {
+        RegisterCycleJobDeclaration(DateTimeOffset.UtcNow.AddSeconds(5));
+    }
+
+    private void RegisterCycleJobDeclaration(DateTimeOffset nextExpectedStartAt)
+    {
+        _healthReporter.RegisterJobs(
+        [
+            new JobRegistrationSpec
+            {
+                JobId = CycleJobId,
+                DisplayName = CycleDisplayName,
+                NextExpectedStartAt = nextExpectedStartAt,
+                GracePeriodSeconds = (int)JobGracePeriod.TotalSeconds,
+            }
+        ]);
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -91,6 +124,7 @@ public sealed class ArchiverManager : IAsyncDisposable
     public void UpdateInterval(int intervalMin)
     {
         _timer.Period = TimeSpan.FromMinutes(intervalMin);
+        RegisterCycleJobDeclaration(DateTimeOffset.UtcNow.AddMinutes(intervalMin));
         _logger.Info("归档间隔已更新为 {Interval} 分钟", intervalMin);
     }
 
@@ -105,7 +139,21 @@ public sealed class ArchiverManager : IAsyncDisposable
 
         try
         {
-            await _archiver.Archive(cancellationToken);
+            await _healthReporter.RunJobAsync(
+                ManualJobId,
+                async ctx =>
+                {
+                    var summary = await _archiver.Archive(cancellationToken);
+                    ApplySummaryToJobContext(ctx, summary);
+                },
+                new HealthJobOptions
+                {
+                    DisplayName = ManualDisplayName,
+                    Timeout = JobTimeout,
+                    GracePeriod = JobGracePeriod,
+                    NextExpectedStartAt = null,
+                },
+                cancellationToken);
             return true;
         }
         finally
@@ -131,7 +179,21 @@ public sealed class ArchiverManager : IAsyncDisposable
                 {
                     try
                     {
-                        await _archiver.Archive(cancellationToken);
+                        await _healthReporter.RunJobAsync(
+                            CycleJobId,
+                            async ctx =>
+                            {
+                                var summary = await _archiver.Archive(cancellationToken);
+                                ApplySummaryToJobContext(ctx, summary);
+                                ctx.SetNextExpectedStart(DateTimeOffset.UtcNow.AddMinutes(_configLoader.Value.IntervalMin));
+                            },
+                            new HealthJobOptions
+                            {
+                                DisplayName = CycleDisplayName,
+                                Timeout = JobTimeout,
+                                GracePeriod = JobGracePeriod,
+                            },
+                            cancellationToken);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -157,7 +219,22 @@ public sealed class ArchiverManager : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.Critical(ex, "归档循环发生严重崩溃");
+            _healthReporter.ReportIncident(
+                "Archive",
+                IncidentSeverity.Critical,
+                "定时归档后台循环严重崩溃",
+                $"{ex.GetType().Name}: {ex.Message}",
+                "archive-loop-crash");
             throw;
+        }
+    }
+
+    private static void ApplySummaryToJobContext(HealthJobContext ctx, ArchiveRunSummary summary)
+    {
+        ctx.SetSummary(summary.BuildFormatInfo());
+        if (summary.HasGuildFailure)
+        {
+            ctx.MarkFailed(summary.BuildFailureSummary(), important: summary.AllGuildsFailed);
         }
     }
 }

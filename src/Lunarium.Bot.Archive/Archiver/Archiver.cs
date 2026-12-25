@@ -5,12 +5,14 @@ using Discord.Net;
 using Discord.Rest;
 using Discord.WebSocket;
 
+using Lunarium.Bot.Archive.Health;
 using Lunarium.Bot.Archive.Model;
 using Lunarium.Bot.Archive.Notifier;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.Framework.OpenAPI;
 using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 using Polly.Retry;
@@ -33,9 +35,10 @@ public sealed class Archiver
     private readonly PinnedMonitoring _pinnedMonitoring;
     private readonly PriorityArchiveService _priorityArchive;
     private readonly ArchiveOperationService _operationService;
+    private readonly IArchiveHealthReporter _healthReporter;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
 
-    public Archiver(
+    internal Archiver(
         ILogger logger,
         ConfigLoader<ArchiveConfig> configLoader,
         DiscordSocketClient client,
@@ -43,7 +46,8 @@ public sealed class Archiver
         NotifierManager notifier,
         PinnedMonitoring pinnedMonitoring,
         PriorityArchiveService priorityArchive,
-        ArchiveOperationService operationService)
+        ArchiveOperationService operationService,
+        IArchiveHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("Archiver");
         _configLoader = configLoader;
@@ -53,16 +57,17 @@ public sealed class Archiver
         _pinnedMonitoring = pinnedMonitoring;
         _priorityArchive = priorityArchive;
         _operationService = operationService;
+        _healthReporter = healthReporter ?? NullArchiveHealthReporter.Instance;
         _httpRetryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
     }
 
-    public async Task Archive(CancellationToken cancellationToken)
+    public async Task<ArchiveRunSummary> Archive(CancellationToken cancellationToken)
     {
         _logger.Info("====== 定时归档任务开始 ======");
 
         try
         {
-            await ProcessAllGuildsArchiveTask(cancellationToken);
+            return await ProcessAllGuildsArchiveTask(cancellationToken);
         }
         finally
         {
@@ -70,9 +75,22 @@ public sealed class Archiver
         }
     }
 
-    private async Task ProcessAllGuildsArchiveTask(CancellationToken cancellationToken)
+    private async Task<ArchiveRunSummary> ProcessAllGuildsArchiveTask(CancellationToken cancellationToken)
     {
-        foreach ((ulong guildId, GuildConfig? guildConfig) in _configLoader.Value.GuildConfigs)
+        var guildConfigs = _configLoader.Value.GuildConfigs;
+        var configuredCount = guildConfigs.Count;
+        var processedCount = 0;
+        var missingCount = 0;
+        var failedCount = 0;
+        var totalActiveThreads = 0;
+        var archivedSucceeded = 0;
+        var archivedFailed = 0;
+        var priorityArchivedCount = 0;
+        var pinnedChangeCount = 0;
+        var expiredUnlockedCount = 0;
+        var guildErrors = new List<string>();
+
+        foreach ((ulong guildId, GuildConfig? guildConfig) in guildConfigs)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -80,9 +98,21 @@ public sealed class Archiver
             SocketGuild? guild = _client.GetGuild(guildId);
             if (guild is null)
             {
+                missingCount++;
                 _logger.Warning("处理服务器 {GuildId} 时未能获取到 SocketGuild 对象，该服务器跳过处理", guildId);
+                _healthReporter.ReportIncident(
+                    "Archive",
+                    IncidentSeverity.Warning,
+                    $"配置服务器不在 Bot 缓存中: {guildId}",
+                    "未能获取到 SocketGuild，本轮已跳过",
+                    $"guild-missing:{guildId}");
                 continue;
             }
+
+            _healthReporter.ResolveIncidentIfActive(
+                "Archive",
+                $"guild-missing:{guildId}",
+                $"配置服务器已恢复可见: {guild.Name}");
 
             var context = new GuildContext(
                 guild,
@@ -94,7 +124,14 @@ public sealed class Archiver
 
             try
             {
-                await ProcessSingleGuildArchive(context, taskStartTime, cancellationToken);
+                var stats = await ProcessSingleGuildArchive(context, taskStartTime, cancellationToken);
+                processedCount++;
+                totalActiveThreads += stats.ActiveThreads;
+                archivedSucceeded += stats.ArchivedSucceeded;
+                archivedFailed += stats.ArchivedFailed;
+                priorityArchivedCount += stats.PriorityArchived;
+                pinnedChangeCount += stats.PinnedChanges;
+                expiredUnlockedCount += stats.ExpiredUnlocked;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -102,15 +139,38 @@ public sealed class Archiver
             }
             catch (Exception ex)
             {
+                failedCount++;
+                guildErrors.Add($"{guild.Name}({guildId}): {ex.GetType().Name}: {ex.Message}");
                 _logger.Error(ex, "处理服务器 {GuildName}({GuildId}) 的归档任务时发生异常", guild.Name, guildId);
             }
 
             _logger.Info("服务器 {GuildName}({GuildId}) 处理完成，总耗时: {Duration:F2} 秒",
                 guild.Name, guildId, (DateTimeOffset.UtcNow - taskStartTime).TotalSeconds);
         }
+
+        return new ArchiveRunSummary(
+            ConfiguredGuildCount: configuredCount,
+            ProcessedGuildCount: processedCount,
+            MissingGuildCount: missingCount,
+            FailedGuildCount: failedCount,
+            TotalActiveThreads: totalActiveThreads,
+            ArchivedSucceeded: archivedSucceeded,
+            ArchivedFailed: archivedFailed,
+            PriorityArchivedCount: priorityArchivedCount,
+            PinnedChangeCount: pinnedChangeCount,
+            ExpiredUnlockedCount: expiredUnlockedCount,
+            GuildErrors: guildErrors);
     }
 
-    private async Task ProcessSingleGuildArchive(
+    private sealed record SingleGuildArchiveStats(
+        int ActiveThreads,
+        int ArchivedSucceeded,
+        int ArchivedFailed,
+        int PriorityArchived,
+        int PinnedChanges,
+        int ExpiredUnlocked);
+
+    private async Task<SingleGuildArchiveStats> ProcessSingleGuildArchive(
         GuildContext context,
         DateTimeOffset taskStartTime,
         CancellationToken cancellationToken)
@@ -150,9 +210,9 @@ public sealed class Archiver
         }
 
         // 3.5 处理到期的临时锁帖：内部完整兜底，失败不影响后续归档步骤。
-        await _operationService.ProcessExpiredLocksAsync(context.Guild.Id, cancellationToken);
-        _logger.Info("[{GuildName}({GuildId})] 步骤3.5/6: 到期锁帖巡检完成",
-            context.Guild.Name, context.Guild.Id);
+        var unlockedCount = await _operationService.ProcessExpiredLocksAsync(context.Guild.Id, cancellationToken);
+        _logger.Info("[{GuildName}({GuildId})] 步骤3.5/6: 到期锁帖巡检完成 (自动解锁 {UnlockedCount} 个)",
+            context.Guild.Name, context.Guild.Id, unlockedCount);
 
         // 4. 置顶帖与归档彻底分流：置顶帖不进归档候选，只用来扣减普通线程的可用额度。
         //    可用额度 = 上限 - 置顶帖数（置顶帖本就占着 limit 里的名额），
@@ -286,6 +346,79 @@ public sealed class Archiver
             outcome,
             DateTimeOffset.UtcNow - taskStartTime,
             cancellationToken);
+
+        // 7. 运维健康事件与自动恢复闭环
+        var guildId = context.Guild.Id;
+        if (outcome.NormalSafetyLimitTriggered)
+        {
+            _healthReporter.ReportIncident(
+                "Archive",
+                IncidentSeverity.Error,
+                $"服务器 {context.Guild.Name} 触发归档安全围栏",
+                $"本轮普通归档候选超过安全围栏，已跳过普通自动归档（优先归档照常执行）",
+                $"safety-limit:{guildId}");
+        }
+        else
+        {
+            _healthReporter.ResolveIncidentIfActive(
+                "Archive",
+                $"safety-limit:{guildId}",
+                $"服务器 {context.Guild.Name} 归档安全围栏已解除");
+        }
+
+        var forbiddenCount = outcome.Items.Count(item =>
+            !item.Success && item.Error is HttpException httpEx && httpEx.HttpCode == HttpStatusCode.Forbidden);
+        var nonForbiddenFailCount = outcome.Items.Count(item =>
+            !item.Success && !(item.Error is HttpException httpEx && httpEx.HttpCode == HttpStatusCode.Forbidden));
+
+        if (forbiddenCount > 0)
+        {
+            _healthReporter.ReportIncident(
+                "Discord",
+                IncidentSeverity.Error,
+                $"服务器 {context.Guild.Name} 归档被拒绝 (403)",
+                $"本轮共 {forbiddenCount} 个帖子归档返回 403，请检查「管理线程 / 管理帖子」权限",
+                $"perm-403:{guildId}");
+        }
+        else if (outcome.Items.Count > 0)
+        {
+            _healthReporter.ResolveIncidentIfActive(
+                "Discord",
+                $"perm-403:{guildId}",
+                $"服务器 {context.Guild.Name} 管理线程权限已恢复");
+        }
+
+        if (nonForbiddenFailCount > 0)
+        {
+            _healthReporter.ReportIncident(
+                "Archive",
+                IncidentSeverity.Warning,
+                $"服务器 {context.Guild.Name} 本轮归档存在失败项",
+                $"本轮共有 {nonForbiddenFailCount} 个帖子归档失败（非 403）",
+                $"archive-partial-fail:{guildId}");
+        }
+        else
+        {
+            _healthReporter.ResolveIncidentIfActive(
+                "Archive",
+                $"archive-partial-fail:{guildId}",
+                $"服务器 {context.Guild.Name} 归档已恢复正常（无失败项）");
+        }
+
+        var succeededCount = outcome.Items.Count(item => item.Success);
+        var failedItemCount = outcome.Items.Count - succeededCount;
+        var priorityArchived = outcome.Items.Count(item => item.Success && item.Priority is not null);
+        var pinnedChanges = reconcileResult.Failed
+            ? 0
+            : reconcileResult.NewCount + reconcileResult.LostCount + reconcileResult.UpdatedCount;
+
+        return new SingleGuildArchiveStats(
+            ActiveThreads: active.Items.Count,
+            ArchivedSucceeded: succeededCount,
+            ArchivedFailed: failedItemCount,
+            PriorityArchived: priorityArchived,
+            PinnedChanges: pinnedChanges,
+            ExpiredUnlocked: unlockedCount);
     }
 
     private async Task<ActiveThreads> GetEligibleChannelsFromGuild(
