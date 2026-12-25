@@ -1,0 +1,162 @@
+/* Responsive rounded-card layout for Lunarium Local Deploy */
+
+Screen {
+    layout: vertical;
+}
+
+#top-bar {
+    height: 1;
+    dock: top;
+    layout: horizontal;
+    padding: 0 1;
+}
+
+#workspace {
+    height: 1fr;
+    width: 1fr;
+    padding: 0 1;
+}
+
+#workspace.layout-wide {
+    layout: horizontal;
+}
+
+#workspace.layout-wide #project-pane {
+    width: 34;
+    min-width: 26;
+    max-width: 42;
+    height: 1fr;
+    margin-right: 1;
+}
+
+#workspace.layout-wide #detail-pane {
+    width: 1fr;
+    height: 1fr;
+}
+
+#workspace.layout-narrow,
+#workspace.layout-compact {
+    layout: vertical;
+}
+
+#workspace.layout-narrow #project-pane,
+#workspace.layout-compact #project-pane {
+    width: 1fr;
+    height: 10;
+    min-height: 7;
+    max-height: 12;
+    margin-right: 0;
+}
+
+#workspace.layout-narrow #detail-pane,
+#workspace.layout-compact #detail-pane {
+    width: 1fr;
+    height: 1fr;
+}
+
+#workspace.layout-narrow #project-controls-row,
+#workspace.layout-compact #project-controls-row {
+    display: none;
+}
+
+/* Left project card */
+#project-filter-row {
+    height: 2;
+    padding: 0 1;
+    layout: horizontal;
+    align-vertical: middle;
+}
+
+#project-search-input {
+    width: 1fr;
+    height: 1;
+}
+
+#project-table {
+    height: 1fr;
+    width: 1fr;
+    padding: 0;
+    overflow-x: hidden;
+}
+
+/* Right status card */
+#project-card {
+    height: auto;
+    min-height: 4;
+    padding: 0 1;
+}
+
+#project-metrics-row {
+    height: 1;
+    width: 1fr;
+}
+
+#project-task-row {
+    height: 1;
+    width: 1fr;
+}
+
+#project-controls-row {
+    height: 1;
+    width: 1fr;
+    layout: horizontal;
+    align-vertical: middle;
+}
+
+#project-inline-actions {
+    width: auto;
+    height: 1;
+    layout: horizontal;
+}
+
+/* Content card */
+#content-card {
+    height: 1fr;
+    width: 1fr;
+    padding: 0;
+}
+
+#content-switcher {
+    height: 1fr;
+    width: 1fr;
+}
+
+#view-logs,
+#view-info,
+#view-config,
+#view-secrets {
+    height: 1fr;
+    width: 1fr;
+}
+
+#log-toolbar,
+#config-toolbar,
+#secrets-toolbar {
+    height: 2;
+    layout: horizontal;
+    padding: 0 1;
+    align-vertical: middle;
+}
+
+#log-scroll,
+#info-scroll,
+#config-scroll,
+#secrets-scroll {
+    height: 1fr;
+    width: 1fr;
+    padding: 0 1;
+}
+
+#log-content,
+#info-content,
+#config-content,
+#secrets-content {
+    width: 1fr;
+}
+
+#shortcut-bar {
+    height: 1;
+    dock: bottom;
+    layout: horizontal;
+    padding: 0 2;
+}

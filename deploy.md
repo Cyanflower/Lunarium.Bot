@@ -2,6 +2,9 @@
 
 > **读者**：被要求「把 X 部署到服务器」的 AI agent，或照着做的人。
 > **一句话**：每一步都有「通过标准」，达不到就停下报告，**不要顺手修别的**。
+>
+> 本地测试部署（不使用 systemd，复制到 `tests/local-deploy/`，CLI + TUI）见
+> [`build-deploy-tools/local-deploy/README.md`](./build-deploy-tools/local-deploy/README.md)。
 
 ---
 

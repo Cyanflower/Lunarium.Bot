@@ -152,3 +152,6 @@ desktop.ini
 src/Lunarium.Bot.Ticket/storage/
 src/Lunarium.Bot.Ticket/old-data/
 src/Lunarium.Bot.Ticket/Logs/
+
+# --- 本地测试部署产物（ldeploy）---
+tests/local-deploy/

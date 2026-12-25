@@ -17,6 +17,7 @@
 |------|------|
 | `Discord.Net.Local/sync-discordnet.sh` | 按 `discordnet.version` 同步 vendored Discord.Net 并注入本地 props |
 | `build-deploy-tools/deploy.py` | 构建、推送、重启、回滚 Bot（见 `deploy.md`） |
+| `build-deploy-tools/local-deploy/` | 本地测试部署工具 `ldeploy`（CLI + Textual TUI，默认输出 `tests/local-deploy/`，见该目录 `README.md`） |
 | `src/Lunarium.Bot.Ticket/tools/legacy_migrate.py` | Ticket 旧数据迁移 |
 
 ## legacy/

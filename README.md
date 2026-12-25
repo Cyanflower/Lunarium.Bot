@@ -394,5 +394,7 @@ Bot 基础设施的唯一来源。按目录划分：
 - [`LUNARIUM_COMMON.md`](./LUNARIUM_COMMON.md)：`Lunarium.Common` 模块速查、选型与本仓库用法
 - [`LUNARIUM_LOGGING.md`](./LUNARIUM_LOGGING.md)：日志上下文、过滤前缀、初始化顺序、审计分层与可选子包
 - [`LUNARIUM_SCHEDULER.md`](./LUNARIUM_SCHEDULER.md)：`Lunarium.Scheduler` 用法、私有容器接入与 Cron / 互斥组
+- [`build-deploy-tools/local-deploy/README.md`](./build-deploy-tools/local-deploy/README.md)：本地测试部署工具 `ldeploy`（CLI + Textual TUI，不使用 systemd，测试目录默认 `tests/local-deploy/`）
+- [`deploy.md`](./deploy.md)：远端生产部署手册（SSH + rsync + 用户级 systemd）
 - [`Discord.Net.Local/Directory.Build.props`](./Discord.Net.Local/Directory.Build.props)：vendored Discord.Net 的注入配置
 - 外部库源码：`~/Projects/Lunarium.Common`、`~/Projects/Lunarium.Logging`、`~/Projects/Lunarium.Scheduler`
