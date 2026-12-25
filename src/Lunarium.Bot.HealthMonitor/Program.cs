@@ -1,8 +1,7 @@
-using Lunarium.Common;
+using Lunarium.Bot.Framework;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
-using Lunarium.Bot.Framework;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -10,7 +9,7 @@ using Microsoft.Extensions.Hosting;
 namespace Lunarium.Bot.HealthMonitor;
 
 /// <summary>
-/// 进程入口。职责只有四段：配置日志 → 构建 Host → 注册 BotService → RunAsync。
+/// 进程入口。职责只有四段：配置日志 → 准备代理 → 构建 Host（注册 BotService）→ 全局异常兜底并运行。
 /// 业务逻辑一律放进 <see cref="HealthMonitorBotService"/> 的私有 DI 容器。
 /// </summary>
 public class Program
@@ -22,19 +21,15 @@ public class Program
         {
             // === 1. 配置日志 ===
             rootLogger = LogConfigurator.Initialize();
-            ILogger mainLogger = rootLogger.ForContext("Main");
+            ILogger mainLogger = rootLogger.ForContext("Program");
 
-            // === 2. 环境准备（代理 / Token）===
+            // === 2. 环境准备（代理；Bot Token 在 BotService 内按 BotTokenFile > 环境变量解析）===
             var proxyUrl = ProxyUrl.FromEnvironment();
-
-            // 环境变量名约定：<项目>_BOT_TOKEN，由 systemd 的 EnvironmentFile 提供
-            var token = EnvVar.GetRequired("HEALTHMONITOR_BOT_TOKEN");
 
             // === 3. 构建 Host ===
             var host = Host.CreateDefaultBuilder(args)
-                .ConfigureLogging((context, logging) =>
+                .ConfigureLogging((_, logging) =>
                 {
-                    // 用 Lunarium.Logging 替换 Host 默认日志系统
                     logging.AddLunariumLogger(rootLogger);
                 })
                 .ConfigureServices(services =>
@@ -46,7 +41,7 @@ public class Program
                             opts.ShutdownTimeout = TimeSpan.FromSeconds(120);
                         })
                         .AddHostedService<HealthMonitorBotService>(_ =>
-                            new HealthMonitorBotService(token, rootLogger, proxyUrl));
+                            new HealthMonitorBotService(rootLogger, proxyUrl));
                 })
                 .Build();
 
@@ -54,12 +49,18 @@ public class Program
             mainLogger.Info("🚀 服务启动中...");
             mainLogger.Info("🔗 代理: {ProxyUrl}", proxyUrl?.ToString() ?? "未启用");
 
-            // 全局未捕获异常
-            AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             {
-                mainLogger.Error("💥 发生未捕获的致命异常", e.ExceptionObject as Exception);
+                if (e.ExceptionObject is Exception ex)
+                {
+                    mainLogger.Error(ex, "💥 发生未捕获的致命异常");
+                }
+                else
+                {
+                    mainLogger.Error("💥 发生未捕获的非 Exception 致命异常: {ExceptionObject}", e.ExceptionObject);
+                }
             };
-            TaskScheduler.UnobservedTaskException += (sender, e) =>
+            TaskScheduler.UnobservedTaskException += (_, e) =>
             {
                 mainLogger.Error(e.Exception, "⚠️ 检测到未观察的任务异常");
                 e.SetObserved();

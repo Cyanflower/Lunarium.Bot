@@ -14,6 +14,7 @@
     <ProjectReference Include="../../Discord.Net/src/Discord.Net.WebSocket/Discord.Net.WebSocket.csproj" />
     <!-- 共享库 -->
     <ProjectReference Include="../Lunarium.Bot.Framework/Lunarium.Bot.Framework.csproj" />
+    <ProjectReference Include="../Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -21,17 +22,17 @@
     <PackageReference Include="Lunarium.Common" />
     <PackageReference Include="Lunarium.Logging" />
     <PackageReference Include="Lunarium.Logging.Hosting" />
+    <PackageReference Include="Lunarium.Scheduler" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Lunarium.Bot.HealthMonitor.Tests" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- 配置模板必须 ExcludeFromSingleFile：否则会被嵌进单文件二进制，远端改配置无效 -->
     <Content Include="appsettings.template.json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="appsettings.health.template.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>

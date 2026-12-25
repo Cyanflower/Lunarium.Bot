@@ -25,6 +25,7 @@
     <Project Path="src/Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj" />
     <Project Path="src/Lunarium.Bot.SearchBot/Lunarium.Bot.SearchBot.csproj" />
     <Project Path="src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj" />
+    <Project Path="src/Lunarium.Bot.HealthMonitor/Lunarium.Bot.HealthMonitor.csproj" />
     <Project Path="src/Lunarium.Bot.Moderation/Lunarium.Bot.Moderation.csproj" />
   </Folder>
   <Folder Name="/src/_template/">

@@ -8,10 +8,22 @@ namespace Lunarium.Bot.HealthMonitor;
 /// </summary>
 public static class LogConfigurator
 {
+    /// <summary>
+    /// 日志上下文根前缀。私有 DI 容器注册的是已经带本前缀的 logger，
+    /// 各服务再 <c>ForContext("Xxx")</c> 会被拼接成 <c>HealthMonitorBot.Xxx</c>。
+    /// </summary>
+    public const string RootContext = "HealthMonitorBot";
+
+    /// <summary>仅审计：这些上下文只写 <c>Logs/Audit/Audit.log</c>，不重复写 Runtime.log。</summary>
+    private static readonly List<string> AuditOnlyPrefixes = [$"{RootContext}.Audit"];
+
+    /// <summary>审计 + 运行时：所有运维交互日志两边都留存。</summary>
+    private static readonly List<string> SharedAuditPrefixes = [$"{RootContext}.AppInteraction"];
+
     public static ILogger Initialize()
     {
-        var fileLogLevel = EnvVar.Get("FILE_LOG_LEVEL")?.AsEnum(defaultValue: LogLevel.Info) ?? LogLevel.Info;
-        var consoleLogLevel = EnvVar.Get("CONSOLE_LOG_LEVEL")?.AsEnum(defaultValue: LogLevel.Info) ?? LogLevel.Info;
+        var fileLogLevel = EnvVar.Get("FILE_LOG_LEVEL")?.AsEnum<LogLevel>(defaultValue: LogLevel.Info) ?? LogLevel.Info;
+        var consoleLogLevel = EnvVar.Get("CONSOLE_LOG_LEVEL")?.AsEnum<LogLevel>(defaultValue: LogLevel.Info) ?? LogLevel.Info;
 
         GlobalConfigurator.Configure()
             .UseCustomTimezone(TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai"))
@@ -28,8 +40,7 @@ public static class LogConfigurator
                 maxFile: 5,
                 FilterConfig: new FilterConfig
                 {
-                    // 审计上下文单独入 Audit sink，运行时日志里排除掉
-                    ContextFilterExcludes = ["HealthMonitorBotService.CommandAuth", "PerformanceMonitoringService"],
+                    ContextFilterExcludes = AuditOnlyPrefixes,
                     LogMinLevel = fileLogLevel
                 })
             .AddSizedRotatingFileSink(
@@ -38,7 +49,7 @@ public static class LogConfigurator
                 maxFile: 10,
                 FilterConfig: new FilterConfig
                 {
-                    ContextFilterIncludes = ["HealthMonitorBotService.CommandAuth"],
+                    ContextFilterIncludes = [.. AuditOnlyPrefixes, .. SharedAuditPrefixes],
                     LogMinLevel = fileLogLevel
                 })
             .AddSizedRotatingFileSink(
