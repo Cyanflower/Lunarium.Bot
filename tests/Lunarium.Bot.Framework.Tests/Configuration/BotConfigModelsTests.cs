@@ -101,9 +101,70 @@ public sealed class BotConfigModelsTests
     }
 
     [Fact]
-    public void HealthConfig_AllowsNonLoopbackMonitorHost_WhenEnabled()
+    public void HealthFallbackConfig_ValidatesEvenWhenHealthMonitorDisabled_AndSkipsWhenFallbackDisabled()
     {
-        var cfg = new SampleBotConfig
+        var defaultValid = new SampleBotConfig
+        {
+            HealthConfig = new HealthConfig { Enabled = false },
+        };
+        Assert.Empty(ConfigLoader<SampleBotConfig>.Validate(defaultValid));
+
+        var invalidFallback = new SampleBotConfig
+        {
+            HealthConfig = new HealthConfig
+            {
+                Enabled = false,
+                Fallback = new HealthFallbackConfig
+                {
+                    Enabled = true,
+                    MinSeverity = (Lunarium.Bot.Proto.Health.IncidentSeverity)99,
+                    DedupeMinutes = 0,
+                    MaxAlertsPerMinute = 100,
+                    MonitorUnreachableAlertSeconds = 10,
+                },
+            },
+        };
+        var errors = ConfigLoader<SampleBotConfig>.Validate(invalidFallback);
+        Assert.Contains(errors, e => e.Contains("HealthConfig.Fallback.MinSeverity"));
+        Assert.Contains(errors, e => e.Contains("HealthConfig.Fallback.DedupeMinutes"));
+        Assert.Contains(errors, e => e.Contains("HealthConfig.Fallback.MaxAlertsPerMinute"));
+        Assert.Contains(errors, e => e.Contains("HealthConfig.Fallback.MonitorUnreachableAlertSeconds"));
+
+        var zeroSentinelValid = new SampleBotConfig
+        {
+            HealthConfig = new HealthConfig
+            {
+                Enabled = false,
+                Fallback = new HealthFallbackConfig
+                {
+                    Enabled = true,
+                    MonitorUnreachableAlertSeconds = 0,
+                },
+            },
+        };
+        Assert.Empty(ConfigLoader<SampleBotConfig>.Validate(zeroSentinelValid));
+
+        var disabledFallback = new SampleBotConfig
+        {
+            HealthConfig = new HealthConfig
+            {
+                Enabled = false,
+                Fallback = new HealthFallbackConfig
+                {
+                    Enabled = false,
+                    DedupeMinutes = 0,
+                    MaxAlertsPerMinute = 0,
+                    MonitorUnreachableAlertSeconds = 5,
+                },
+            },
+        };
+        Assert.Empty(ConfigLoader<SampleBotConfig>.Validate(disabledFallback));
+    }
+
+    [Fact]
+    public void HealthConfig_EnforcesLoopbackHost_AndValidatesOptionalFields()
+    {
+        var nonLoopbackIp = new SampleBotConfig
         {
             HealthConfig = new HealthConfig
             {
@@ -112,8 +173,90 @@ public sealed class BotConfigModelsTests
                 Port = 52000,
             },
         };
+        Assert.Contains(
+            ConfigLoader<SampleBotConfig>.Validate(nonLoopbackIp),
+            e => e.Contains("HealthConfig.Host") && e.Contains("环回地址"));
 
-        Assert.Empty(ConfigLoader<SampleBotConfig>.Validate(cfg));
+        var nonLoopbackDomain = new SampleBotConfig
+        {
+            HealthConfig = new HealthConfig
+            {
+                Enabled = true,
+                Host = "monitor.example.com",
+                Port = 52000,
+            },
+        };
+        Assert.Contains(
+            ConfigLoader<SampleBotConfig>.Validate(nonLoopbackDomain),
+            e => e.Contains("HealthConfig.Host"));
+
+        var invalidUnit = new SampleBotConfig
+        {
+            HealthConfig = new HealthConfig
+            {
+                Enabled = true,
+                Host = "127.0.0.1",
+                Port = 52000,
+                SystemdUnit = "bad unit; rm -rf /",
+            },
+        };
+        Assert.Contains(
+            ConfigLoader<SampleBotConfig>.Validate(invalidUnit),
+            e => e.Contains("HealthConfig.SystemdUnit"));
+
+        string[] loopbackHosts = ["127.0.0.1", "localhost", "::1", "[::1]"];
+        foreach (var host in loopbackHosts)
+        {
+            var valid = new SampleBotConfig
+            {
+                HealthConfig = new HealthConfig
+                {
+                    Enabled = true,
+                    Host = host,
+                    Port = 52000,
+                    SystemdUnit = "lunariumbot-ticket.service",
+                },
+            };
+            Assert.Empty(ConfigLoader<SampleBotConfig>.Validate(valid));
+        }
+
+        Assert.Equal(
+            new Uri("http://[::1]:52000/"),
+            new HealthConfig { Host = "[::1]", Port = 52000 }.BuildBaseAddress());
+        Assert.Equal(
+            new Uri("http://127.0.0.1:52001/"),
+            new HealthConfig { Host = "127.0.0.1", Port = 52001 }.BuildBaseAddress());
+
+        var dir = Path.Combine(Path.GetTempPath(), $"lunarium-health-token-{Guid.NewGuid():N}");
+        var customEnvVar = $"LUNARIUM_HEALTH_TOKEN_CUSTOM_{Guid.NewGuid():N}";
+        var defaultEnvVar = HealthConfig.DefaultAuthTokenEnvVar;
+        var previousDefault = Environment.GetEnvironmentVariable(defaultEnvVar);
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            Environment.SetEnvironmentVariable(defaultEnvVar, "default-health-token");
+            var cfg = new HealthConfig();
+            Assert.Equal("default-health-token", cfg.ResolveAuthToken());
+
+            Environment.SetEnvironmentVariable(customEnvVar, "custom-health-token");
+            cfg.AuthTokenEnvVar = customEnvVar;
+            Assert.Equal("custom-health-token", cfg.ResolveAuthToken());
+
+            var tokenPath = Path.Combine(dir, "health.token");
+            File.WriteAllText(tokenPath, "  file-health-token\n");
+            cfg.AuthTokenFile = tokenPath;
+            Assert.Equal("file-health-token", cfg.ResolveAuthToken());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(defaultEnvVar, previousDefault);
+            Environment.SetEnvironmentVariable(customEnvVar, null);
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
     }
 
     [Fact]
