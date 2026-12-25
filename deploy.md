@@ -16,6 +16,7 @@
 | Archive | `Lunarium.Bot.Archive` | `…/Lunarium.Bot.Archive` | `lunariumbot-archive` |
 | Moderation | `Lunarium.Bot.Moderation` | `…/Lunarium.Bot.Moderation` | `lunariumbot-moderation` |
 | HealthMonitor | `Lunarium.Bot.HealthMonitor` | `…/Lunarium.Bot.HealthMonitor` | `lunariumbot-healthmonitor` |
+| PgSqlMonitor | `Lunarium.Bot.PgSqlMonitor` | `…/Lunarium.Bot.PgSqlMonitor` | `lunariumbot-pgsqlmonitor` |
 | DataCenter | `Lunarium.Bot.DataCenter` | `…/Lunarium.Bot.DataCenter` | `lunariumbot-datacenter` |
 
 SSH 别名 **`BotCenterVPS-Jump`**（`User=cyanflower`，`Port 22`，`ProxyJump Lunarium-Orbit`，`BatchMode` 可用）。
@@ -71,7 +72,7 @@ Host BotCenterVPS-Jump
 ```bash
 ssh BotCenterVPS-Jump '
   echo "--- 单元 ---"
-  for u in lunariumbot-healthmonitor lunariumbot-ticket lunariumbot-archive lunariumbot-moderation lunariumbot-datacenter; do
+  for u in lunariumbot-healthmonitor lunariumbot-pgsqlmonitor lunariumbot-ticket lunariumbot-archive lunariumbot-moderation lunariumbot-datacenter; do
     printf "%-28s %-8s %s\n" "$u" "$(systemctl --user is-active $u)" \
       "$(systemctl --user show $u -p ExecStart --value | sed "s/.*path=//;s/ ;.*//")"
   done
@@ -332,4 +333,4 @@ ssh BotCenterVPS-Jump '
 2. `appsettings*`、`Logs/`、`storage/`、`.bundle/` 是否原样存在（mtime 不变）？
 3. 单元文件是否未被修改（除显式获准）？
 4. 回滚点是否创建、路径是否写进报告？
-5. 全部五个服务的最终状态（`systemctl --user is-active`）是否都还是 `active`（含**未部署**的那些）？
+5. 全部六个服务的最终状态（`systemctl --user is-active`）是否都还是 `active`（含**未部署**的那些）？

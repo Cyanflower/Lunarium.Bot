@@ -31,7 +31,8 @@
 | --- | --- | --- | --- |
 | `Lunarium.Bot.Ticket` | 应用 | ✅ 标准 | 参考实现；工单提交 / 审批 / 归档 / LLM 建议（`/llm配置`）/ 自动通过 / 安抚，采用 `BotConfig<T>` + `AiConfig`，已接入 `HealthMonitor` |
 | `Lunarium.Bot.Moderation` | 应用 | ✅ 标准 | 论坛防刷屏与反恶意顶帖风控；采用 `BotConfig<T>` + `AiConfig`（`/llm配置`）+ `RpcConfig` 与多轮 AI 预审 Agent，已接入 `HealthMonitor` |
-| `Lunarium.Bot.HealthMonitor` | 应用 | ✅ 标准 | 宿主机与 Bot 健康监控、systemd 只读诊断、展示板与告警中心；采用 `BotConfig<T>` + `RpcConfig.Local` |
+| `Lunarium.Bot.HealthMonitor` | 应用 | ✅ 标准 | 宿主机与 Bot 健康监控、通用附属面板托管（`/api/health/panel`）、systemd 只读诊断、展示板与告警中心；采用 `BotConfig<T>` + `RpcConfig.Local` |
+| `Lunarium.Bot.PgSqlMonitor` | 应用 | ✅ 标准（无 Discord） | PostgreSQL 17 轻量只读性能与健康监控探针（`pg_monitor` + `pg_stat_statements` + 备份/SSL 巡检），经 `HealthMonitor` 托管独立 Embed 面板与告警 |
 | `Lunarium.Bot.Framework` | 共享库 | ✅ 标准 | 仓库内 bot 基础设施的唯一来源（原 `Lunarium.Bot.Extensions`） |
 | `Lunarium.Bot.Proto` | 共享库 | ✅ 标准 | 跨 Bot 内部 HTTP RPC 与健康上报强类型协议及源生成 JSON 上下文 |
 | `Lunarium.Bot.AI` | 共享库 | ✅ 标准 | DeepSeek Responses 推理客户端（单次 `IAiClient` + 多轮工具调用 `IAiAgentRunner`），含公共 `AiConfig`、密钥文件与热更新 |
