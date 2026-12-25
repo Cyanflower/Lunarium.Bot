@@ -222,14 +222,15 @@ public static class PgPanelBuilder
 
         if (!backup.Healthy)
         {
-            return "备份 异常";
+            return backup.RemoteUploaded == false ? "备份 R2 异常" : "备份 异常";
         }
 
         if (backup.LatestSizeBytes is { } size)
         {
-            return $"备份 {PgSparklineFormatter.FormatBytes(size)}";
+            var r2Tag = backup.RemoteUploaded == true ? " · R2✓" : string.Empty;
+            return $"备份 {PgSparklineFormatter.FormatBytes(size)}{r2Tag}";
         }
 
-        return "备份 正常";
+        return backup.RemoteUploaded == true ? "备份 正常 · R2✓" : "备份 正常";
     }
 }

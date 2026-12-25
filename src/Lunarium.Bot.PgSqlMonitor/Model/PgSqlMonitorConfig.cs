@@ -243,6 +243,8 @@ public sealed class BackupCheckConfig : IValidatableObject
 {
     public bool Enabled { get; set; }
     public string Directory { get; set; } = "/opt/backups/postgres-LunariumBot.NET.DB";
+    public string? StatusFilePath { get; set; }
+    public bool RequireRemoteUpload { get; set; }
     public int MaxAgeHours { get; set; } = 26;
     public long MinSizeBytes { get; set; } = 1024;
 

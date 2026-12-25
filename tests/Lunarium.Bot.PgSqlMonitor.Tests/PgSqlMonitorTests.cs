@@ -208,9 +208,73 @@ public sealed class PgSqlMonitorTests
             var backupPath = Path.Combine(dir, "db.dump");
             File.WriteAllBytes(backupPath, new byte[2048]);
             File.SetLastWriteTimeUtc(backupPath, now.AddHours(-2).UtcDateTime);
+            // 伴生小文件应被忽略，不能覆盖最新 .dump 判定
+            File.WriteAllText(Path.Combine(dir, "db.dump.sha256"), "abc");
+            File.WriteAllText(Path.Combine(dir, "db.globals.sql"), "-- globals");
+            File.WriteAllText(Path.Combine(dir, "meta.json"), "{}");
             var healthy = probe.CheckBackup(new BackupCheckConfig { Enabled = true, Directory = dir, MaxAgeHours = 24, MinSizeBytes = 1024 }, now);
             Assert.True(healthy.Healthy);
             Assert.Equal("db.dump", healthy.LatestFileName);
+
+            var statusPath = Path.Combine(dir, "backup-status.json");
+            var missingStatus = probe.CheckBackup(new BackupCheckConfig
+            {
+                Enabled = true,
+                Directory = dir,
+                StatusFilePath = statusPath,
+                RequireRemoteUpload = true,
+                MaxAgeHours = 24,
+                MinSizeBytes = 1024,
+            }, now);
+            Assert.False(missingStatus.Healthy);
+            Assert.Equal(false, missingStatus.RemoteUploaded);
+
+            File.WriteAllText(statusPath, $$"""{"lastRunAt":"{{now.AddHours(-2):O}}","success":true,"stage":"done","r2Uploaded":true,"error":null}""");
+            var r2Healthy = probe.CheckBackup(new BackupCheckConfig
+            {
+                Enabled = true,
+                Directory = dir,
+                StatusFilePath = statusPath,
+                RequireRemoteUpload = true,
+                MaxAgeHours = 24,
+                MinSizeBytes = 1024,
+            }, now);
+            Assert.True(r2Healthy.Healthy);
+            Assert.Equal(true, r2Healthy.RemoteUploaded);
+            Assert.Contains("R2 已同步", r2Healthy.Summary, StringComparison.Ordinal);
+
+            var engine = new PgMetricsEngine();
+            engine.Ingest(MakeRaw(now, now.AddDays(-1), 100, 0, 10, 990, 0, 1024, 0, 1, 0));
+            var (_, _, okFields) = PgPanelBuilder.Build(engine.GetSnapshot(), null, null, r2Healthy, null, true, null, now);
+            Assert.Contains(okFields, f => f.Value.Contains("R2✓", StringComparison.Ordinal));
+
+            File.WriteAllText(statusPath, $$"""{"lastRunAt":"{{now.AddHours(-1):O}}","success":true,"stage":"upload","r2Uploaded":false,"error":"network timeout"}""");
+            var r2Failed = probe.CheckBackup(new BackupCheckConfig
+            {
+                Enabled = true,
+                Directory = dir,
+                StatusFilePath = statusPath,
+                RequireRemoteUpload = true,
+                MaxAgeHours = 24,
+                MinSizeBytes = 1024,
+            }, now);
+            Assert.False(r2Failed.Healthy);
+            Assert.Equal(false, r2Failed.RemoteUploaded);
+            var (_, _, failFields) = PgPanelBuilder.Build(engine.GetSnapshot(), null, null, r2Failed, null, true, null, now);
+            Assert.Contains(failFields, f => f.Value.Contains("备份 R2 异常", StringComparison.Ordinal));
+
+            File.WriteAllText(statusPath, $$"""{"lastRunAt":"{{now.AddHours(-30):O}}","success":true,"stage":"done","r2Uploaded":true,"error":null}""");
+            var r2Stale = probe.CheckBackup(new BackupCheckConfig
+            {
+                Enabled = true,
+                Directory = dir,
+                StatusFilePath = statusPath,
+                RequireRemoteUpload = true,
+                MaxAgeHours = 24,
+                MinSizeBytes = 1024,
+            }, now);
+            Assert.False(r2Stale.Healthy);
+            Assert.Contains("备份状态已过期", r2Stale.Summary, StringComparison.Ordinal);
 
             File.SetLastWriteTimeUtc(backupPath, now.AddHours(-30).UtcDateTime);
             var stale = probe.CheckBackup(new BackupCheckConfig { Enabled = true, Directory = dir, MaxAgeHours = 24, MinSizeBytes = 1024 }, now);

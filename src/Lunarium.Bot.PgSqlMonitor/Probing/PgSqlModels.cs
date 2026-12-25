@@ -69,14 +69,15 @@ public sealed record PgMaintenanceSnapshot(
     long MaxXidAge,
     IReadOnlyList<PgTableBloatInfo> TopDeadTables);
 
-/// <summary>备份新鲜度探测结果。</summary>
+/// <summary>备份新鲜度与远端同步状态探测结果。</summary>
 public sealed record BackupStatusSnapshot(
     bool Enabled,
     bool Healthy,
     string Summary,
     string? LatestFileName,
     DateTimeOffset? LatestModifiedAt,
-    long? LatestSizeBytes);
+    long? LatestSizeBytes,
+    bool? RemoteUploaded = null);
 
 /// <summary>SSL 公钥证书有效期探测结果。</summary>
 public sealed record SslCertStatusSnapshot(

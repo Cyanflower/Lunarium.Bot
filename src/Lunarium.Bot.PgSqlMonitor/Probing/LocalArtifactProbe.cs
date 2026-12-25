@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Lunarium.Bot.PgSqlMonitor.Model;
 using Lunarium.Bot.Proto.Health;
@@ -68,7 +69,11 @@ internal sealed partial class LocalArtifactProbe : ILocalArtifactProbe
             foreach (var path in Directory.EnumerateFiles(config.Directory, "*", SearchOption.TopDirectoryOnly))
             {
                 var name = Path.GetFileName(path);
-                if (name.StartsWith('.') || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                if (name.StartsWith('.')
+                    || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".globals.sql", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -116,13 +121,112 @@ internal sealed partial class LocalArtifactProbe : ILocalArtifactProbe
                     LatestSizeBytes: latest.Length);
             }
 
+            var statusPath = !string.IsNullOrWhiteSpace(config.StatusFilePath)
+                ? config.StatusFilePath.Trim()
+                : Path.Combine(config.Directory, ".backup-status.json");
+
+            var status = ReadBackupStatusFile(statusPath);
+            if (!status.Exists)
+            {
+                if (config.RequireRemoteUpload)
+                {
+                    return new BackupStatusSnapshot(
+                        Enabled: true,
+                        Healthy: false,
+                        Summary: "缺少备份状态文件（无法确认 R2 上传结果）",
+                        LatestFileName: latest.Name,
+                        LatestModifiedAt: modifiedAt,
+                        LatestSizeBytes: latest.Length,
+                        RemoteUploaded: false);
+                }
+
+                return new BackupStatusSnapshot(
+                    Enabled: true,
+                    Healthy: true,
+                    Summary: $"正常（距今 {Math.Max(0, ageHours):F1}h）",
+                    LatestFileName: latest.Name,
+                    LatestModifiedAt: modifiedAt,
+                    LatestSizeBytes: latest.Length);
+            }
+
+            if (status.ParseFailed)
+            {
+                return new BackupStatusSnapshot(
+                    Enabled: true,
+                    Healthy: false,
+                    Summary: $"读取备份状态文件失败: {status.ReadError}",
+                    LatestFileName: latest.Name,
+                    LatestModifiedAt: modifiedAt,
+                    LatestSizeBytes: latest.Length,
+                    RemoteUploaded: false);
+            }
+
+            if (status.Success == false)
+            {
+                var stageText = string.IsNullOrWhiteSpace(status.Stage) ? "unknown" : status.Stage;
+                var errText = string.IsNullOrWhiteSpace(status.StatusError) ? "未知错误" : status.StatusError;
+                return new BackupStatusSnapshot(
+                    Enabled: true,
+                    Healthy: false,
+                    Summary: $"最近一次备份失败（阶段 {stageText}）: {errText}",
+                    LatestFileName: latest.Name,
+                    LatestModifiedAt: modifiedAt,
+                    LatestSizeBytes: latest.Length,
+                    RemoteUploaded: status.R2Uploaded);
+            }
+
+            if (config.RequireRemoteUpload)
+            {
+                if (status.LastRunAt is not { } lastRunAt)
+                {
+                    return new BackupStatusSnapshot(
+                        Enabled: true,
+                        Healthy: false,
+                        Summary: "备份状态文件缺少 lastRunAt 字段",
+                        LatestFileName: latest.Name,
+                        LatestModifiedAt: modifiedAt,
+                        LatestSizeBytes: latest.Length,
+                        RemoteUploaded: false);
+                }
+
+                var statusAgeHours = (now - lastRunAt).TotalHours;
+                if (statusAgeHours > config.MaxAgeHours)
+                {
+                    return new BackupStatusSnapshot(
+                        Enabled: true,
+                        Healthy: false,
+                        Summary: $"备份状态已过期（距今 {statusAgeHours:F1}h > {config.MaxAgeHours}h）",
+                        LatestFileName: latest.Name,
+                        LatestModifiedAt: modifiedAt,
+                        LatestSizeBytes: latest.Length,
+                        RemoteUploaded: status.R2Uploaded);
+                }
+
+                if (status.R2Uploaded != true)
+                {
+                    var reason = !string.IsNullOrWhiteSpace(status.StatusError)
+                        ? status.StatusError
+                        : (!string.IsNullOrWhiteSpace(status.Stage) ? status.Stage : "未标记完成");
+                    return new BackupStatusSnapshot(
+                        Enabled: true,
+                        Healthy: false,
+                        Summary: $"本地备份存在但 R2 上传未成功: {reason}",
+                        LatestFileName: latest.Name,
+                        LatestModifiedAt: modifiedAt,
+                        LatestSizeBytes: latest.Length,
+                        RemoteUploaded: false);
+                }
+            }
+
+            var syncSuffix = status.R2Uploaded == true ? " · R2 已同步" : string.Empty;
             return new BackupStatusSnapshot(
                 Enabled: true,
                 Healthy: true,
-                Summary: $"正常（距今 {Math.Max(0, ageHours):F1}h）",
+                Summary: $"正常（距今 {Math.Max(0, ageHours):F1}h{syncSuffix}）",
                 LatestFileName: latest.Name,
                 LatestModifiedAt: modifiedAt,
-                LatestSizeBytes: latest.Length);
+                LatestSizeBytes: latest.Length,
+                RemoteUploaded: status.R2Uploaded);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -270,6 +374,66 @@ internal sealed partial class LocalArtifactProbe : ILocalArtifactProbe
             Result: props.GetValueOrDefault("Result", "unknown"),
             NRestarts: restarts);
     }
+
+    private static BackupStatusFileResult ReadBackupStatusFile(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return new BackupStatusFileResult(false, false, null, null, null, null, null, null);
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return new BackupStatusFileResult(true, true, "JSON 根节点不是对象", null, null, null, null, null);
+            }
+
+            DateTimeOffset? lastRunAt = null;
+            if (root.TryGetProperty("lastRunAt", out var lastRunEl)
+                && lastRunEl.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(lastRunEl.GetString(), out var parsedTime))
+            {
+                lastRunAt = parsedTime.ToUniversalTime();
+            }
+
+            bool? success = root.TryGetProperty("success", out var successEl)
+                && successEl.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? successEl.GetBoolean()
+                : null;
+
+            var stage = root.TryGetProperty("stage", out var stageEl) && stageEl.ValueKind == JsonValueKind.String
+                ? stageEl.GetString()
+                : null;
+
+            bool? r2Uploaded = root.TryGetProperty("r2Uploaded", out var r2El)
+                && r2El.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? r2El.GetBoolean()
+                : null;
+
+            var statusError = root.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String
+                ? errEl.GetString()
+                : null;
+
+            return new BackupStatusFileResult(true, false, null, lastRunAt, success, stage, r2Uploaded, statusError);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return new BackupStatusFileResult(true, true, ex.Message, null, null, null, null, null);
+        }
+    }
+
+    private sealed record BackupStatusFileResult(
+        bool Exists,
+        bool ParseFailed,
+        string? ReadError,
+        DateTimeOffset? LastRunAt,
+        bool? Success,
+        string? Stage,
+        bool? R2Uploaded,
+        string? StatusError);
 
     private static void TryKill(Process? process)
     {
