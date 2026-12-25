@@ -190,6 +190,40 @@ public sealed class HealthProtoJsonTests
     }
 
     [Fact]
+    public void PanelReportRequest_RoundTripsAllFieldsAndStatusAsString()
+    {
+        var request = new PanelReportRequest
+        {
+            RunId = "run-pg-1",
+            PanelId = "pgsql-primary",
+            Title = "🐘 PostgreSQL 性能与健康监控面板",
+            StatusLevel = PanelStatusLevel.Degraded,
+            Description = "连接数偏高",
+            Fields =
+            [
+                new PanelFieldSpec { Name = "TPS", Value = "120/s", Inline = true },
+                new PanelFieldSpec { Name = "Top SQL", Value = "SELECT 1", Inline = false },
+            ],
+            UpdatedAt = new DateTimeOffset(2026, 12, 25, 14, 0, 0, TimeSpan.Zero),
+        };
+
+        var json = JsonSerializer.Serialize(request, HealthProtoJson.Context.PanelReportRequest);
+        var result = JsonSerializer.Deserialize(json, HealthProtoJson.Context.PanelReportRequest);
+
+        Assert.NotNull(result);
+        Assert.Equal(request.RunId, result.RunId);
+        Assert.Equal(request.PanelId, result.PanelId);
+        Assert.Equal(request.Title, result.Title);
+        Assert.Equal(request.StatusLevel, result.StatusLevel);
+        Assert.Equal(request.Description, result.Description);
+        Assert.Equal(request.UpdatedAt, result.UpdatedAt);
+        Assert.Equal(request.Fields, result.Fields);
+        Assert.Contains("\"StatusLevel\":\"Degraded\"", json);
+        Assert.Contains("PostgreSQL 性能与健康监控面板", json);
+        Assert.Contains("连接数偏高", json);
+    }
+
+    [Fact]
     public void Deserialization_IsCaseInsensitive_AndIgnoresUnknownMembers()
     {
         const string json = """

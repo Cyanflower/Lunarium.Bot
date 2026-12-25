@@ -12,6 +12,7 @@ public sealed class HealthProtoRoutesTests
         HealthProtoRoutes.JobFinish,
         HealthProtoRoutes.Incident,
         HealthProtoRoutes.Shutdown,
+        HealthProtoRoutes.Panel,
     ];
 
     [Fact]
@@ -25,6 +26,7 @@ public sealed class HealthProtoRoutesTests
             HealthProtoRoutes.JobFinish,
             HealthProtoRoutes.Incident,
             HealthProtoRoutes.Shutdown,
+            HealthProtoRoutes.Panel,
         ];
 
         Assert.Equal(routes.Length, routes.Distinct(StringComparer.Ordinal).Count());
@@ -53,6 +55,12 @@ public sealed class HealthProtoRoutesTests
         Assert.Equal("/api/health/job/finish", HealthProtoRoutes.JobFinish);
         Assert.Equal("/api/health/incident", HealthProtoRoutes.Incident);
         Assert.Equal("/api/health/shutdown", HealthProtoRoutes.Shutdown);
+        Assert.Equal("/api/health/panel", HealthProtoRoutes.Panel);
+        Assert.Equal(2000, HealthProtoLimits.MaxPanelDescriptionLength);
+        Assert.Equal(12, HealthProtoLimits.MaxPanelFields);
+        Assert.Equal(128, HealthProtoLimits.MaxPanelFieldNameLength);
+        Assert.Equal(512, HealthProtoLimits.MaxPanelFieldValueLength);
+        Assert.Equal(8, HealthProtoLimits.MaxPanelsPerBot);
     }
 
     [Fact]

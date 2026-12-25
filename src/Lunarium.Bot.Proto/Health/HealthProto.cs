@@ -179,6 +179,39 @@ public sealed record BotShutdownRequest
     public DateTimeOffset SentAt { get; init; }
 }
 
+/// <summary>通用附属监控面板状态等级（JSON 序列化为字符串）。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<PanelStatusLevel>))]
+public enum PanelStatusLevel
+{
+    Ok = 0,
+    Degraded = 1,
+    Critical = 2,
+    Info = 3
+}
+
+/// <summary>通用附属监控面板的单个字段（对应 Embed Field）。</summary>
+public sealed record PanelFieldSpec
+{
+    public required string Name { get; init; }
+    public required string Value { get; init; }
+    public bool Inline { get; init; } = true;
+}
+
+/// <summary>通用附属监控面板快照上报请求（<see cref="HealthProtoRoutes.Panel"/>）。</summary>
+public sealed record PanelReportRequest
+{
+    public required string RunId { get; init; }
+
+    /// <summary>同一 Bot 内唯一的面板 ID（与 BotId 组合为 <c>BotId::PanelId</c>）。</summary>
+    public required string PanelId { get; init; }
+
+    public required string Title { get; init; }
+    public PanelStatusLevel StatusLevel { get; init; } = PanelStatusLevel.Ok;
+    public string? Description { get; init; }
+    public List<PanelFieldSpec>? Fields { get; init; }
+    public DateTimeOffset UpdatedAt { get; init; }
+}
+
 /// <summary>通用健康上报应答。</summary>
 public sealed record HealthAckResponse
 {

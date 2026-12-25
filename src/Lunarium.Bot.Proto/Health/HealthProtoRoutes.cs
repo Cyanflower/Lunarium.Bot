@@ -32,6 +32,9 @@ public static class HealthProtoRoutes
 
     /// <summary>优雅停机报备。</summary>
     public const string Shutdown = "/api/health/shutdown";
+
+    /// <summary>通用附属监控面板快照上报。</summary>
+    public const string Panel = "/api/health/panel";
 }
 
 /// <summary>
@@ -53,6 +56,21 @@ public static class HealthProtoLimits
 
     /// <summary>注册时随附的 <c>InitialJobs</c> 最大条数。</summary>
     public const int MaxInitialJobs = 64;
+
+    /// <summary>附属面板描述上限。</summary>
+    public const int MaxPanelDescriptionLength = 2000;
+
+    /// <summary>单个附属面板字段数量上限。</summary>
+    public const int MaxPanelFields = 12;
+
+    /// <summary>附属面板字段名上限。</summary>
+    public const int MaxPanelFieldNameLength = 128;
+
+    /// <summary>附属面板字段值上限。</summary>
+    public const int MaxPanelFieldValueLength = 512;
+
+    /// <summary>单个 Bot 允许注册的附属面板上限。</summary>
+    public const int MaxPanelsPerBot = 8;
 
     /// <summary>
     /// 按字符上限安全截断字符串；超限时保留末尾省略号 <c>…</c> 且总长度严格不超过 <paramref name="maxLength"/>。

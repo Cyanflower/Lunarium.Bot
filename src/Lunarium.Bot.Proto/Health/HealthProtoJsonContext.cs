@@ -24,6 +24,10 @@ namespace Lunarium.Bot.Proto.Health;
 [JsonSerializable(typeof(JobFinishRequest))]
 [JsonSerializable(typeof(IncidentReportRequest))]
 [JsonSerializable(typeof(BotShutdownRequest))]
+[JsonSerializable(typeof(PanelStatusLevel))]
+[JsonSerializable(typeof(PanelFieldSpec))]
+[JsonSerializable(typeof(List<PanelFieldSpec>))]
+[JsonSerializable(typeof(PanelReportRequest))]
 [JsonSerializable(typeof(HealthAckResponse))]
 public partial class HealthProtoJsonContext : JsonSerializerContext
 {
