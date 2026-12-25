@@ -40,12 +40,13 @@ public sealed class MonitorRegistryDocument
     public List<BotRegistryEntry> Bots { get; set; } = [];
 }
 
-/// <summary>单个服务器的宿主机展示板消息绑定。</summary>
+/// <summary>单个服务器的展示板消息绑定（宿主机面板 + 分页 Bot 汇总消息）。</summary>
 public sealed class GuildDashboardBinding
 {
     public ulong GuildId { get; set; }
     public ulong ChannelId { get; set; }
     public ulong SystemMessageId { get; set; }
+    public List<ulong> BotListMessageIds { get; set; } = [];
 }
 
 /// <summary>单个已发现 Bot 的持久化元数据。</summary>

@@ -124,7 +124,6 @@ public sealed class MonitorCommands : InteractionModuleBase<SocketInteractionCon
             return;
         }
 
-        await _dashboard.RemoveBotCardsAsync(snapshot.CardMessages, CancellationToken.None);
         await _dashboard.RefreshAllAsync(CancellationToken.None);
 
         _auditLogger.Info(
@@ -135,7 +134,7 @@ public sealed class MonitorCommands : InteractionModuleBase<SocketInteractionCon
             force);
 
         await FollowupAsync(
-            components: MessagePrefab.OperateSuccess($"已移除 Bot `{snapshot.BotId}` 并尝试清理其展示板卡片。"),
+            components: MessagePrefab.OperateSuccess($"已移除 Bot `{snapshot.BotId}` 并刷新展示板汇总页。"),
             allowedMentions: AllowedMentions.None,
             ephemeral: true);
     }

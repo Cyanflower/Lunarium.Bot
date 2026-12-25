@@ -32,22 +32,41 @@ internal interface IDashboardDiscordGateway
     Task DeleteMessageAsync(ulong channelId, ulong messageId, CancellationToken cancellationToken);
 }
 
-internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway
+internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsyncDisposable
 {
     private readonly ILogger _logger;
     private readonly DiscordSocketClient _client;
     private readonly RateLimitedExecutor _executor;
+    private readonly RateLimitedExecutor _patchExecutor;
+    private readonly bool _ownsPatchExecutor;
     private readonly AsyncRetryPolicy _retryPolicy;
     private readonly ConcurrentDictionary<ulong, IMessageChannel> _channelCache = new();
 
     public DiscordDashboardGateway(
         ILogger logger,
         DiscordSocketClient client,
-        RateLimitedExecutor executor)
+        RateLimitedExecutor executor,
+        RateLimitedExecutor? patchExecutor = null)
     {
         _logger = logger.ForContext("DashboardGateway");
         _client = client;
         _executor = executor;
+        if (patchExecutor is not null)
+        {
+            _patchExecutor = patchExecutor;
+            _ownsPatchExecutor = false;
+        }
+        else
+        {
+            // Discord 同频道 PATCH 共享 5 次 / 5s 桶；专用 0.8 QPS（间隔 1.25s）串行编辑，避免撞桶也避免阻塞告警发送。
+            _patchExecutor = RateLimitedExecutor.CreateSmoothPerRequest(
+                concurrency: 1,
+                qps: 0.8,
+                channelSize: 256,
+                onError: ex => _logger.Error(ex, "HealthMonitor 展示板 PATCH 限速器异常"));
+            _ownsPatchExecutor = true;
+        }
+
         _retryPolicy = DiscordRetryPolicy.HttpRetryPolicyConfig(logger);
     }
 
@@ -98,7 +117,7 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway
             }
 
             await _retryPolicy.ExecuteAsync(
-                token => _executor.WriteAndWaitAsync(
+                token => _patchExecutor.WriteAndWaitAsync(
                     async _ => await channel.ModifyMessageAsync(messageId, props =>
                     {
                         props.Embed = embed;
@@ -164,7 +183,7 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway
             }
 
             await _retryPolicy.ExecuteAsync(
-                token => _executor.WriteAndWaitAsync(
+                token => _patchExecutor.WriteAndWaitAsync(
                     async _ => await channel.ModifyMessageAsync(messageId, props =>
                     {
                         props.Components = components;
@@ -233,17 +252,25 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway
         return null;
     }
 
+    public async ValueTask DisposeAsync()
+    {
+        if (_ownsPatchExecutor)
+        {
+            await _patchExecutor.DisposeAsync();
+        }
+    }
+
     private static bool IsNotFound(HttpException ex) =>
         ex.HttpCode == HttpStatusCode.NotFound || ex.DiscordCode == DiscordErrorCode.UnknownMessage;
 }
 
 /// <summary>
 /// 展示板渲染与同步控制器：
-/// 支持脏标记防抖合并（4s）、兜底周期刷新、原地编辑与 404 消息丢失自动重建落盘。
+/// 支持脏标记防抖合并（5s）、兜底周期刷新、多 Container 分页汇总（每页最多 6 Bot）、原地编辑、404 重建与旧单卡自动清理。
 /// </summary>
 public sealed class DashboardRenderer : IAsyncDisposable
 {
-    public static readonly TimeSpan DirtyDebounceInterval = TimeSpan.FromSeconds(4);
+    public static readonly TimeSpan DirtyDebounceInterval = TimeSpan.FromSeconds(5);
 
     private readonly ILogger _logger;
     private readonly ConfigLoader<HealthMonitorConfig> _configLoader;
@@ -363,11 +390,11 @@ public sealed class DashboardRenderer : IAsyncDisposable
         _logger.Info("展示板渲染器已停止");
     }
 
-    /// <summary>立即全量刷新所有已配置服务器的宿主机面板与全部 Bot 卡片。</summary>
+    /// <summary>立即全量刷新所有已配置服务器的宿主机面板与全部 Bot 汇总页。</summary>
     public async Task RefreshAllAsync(CancellationToken cancellationToken = default)
     {
         _dirtyQueue.Drain();
-        await RefreshCoreAsync(refreshSystem: true, targetBotIds: null, cancellationToken);
+        await RefreshCoreAsync(refreshSystem: true, refreshBots: true, cancellationToken);
     }
 
     /// <summary>消费当前脏标记并按需局部刷新。</summary>
@@ -379,23 +406,7 @@ public sealed class DashboardRenderer : IAsyncDisposable
             return;
         }
 
-        await RefreshCoreAsync(systemDirty, dirtyBotIds, cancellationToken);
-    }
-
-    /// <summary>清理已移除 Bot 在各服务器展示板频道留下的卡片消息。</summary>
-    public async Task RemoveBotCardsAsync(
-        IReadOnlyList<BotCardBinding> bindings,
-        CancellationToken cancellationToken = default)
-    {
-        foreach (var binding in bindings)
-        {
-            if (binding.ChannelId == 0 || binding.MessageId == 0)
-            {
-                continue;
-            }
-
-            await _gateway.DeleteMessageAsync(binding.ChannelId, binding.MessageId, cancellationToken);
-        }
+        await RefreshCoreAsync(systemDirty, refreshBots: dirtyBotIds.Count > 0, cancellationToken);
     }
 
     public async ValueTask DisposeAsync()
@@ -464,12 +475,18 @@ public sealed class DashboardRenderer : IAsyncDisposable
 
     private async Task RefreshCoreAsync(
         bool refreshSystem,
-        IReadOnlyList<string>? targetBotIds,
+        bool refreshBots,
         CancellationToken cancellationToken)
     {
         await _refreshLock.WaitAsync(cancellationToken);
         try
         {
+            if (refreshSystem && refreshBots)
+            {
+                // 避免全量周期刷新刚拿锁时，又与同时入队的脏标记产生背靠背重复刷新。
+                _dirtyQueue.Drain();
+            }
+
             var guildConfigs = _configLoader.Value.GuildConfigs;
             if (guildConfigs.Count == 0)
             {
@@ -488,15 +505,10 @@ public sealed class DashboardRenderer : IAsyncDisposable
                 systemPayload = DashboardMessageBuilder.BuildSystemDashboard(metrics, allBots, now);
             }
 
-            IReadOnlyList<BotRuntimeSnapshot> botsToRender;
-            if (targetBotIds is null)
+            IReadOnlyList<MessageComponent>? botPages = null;
+            if (refreshBots)
             {
-                botsToRender = allBots;
-            }
-            else
-            {
-                var filter = new HashSet<string>(targetBotIds, StringComparer.Ordinal);
-                botsToRender = allBots.Where(b => filter.Contains(b.BotId)).ToList();
+                botPages = DashboardMessageBuilder.BuildBotSummaryPages(allBots, now);
             }
 
             foreach (var (guildId, guildConfig) in guildConfigs)
@@ -507,20 +519,20 @@ public sealed class DashboardRenderer : IAsyncDisposable
                 }
 
                 var channelId = guildConfig.DashboardChannelId;
+                systemBindings.TryGetValue(guildId, out var existingBinding);
 
                 if (systemPayload is { } sys)
                 {
-                    systemBindings.TryGetValue(guildId, out var existingSystem);
-                    await UpsertSystemMessageAsync(guildId, channelId, existingSystem, sys.Embed, sys.RefreshComponent, cancellationToken);
+                    await UpsertSystemMessageAsync(guildId, channelId, existingBinding, sys.Embed, sys.RefreshComponent, cancellationToken);
                 }
 
-                foreach (var bot in botsToRender)
+                if (botPages is not null)
                 {
-                    var cardComponent = DashboardMessageBuilder.BuildBotCard(bot, now);
-                    var existingCard = bot.CardMessages.FirstOrDefault(c => c.GuildId == guildId);
-                    await UpsertBotCardAsync(bot.BotId, guildId, channelId, existingCard, cardComponent, cancellationToken);
+                    await UpsertBotPagesAsync(guildId, channelId, existingBinding, botPages, cancellationToken);
                 }
             }
+
+            await CleanupLegacyBotCardsAsync(allBots, cancellationToken);
         }
         finally
         {
@@ -555,30 +567,102 @@ public sealed class DashboardRenderer : IAsyncDisposable
         }
     }
 
-    private async Task UpsertBotCardAsync(
-        string botId,
+    private async Task UpsertBotPagesAsync(
         ulong guildId,
         ulong channelId,
-        BotCardBinding? existing,
-        MessageComponent components,
+        GuildDashboardBinding? existing,
+        IReadOnlyList<MessageComponent> pages,
         CancellationToken cancellationToken)
     {
-        if (existing is not null && existing.ChannelId == channelId && existing.MessageId != 0)
+        List<ulong> existingIds;
+        var channelChanged = existing is not null && existing.ChannelId != 0 && existing.ChannelId != channelId;
+        if (channelChanged)
         {
-            var outcome = await _gateway.EditComponentsAsync(channelId, existing.MessageId, components, cancellationToken);
-            if (outcome != DashboardEditOutcome.NotFound)
+            foreach (var oldId in existing!.BotListMessageIds)
             {
-                return;
+                if (oldId != 0)
+                {
+                    await _gateway.DeleteMessageAsync(existing.ChannelId, oldId, cancellationToken);
+                }
             }
 
-            _logger.Warning("Bot 卡片消息丢失（404），正在重建: BotId={BotId}, GuildId={GuildId}, ChannelId={ChannelId}, OldMessageId={MessageId}",
-                botId, guildId, channelId, existing.MessageId);
+            existingIds = [];
+        }
+        else
+        {
+            existingIds = existing?.BotListMessageIds is { Count: > 0 } ids
+                ? [.. ids]
+                : [];
         }
 
-        var sentId = await _gateway.SendComponentsAsync(channelId, components, cancellationToken);
-        if (sentId is > 0)
+        var updatedIds = new List<ulong>(pages.Count);
+
+        for (var i = 0; i < pages.Count; i++)
         {
-            await _registry.SetBotCardMessageIdAsync(botId, guildId, channelId, sentId.Value);
+            var pageComponent = pages[i];
+            var existingId = i < existingIds.Count ? existingIds[i] : 0UL;
+
+            if (existingId != 0)
+            {
+                var outcome = await _gateway.EditComponentsAsync(channelId, existingId, pageComponent, cancellationToken);
+                if (outcome != DashboardEditOutcome.NotFound)
+                {
+                    // Failed 时保留原 ID，避免网络抖动造成重复消息。
+                    updatedIds.Add(existingId);
+                    continue;
+                }
+
+                _logger.Warning(
+                    "Bot 汇总页消息丢失（404），正在重建: GuildId={GuildId}, ChannelId={ChannelId}, Page={Page}, OldMessageId={MessageId}",
+                    guildId, channelId, i + 1, existingId);
+            }
+
+            var sentId = await _gateway.SendComponentsAsync(channelId, pageComponent, cancellationToken);
+            if (sentId is > 0)
+            {
+                updatedIds.Add(sentId.Value);
+            }
         }
+
+        if (existingIds.Count > pages.Count)
+        {
+            for (var i = pages.Count; i < existingIds.Count; i++)
+            {
+                if (existingIds[i] != 0)
+                {
+                    await _gateway.DeleteMessageAsync(channelId, existingIds[i], cancellationToken);
+                }
+            }
+        }
+
+        var bindingChanged = channelChanged || !existingIds.SequenceEqual(updatedIds);
+        if (bindingChanged)
+        {
+            await _registry.SetBotListMessageIdsAsync(guildId, channelId, updatedIds);
+        }
+    }
+
+    private async Task CleanupLegacyBotCardsAsync(
+        IReadOnlyList<BotRuntimeSnapshot> allBots,
+        CancellationToken cancellationToken)
+    {
+        var legacyBindings = allBots
+            .SelectMany(b => b.CardMessages)
+            .Where(c => c.ChannelId != 0 && c.MessageId != 0)
+            .DistinctBy(c => (c.ChannelId, c.MessageId))
+            .ToList();
+
+        if (legacyBindings.Count == 0)
+        {
+            return;
+        }
+
+        _logger.Info("检测到 {Count} 条旧版独立 Bot 卡片绑定，正在自动清理...", legacyBindings.Count);
+        foreach (var binding in legacyBindings)
+        {
+            await _gateway.DeleteMessageAsync(binding.ChannelId, binding.MessageId, cancellationToken);
+        }
+
+        await _registry.ClearLegacyBotCardBindingsAsync();
     }
 }

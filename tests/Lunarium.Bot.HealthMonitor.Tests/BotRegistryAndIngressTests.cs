@@ -158,8 +158,9 @@ public sealed class BotRegistryAndIngressTests
             var registry1 = new BotRegistryService(TestLoggers.Create(), store1, options, liveness, alerts, dashboard, time);
             var regA = await registry1.HandleRegisterAsync(CreateRegister(botId: "BotA", binName: "BotA", startupId: "sa", pid: 101));
             await registry1.HandleRegisterAsync(CreateRegister(botId: "BotB", binName: "BotB", startupId: "sb", pid: 102));
-            await registry1.SetBotCardMessageIdAsync("BotA", 999UL, 888UL, 777UL);
+            await registry1.SetBotListMessageIdsAsync(999UL, 888UL, [777UL, 778UL]);
             await registry1.SetSystemMessageIdAsync(999UL, 888UL, 666UL);
+            await registry1.SetBotListMessageIdsAsync(999UL, 888UL, [777UL, 778UL, 779UL]);
             oldRunId = regA.AllocRunId;
             await registry1.FlushAsync();
         }
@@ -186,15 +187,14 @@ public sealed class BotRegistryAndIngressTests
         Assert.False(hbAck.Accepted);
         Assert.True(hbAck.NeedReRegister);
 
-        // BotA 用相同 StartupId 重注册：保留卡片绑定、不计重启、不发告警
+        // BotA 用相同 StartupId 重注册：不计重启、不发告警，且展示板系统消息与分页 Bot 汇总 ID 互不覆盖完整恢复
         var reRegA = await registry2.HandleRegisterAsync(CreateRegister(botId: "BotA", binName: "BotA", startupId: "sa", pid: 101));
         Assert.True(reRegA.Success);
         Assert.True(registry2.TryGetSnapshot("BotA", out var snapA));
         Assert.Equal(0, snapA.RestartCount);
-        Assert.Single(snapA.CardMessages);
-        Assert.Equal(777UL, snapA.CardMessages[0].MessageId);
         var sysBinding = Assert.Single(registry2.GetGuildDashboardBindings());
         Assert.Equal(666UL, sysBinding.SystemMessageId);
+        Assert.Equal([777UL, 778UL, 779UL], sysBinding.BotListMessageIds);
 
         // 宽限期内 BotB 尚未告警（保持 BotA 正常上报心跳）
         time.Advance(TimeSpan.FromSeconds(30));

@@ -3,7 +3,6 @@ using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.HealthMonitor.Dashboard;
 using Lunarium.Bot.HealthMonitor.HostMetrics;
 using Lunarium.Bot.HealthMonitor.Model;
-using Lunarium.Bot.HealthMonitor.Probing;
 using Lunarium.Bot.HealthMonitor.Registry;
 using Lunarium.Bot.HealthMonitor.Tests.TestSupport;
 using Lunarium.Bot.Proto.Health;
@@ -267,39 +266,105 @@ public sealed class DashboardAndSparklineTests
         var refreshBtn = Assert.Single(refreshRow.Components.OfType<ButtonComponent>());
         Assert.Equal(DashboardCustomIds.RefreshAll, refreshBtn.CustomId);
 
-        // Online 卡片：绿色 Accent，移除按钮禁用
-        var onlineCard = DashboardMessageBuilder.BuildBotCard(onlineBot, now);
-        var onlineContainer = Assert.Single(onlineCard.Components.OfType<ContainerComponent>());
-        Assert.Equal(Color.DarkGreen, onlineContainer.AccentColor);
-        var onlineHeader = onlineContainer.Components.OfType<TextDisplayComponent>().First().Content.Replace("\r\n", "\n");
-        Assert.Contains("Unit: `lunariumbot-ticket.service` | 版本: `abc1234`\n", onlineHeader);
-        Assert.Contains("PID: `4242` | 重启: `1`\n", onlineHeader);
-        Assert.Contains("运行时长: `2h 0m` | 最后心跳: <t:", onlineHeader);
-        var onlineButtons = onlineContainer.Components.OfType<ActionRowComponent>().SelectMany(r => r.Components.OfType<ButtonComponent>()).ToList();
-        Assert.True(onlineButtons.Single(b => b.CustomId == DashboardCustomIds.RemovePrefix + "BotOnline").IsDisabled);
+        // 0 Bot 占位页：1 页 1 Container，无分隔线与按钮
+        var emptyPages = DashboardMessageBuilder.BuildBotSummaryPages([], now);
+        var emptyPage = Assert.Single(emptyPages);
+        var emptyContainer = Assert.Single(emptyPage.Components.OfType<ContainerComponent>());
+        Assert.Equal(Color.Blue, emptyContainer.AccentColor);
+        Assert.Empty(emptyContainer.Components.OfType<SeparatorComponent>());
+        Assert.Empty(emptyContainer.Components.OfType<ActionRowComponent>());
 
-        // Offline 卡片：红色 Accent，移除按钮启用，包含 P0 标记
-        var offlineCard = DashboardMessageBuilder.BuildBotCard(offlineBot, now);
-        var offlineContainer = Assert.Single(offlineCard.Components.OfType<ContainerComponent>());
-        Assert.Equal(Color.Red, offlineContainer.AccentColor);
-        var offlineButtons = offlineContainer.Components.OfType<ActionRowComponent>().SelectMany(r => r.Components.OfType<ButtonComponent>()).ToList();
-        Assert.False(offlineButtons.Single(b => b.CustomId == DashboardCustomIds.RemovePrefix + "BotOffline").IsDisabled);
-        Assert.Contains(offlineContainer.Components.OfType<TextDisplayComponent>(), t => t.Content.Contains("[P0]"));
+        // 2 Bot（传入逆序验证固定 BotId 字母序）：单页双 Container，独立 AccentColor，无分隔线与按钮
+        var pages = DashboardMessageBuilder.BuildBotSummaryPages([offlineBot, onlineBot], now);
+        var singlePage = Assert.Single(pages);
+        var containers = singlePage.Components.OfType<ContainerComponent>().ToList();
+        Assert.Equal(2, containers.Count);
+        Assert.All(containers, c =>
+        {
+            Assert.Empty(c.Components.OfType<SeparatorComponent>());
+            Assert.Empty(c.Components.OfType<ActionRowComponent>());
+            Assert.Single(c.Components.OfType<TextDisplayComponent>());
+        });
 
-        // 超长 BotId 不会抛异常且禁用按钮
-        var longBot = CreateBotSnapshot(new string('b', 110), BotHealthStatus.Offline);
-        var longCard = DashboardMessageBuilder.BuildBotCard(longBot, now);
-        var longContainer = Assert.Single(longCard.Components.OfType<ContainerComponent>());
-        var longButtons = longContainer.Components.OfType<ActionRowComponent>().SelectMany(r => r.Components.OfType<ButtonComponent>()).ToList();
-        Assert.All(longButtons, b => Assert.True(b.IsDisabled));
+        var firstText = containers[0].Components.OfType<TextDisplayComponent>().Single().Content.Replace("\r\n", "\n");
+        Assert.Equal(Color.Red, containers[0].AccentColor);
+        Assert.Contains("BotOffline", firstText);
+        Assert.Contains("Unit: `lunariumbot-ticket.service` | 版本: `abc1234`\n", firstText);
+        Assert.Contains("PID: `4242` | 重启: `1`\n", firstText);
+        Assert.Contains("运行时长: `2h 0m` | 最后心跳: <t:", firstText);
+        Assert.Contains("[P0]", firstText);
+
+        var secondText = containers[1].Components.OfType<TextDisplayComponent>().Single().Content.Replace("\r\n", "\n");
+        Assert.Equal(Color.DarkGreen, containers[1].AccentColor);
+        Assert.Contains("BotOnline", secondText);
+
+        // 分页规则：7 Bot -> 2 页（6 + 1），13 Bot -> 3 页（6 + 6 + 1）
+        var sevenBots = Enumerable.Range(1, 7).Select(i => CreateBotSnapshot($"Bot{i:D2}", BotHealthStatus.Online)).ToList();
+        var twoPages = DashboardMessageBuilder.BuildBotSummaryPages(sevenBots, now);
+        Assert.Equal(2, twoPages.Count);
+        Assert.Equal(6, twoPages[0].Components.OfType<ContainerComponent>().Count());
+        Assert.Single(twoPages[1].Components.OfType<ContainerComponent>());
+
+        var thirteenBots = Enumerable.Range(1, 13).Select(i => CreateBotSnapshot($"Bot{i:D2}", BotHealthStatus.Online)).ToList();
+        var threePages = DashboardMessageBuilder.BuildBotSummaryPages(thirteenBots, now);
+        Assert.Equal(3, threePages.Count);
+        Assert.Equal(6, threePages[0].Components.OfType<ContainerComponent>().Count());
+        Assert.Equal(6, threePages[1].Components.OfType<ContainerComponent>().Count());
+        Assert.Single(threePages[2].Components.OfType<ContainerComponent>());
+
+        // 极限超长内容：6 个 Bot 每页所有 TextDisplay 总字符数严格 ≤ 3800
+        var heavyJobs = Enumerable.Range(1, 10)
+            .Select(i => new JobStateSnapshot(
+                $"job-{i}",
+                new string('名', 60) + i,
+                false, null, null, null,
+                now.AddMinutes(-1), 100, true, false,
+                new string('摘', 60), null, now.AddMinutes(5), false, false))
+            .ToList();
+        var heavyIncidents = Enumerable.Range(1, 6)
+            .Select(i => new ActiveIncidentSnapshot(
+                $"k-{i}", "Storage", IncidentSeverity.Critical, new string('故', 80), "detail", now, now, 3, 1))
+            .ToList();
+        var heavyBots = Enumerable.Range(1, 6)
+            .Select(i => CreateBotSnapshot($"HeavyBot{i}", i == 1 ? BotHealthStatus.Offline : BotHealthStatus.Online, heavyIncidents) with
+            {
+                Jobs = heavyJobs,
+                DuplicateConflictWarning = new string('警', 240),
+            })
+            .ToList();
+        var heavyPage = Assert.Single(DashboardMessageBuilder.BuildBotSummaryPages(heavyBots, now));
+        var heavyTotalLen = heavyPage.Components
+            .OfType<ContainerComponent>()
+            .SelectMany(c => c.Components.OfType<TextDisplayComponent>())
+            .Sum(t => t.Content.Length);
+        Assert.True(heavyTotalLen <= 3800, $"预期总字符数 <= 3800，实际为 {heavyTotalLen}");
     }
 
     [Fact]
-    public async Task DashboardRenderer_SendsEditsRebuildsOn404_AndRemovesCards()
+    public async Task DashboardRenderer_PaginatesEditsRebuildsOn404_PrunesOverflow_AndCleansLegacyCards()
     {
         using var dir = new TempDirectory();
         var configLoader = CreateConfigLoader(dir, guildId: 100UL, dashId: 200UL, alertId: 300UL);
         await using var store = TestRegistryFactory.CreateStore(dir, "DashRegistry");
+        // 预先写入一条旧版独立 Bot 卡片绑定，验证首次刷新自动删除并清理持久化
+        store.Set(new MonitorRegistryDocument
+        {
+            Bots =
+            [
+                new BotRegistryEntry
+                {
+                    BotId = "Bot01",
+                    BinName = "Bot01",
+                    Version = "v1",
+                    StartupId = "s-1",
+                    LastPid = 101,
+                    LastKnownStatus = BotHealthStatus.Online,
+                    CardMessages = [new BotCardBinding { GuildId = 100UL, ChannelId = 200UL, MessageId = 9999UL }],
+                },
+            ],
+        });
+        await store.FlushAsync();
+
         var dirtyQueue = new DashboardDirtyQueue();
         var registry = new BotRegistryService(
             TestLoggers.Create(),
@@ -311,15 +376,18 @@ public sealed class DashboardAndSparklineTests
         var metrics = new HostMetricsService(TestLoggers.Create(), new StaticSampler(), dirtyQueue, configLoader.Value.MonitorOptions);
         metrics.SampleOnce();
 
-        await registry.HandleRegisterAsync(new BotRegisterRequest
+        for (var i = 2; i <= 6; i++)
         {
-            BotId = "BotA",
-            BinName = "BotA",
-            Version = "v1",
-            StartupId = "s-1",
-            Pid = 123,
-            StartedAt = DateTimeOffset.UtcNow,
-        });
+            await registry.HandleRegisterAsync(new BotRegisterRequest
+            {
+                BotId = $"Bot{i:D2}",
+                BinName = $"Bot{i:D2}",
+                Version = "v1",
+                StartupId = $"s-{i}",
+                Pid = 100 + i,
+                StartedAt = DateTimeOffset.UtcNow,
+            });
+        }
 
         var gateway = new FakeDashboardGateway();
         await using var renderer = new DashboardRenderer(
@@ -330,13 +398,15 @@ public sealed class DashboardAndSparklineTests
             dirtyQueue,
             gateway);
 
-        // 1. 首次刷新：发送系统面板 + BotA 卡片并落盘 ID
+        // 1. 首次刷新（6 Bot）：发送 1 系统 + 1 汇总页，同时自动删除遗留旧单卡 9999
         await renderer.RefreshAllAsync();
         Assert.Single(gateway.SentEmbeds);
         Assert.Single(gateway.SentComponents);
+        Assert.Contains((200UL, 9999UL), gateway.DeletedMessages);
         var sysBinding = Assert.Single(registry.GetGuildDashboardBindings());
-        Assert.True(registry.TryGetSnapshot("BotA", out var snap1));
-        var cardBinding = Assert.Single(snap1.CardMessages);
+        var page1Id = Assert.Single(sysBinding.BotListMessageIds);
+        Assert.True(registry.TryGetSnapshot("Bot01", out var bot1Snap));
+        Assert.Empty(bot1Snap.CardMessages);
 
         // 2. 二次刷新：原地编辑，不新增消息
         await renderer.RefreshAllAsync();
@@ -345,75 +415,39 @@ public sealed class DashboardAndSparklineTests
         Assert.Single(gateway.EditedEmbeds);
         Assert.Single(gateway.EditedComponents);
 
-        // 3. 模拟消息被手动删除（404）：自动重建并更新持久化 ID
+        // 3. 扩容至 7 Bot：编辑第 1 页并新增第 2 页
+        await registry.HandleRegisterAsync(new BotRegisterRequest
+        {
+            BotId = "Bot07",
+            BinName = "Bot07",
+            Version = "v1",
+            StartupId = "s-7",
+            Pid = 107,
+            StartedAt = DateTimeOffset.UtcNow,
+        });
+        await renderer.RefreshAllAsync();
+        Assert.Equal(2, gateway.SentComponents.Count);
+        var expandedBinding = Assert.Single(registry.GetGuildDashboardBindings());
+        Assert.Equal(2, expandedBinding.BotListMessageIds.Count);
+        Assert.Equal(page1Id, expandedBinding.BotListMessageIds[0]);
+        var page2Id = expandedBinding.BotListMessageIds[1];
+
+        // 4. 缩容回 6 Bot：编辑第 1 页并自动删除多余第 2 页
+        Assert.True(await registry.RemoveBotAsync("Bot07"));
+        gateway.DeletedMessages.Clear();
+        await renderer.RefreshAllAsync();
+        var shrunkBinding = Assert.Single(registry.GetGuildDashboardBindings());
+        Assert.Equal([page1Id], shrunkBinding.BotListMessageIds);
+        Assert.Equal((200UL, page2Id), Assert.Single(gateway.DeletedMessages));
+
+        // 5. 模拟系统面板与第 1 页丢失（404）：自动重建并更新持久化 ID
         gateway.MissingMessageIds.Add(sysBinding.SystemMessageId);
-        gateway.MissingMessageIds.Add(cardBinding.MessageId);
+        gateway.MissingMessageIds.Add(page1Id);
         await renderer.RefreshAllAsync();
         Assert.Equal(2, gateway.SentEmbeds.Count);
-        Assert.Equal(2, gateway.SentComponents.Count);
-        var updatedSysBinding = Assert.Single(registry.GetGuildDashboardBindings());
-        Assert.NotEqual(sysBinding.SystemMessageId, updatedSysBinding.SystemMessageId);
-        Assert.True(registry.TryGetSnapshot("BotA", out var snap2));
-        var updatedCardBinding = Assert.Single(snap2.CardMessages);
-        Assert.NotEqual(cardBinding.MessageId, updatedCardBinding.MessageId);
-
-        // 4. 清理 Bot 卡片
-        await renderer.RemoveBotCardsAsync(snap2.CardMessages);
-        var deleted = Assert.Single(gateway.DeletedMessages);
-        Assert.Equal((200UL, updatedCardBinding.MessageId), deleted);
-    }
-
-    [Fact]
-    public void BuildDiagnosticDetailCard_ReflectsOnlineDegradedAndOfflineStatesAccurately()
-    {
-        var unitStatus = new SystemdUnitStatus(
-            UnitName: "lunariumbot-archive.service",
-            ActiveState: "active",
-            SubState: "running",
-            Result: "success",
-            ExecMainPid: 4242,
-            ExecMainStatus: 0,
-            ExecMainCode: 0,
-            NRestarts: 0,
-            ActiveEnterTimestamp: null,
-            MemoryCurrentBytes: 174_247_936);
-
-        var detail = new BotDiagnosticDetail(
-            IsSystemdManaged: true,
-            UnitName: unitStatus.UnitName,
-            UnitStatus: unitStatus,
-            Diagnosis: SystemdProbe.DiagnoseUnit(unitStatus, recentLogs: null),
-            RecentLogs: null);
-
-        // Online + active/running -> 绿色运行正常，不误报心跳中断/假死
-        var onlineCard = DashboardMessageBuilder.BuildDiagnosticDetailCard(
-            CreateBotSnapshot(status: BotHealthStatus.Online),
-            detail);
-        var onlineContainer = Assert.Single(onlineCard.Components.OfType<ContainerComponent>());
-        Assert.Equal(Color.DarkGreen, onlineContainer.AccentColor);
-        var onlineText = string.Join('\n', onlineContainer.Components.OfType<TextDisplayComponent>().Select(t => t.Content));
-        Assert.Contains("运行正常", onlineText);
-        Assert.DoesNotContain("心跳中断", onlineText);
-        Assert.DoesNotContain("假死", onlineText);
-
-        // Degraded + active/running -> 金色降级态，不误报心跳中断/假死
-        var degradedCard = DashboardMessageBuilder.BuildDiagnosticDetailCard(
-            CreateBotSnapshot(status: BotHealthStatus.Degraded),
-            detail);
-        var degradedContainer = Assert.Single(degradedCard.Components.OfType<ContainerComponent>());
-        Assert.Equal(Color.Gold, degradedContainer.AccentColor);
-        var degradedText = string.Join('\n', degradedContainer.Components.OfType<TextDisplayComponent>().Select(t => t.Content));
-        Assert.Contains("降级态", degradedText);
-        Assert.DoesNotContain("心跳中断", degradedText);
-        Assert.DoesNotContain("假死", degradedText);
-
-        // Offline + active/running -> 仍保持红色假死根因诊断
-        var offlineCard = DashboardMessageBuilder.BuildDiagnosticDetailCard(
-            CreateBotSnapshot(status: BotHealthStatus.Offline),
-            detail);
-        var offlineContainer = Assert.Single(offlineCard.Components.OfType<ContainerComponent>());
-        Assert.Equal(Color.Red, offlineContainer.AccentColor);
-        var offlineText = string.Join('\n', offlineContainer.Components.OfType<TextDisplayComponent>().Select(t => t.Content));
-        Assert.Contains("进程存活但心跳中断，疑似假死或死锁", offlineText);
+        Assert.Equal(3, gateway.SentComponents.Count);
+        var rebuiltBinding = Assert.Single(registry.GetGuildDashboardBindings());
+        Assert.NotEqual(sysBinding.SystemMessageId, rebuiltBinding.SystemMessageId);
+        Assert.NotEqual(page1Id, Assert.Single(rebuiltBinding.BotListMessageIds));
     }
 }

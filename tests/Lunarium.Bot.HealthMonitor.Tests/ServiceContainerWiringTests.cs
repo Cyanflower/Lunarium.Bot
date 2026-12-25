@@ -1,3 +1,4 @@
+using Discord.Interactions;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Configuration;
 using Lunarium.Bot.HealthMonitor.Alerting;
@@ -46,6 +47,7 @@ public sealed class ServiceContainerWiringTests
         var services = new ServiceCollection()
             .AddSingleton(new ConfigLoader<HealthMonitorConfig>(logger, configPath))
             .AddDiscordSocketClient()
+            .AddInteractionService()
             .AddSingleton(new DocumentStore<MonitorRegistryDocument>(
                 documentName: $"WiringRegistry-{Guid.NewGuid():N}",
                 typeInfo: HealthMonitorJson.Context.MonitorRegistryDocument,
@@ -68,5 +70,9 @@ public sealed class ServiceContainerWiringTests
         Assert.NotNull(provider.GetRequiredService<HealthEvaluator>());
         Assert.NotNull(provider.GetRequiredService<DashboardRenderer>());
         Assert.NotNull(provider.GetRequiredService<HealthIngressServer>());
+
+        var interactions = provider.GetRequiredService<InteractionService>();
+        var modules = await interactions.AddModulesAsync(typeof(HealthMonitorBotService).Assembly, provider);
+        Assert.Equal(2, modules.Count());
     }
 }

@@ -1085,11 +1085,17 @@ public sealed class BotRegistryService
     {
         lock (_lock)
         {
+            var existingBotIds = _guildDashboards.TryGetValue(guildId, out var existing)
+                && existing.ChannelId == channelId
+                ? [.. existing.BotListMessageIds]
+                : new List<ulong>();
+
             _guildDashboards[guildId] = new GuildDashboardBinding
             {
                 GuildId = guildId,
                 ChannelId = channelId,
                 SystemMessageId = messageId,
+                BotListMessageIds = existingBotIds,
             };
             PersistSnapshotLocked();
         }
@@ -1097,35 +1103,62 @@ public sealed class BotRegistryService
         await FlushSafeAsync();
     }
 
-    public async Task SetBotCardMessageIdAsync(string botId, ulong guildId, ulong channelId, ulong messageId)
+    public async Task SetBotListMessageIdsAsync(ulong guildId, ulong channelId, IReadOnlyList<ulong> messageIds)
     {
-        if (string.IsNullOrWhiteSpace(botId))
-        {
-            return;
-        }
+        ArgumentNullException.ThrowIfNull(messageIds);
 
-        var key = botId.Trim();
-        var updated = false;
+        var sanitized = new List<ulong>(messageIds.Count);
+        var seen = new HashSet<ulong>();
+        foreach (var id in messageIds)
+        {
+            if (id != 0 && seen.Add(id))
+            {
+                sanitized.Add(id);
+            }
+        }
 
         lock (_lock)
         {
-            if (!_bots.TryGetValue(key, out var state))
-            {
-                return;
-            }
+            var existingSystemId = _guildDashboards.TryGetValue(guildId, out var existing)
+                && existing.ChannelId == channelId
+                ? existing.SystemMessageId
+                : 0UL;
 
-            state.CardMessages.RemoveAll(c => c.GuildId == guildId);
-            state.CardMessages.Add(new BotCardBinding
+            _guildDashboards[guildId] = new GuildDashboardBinding
             {
                 GuildId = guildId,
                 ChannelId = channelId,
-                MessageId = messageId,
-            });
+                SystemMessageId = existingSystemId,
+                BotListMessageIds = sanitized,
+            };
             PersistSnapshotLocked();
-            updated = true;
         }
 
-        if (updated)
+        await FlushSafeAsync();
+    }
+
+    public async Task ClearLegacyBotCardBindingsAsync()
+    {
+        var cleared = false;
+
+        lock (_lock)
+        {
+            foreach (var state in _bots.Values)
+            {
+                if (state.CardMessages.Count > 0)
+                {
+                    state.CardMessages.Clear();
+                    cleared = true;
+                }
+            }
+
+            if (cleared)
+            {
+                PersistSnapshotLocked();
+            }
+        }
+
+        if (cleared)
         {
             await FlushSafeAsync();
         }
@@ -1173,6 +1206,7 @@ public sealed class BotRegistryService
                     GuildId = b.GuildId,
                     ChannelId = b.ChannelId,
                     SystemMessageId = b.SystemMessageId,
+                    BotListMessageIds = [.. b.BotListMessageIds],
                 })
                 .ToList();
         }
@@ -1196,6 +1230,7 @@ public sealed class BotRegistryService
             {
                 if (binding.GuildId != 0)
                 {
+                    binding.BotListMessageIds ??= [];
                     _guildDashboards[binding.GuildId] = binding;
                 }
             }
@@ -1274,6 +1309,7 @@ public sealed class BotRegistryService
                     GuildId = g.GuildId,
                     ChannelId = g.ChannelId,
                     SystemMessageId = g.SystemMessageId,
+                    BotListMessageIds = [.. g.BotListMessageIds],
                 })
                 .ToList(),
             Bots = _bots.Values

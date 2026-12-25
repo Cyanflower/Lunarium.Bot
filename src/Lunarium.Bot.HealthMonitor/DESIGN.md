@@ -466,7 +466,7 @@ src/Lunarium.Bot.HealthMonitor/
 │   └── SystemdProbe.cs                # systemctl/journalctl 只读诊断 + /proc 兜底
 ├── Dashboard/
 │   ├── SparklineFormatter.cs          # 8 级 Unicode 竖条与 15m 桶聚合
-│   └── DashboardRenderer.cs           # 系统 Embed + Bot Component V2 卡片 + 原地编辑/重建
+│   └── DashboardRenderer.cs           # 系统 Embed + 多 Container 分页 Bot 汇总消息 + 专用 PATCH 限流 + 原地编辑/重建
 ├── Alerting/
 │   └── AlertNotifier.cs               # 告警频道发送、@ 维护者、静音与冷却合并
 ├── SchedulerJob/
@@ -475,7 +475,7 @@ src/Lunarium.Bot.HealthMonitor/
 │   └── DashboardRefreshJob.cs         # 每 60 秒刷新展示板
 └── AppInteraction/
     ├── MonitorCommands.cs             # /monitor 刷新 / 状态 / 移除 / 静音
-    └── MonitorButtonModule.cs         # 卡片按钮：Systemd 日志 / Job 历史 / 移除离线卡片
+    └── MonitorButtonModule.cs         # 宿主机面板「立即刷新」按钮
 ```
 
 ### 4.2 配置模型（`Model/ConfigModel.cs`）
@@ -642,6 +642,7 @@ public sealed class GuildDashboardBinding
     public ulong GuildId { get; set; }
     public ulong ChannelId { get; set; }
     public ulong SystemMessageId { get; set; }
+    public List<ulong> BotListMessageIds { get; set; } = [];
 }
 
 public sealed class BotRegistryEntry
@@ -706,7 +707,7 @@ public sealed class BotCardBinding
 - **只读命令**：
   - `systemctl --user show <unit> --property=ActiveState,SubState,Result,ExecMainPID,ExecMainStatus,ExecMainCode,NRestarts,ActiveEnterTimestamp,MemoryCurrent --no-pager`
   - `journalctl --user -u <unit> -n 15 --no-pager -o short-iso`
-- **4 类根因自动归纳**（附在心跳失联告警与「Systemd / 日志」按钮详情中）：
+- **4 类根因自动归纳**（仅用于后台心跳失联告警诊断）：
 
 | 判定特征 | 归纳结论 | 告警建议 |
 | --- | --- | --- |
@@ -724,21 +725,20 @@ public sealed class BotCardBinding
 
 ### 6.1 频道分工与多消息排版
 
-Discord API 禁止在同一条消息内混用 `Embed` 与 `Component V2`，但同一频道内多条消息可以分别采用最适合的排版。**按信息形态分工**（不把同一个 Bot 拆成两条消息，以控制消息总数与 PATCH 限流压力）：
+Discord API 禁止在同一条消息内混用 `Embed` 与 `Component V2`，但同一频道内多条消息可以分别采用最适合的排版。**按信息形态分工**（避免每 Bot 一条消息触发频道级 `PATCH` 限流）：
 
 | 展示对象 | 消息形态 | 关键设计 |
 | --- | --- | --- |
 | 宿主机系统面板（频道首条固定消息） | **`Embed`** + 可选 V1「立即刷新」按钮 | 标题 `🖥️ 宿主机与服务健康监控面板`；5 行描述放 `系统信息`、报告时间（`<t:unix:f> \| <t:unix:R>`）、挂载点与纳管服务数、全局状态汇总以及单反引号 `DISK` 进度条；主体使用 3×3 inline Field：第 1 行 `OS 版本` / `内核版本` / `.Net Runtime`，第 2 行 Braille 趋势图 `CPU` / `MEM` / `SWAP`，第 3 行 `LoadAvg (1/5/15m)` / `系统运行时间` / `最近采样`（无 Embed Footer/Timestamp，除 DISK 进度条外不使用反引号/代码块） |
-| 每个被监控 Bot（各占 1 条固定消息） | **`ComponentBuilderV2` `Container`** | 左侧 `AccentColor` 作健康灯（绿 `Online` / 黄 `Degraded`·`Restarting` / 红 `Offline`·`DuplicateConflict` / 灰 `Stopped`）；`Separator` 分段：① 标题 + 3 行平衡头部（`Unit \| 版本`、`PID \| 重启`、`运行时长 \| 最后心跳`） ② WS 状态与延迟、工作集内存、GC 堆、线程数 ③ 任务摘要列表与活跃 Incident（不受 Embed 4096 字上限限制）④ 底部 V2 按钮：`Systemd / 日志`、`Job 历史`、`移除卡片`（仅 `Offline` / `Stopped` 态启用） |
+| 全部被监控 Bot（每页最多 6 个 Bot，超量自动续页） | **`ComponentBuilderV2` 多 `Container`** | 每个 Bot 占一个独立 `Container`，左侧 `AccentColor` 作健康灯（绿 `Online` / 黄 `Degraded`·`Restarting` / 红 `Offline`·`DuplicateConflict` / 灰 `Stopped`）；固定按 `BotId` 字母序排列，**无内部分隔线、无底部按钮**；单 `TextDisplay` 依次包含标题 + 3 行头部（`Unit \| 版本`、`PID \| 重启`、`运行时长 \| 最后心跳`）、指标行、定时任务摘要与活跃 Incident；单页总文本预算钳制 `≤ 3800` 字符（低于 4000 硬上限）；升级重启首次刷新自动删除旧版独立 Bot 卡片绑定 |
 
-> 规范备注：宿主机系统面板使用 `EmbedBuilder` 是对 [`project_style.md`](../../project_style.md) §6.1「不手拼 `EmbedBuilder`」的**唯一有意识例外**，原因在于 `Component V2` 尚无 inline 多列网格；所有拼装必须严格收敛在 `Dashboard/DashboardRenderer.cs` 内，Bot 卡片及告警/交互回复一律使用 `ComponentBuilderV2` / `MessagePrefab`。
+> 规范备注：宿主机系统面板使用 `EmbedBuilder` 是对 [`project_style.md`](../../project_style.md) §6.1「不手拼 `EmbedBuilder`」的**唯一有意识例外**，原因在于 `Component V2` 尚无 inline 多列网格；所有拼装必须严格收敛在 `Dashboard/DashboardRenderer.cs` 内，Bot 汇总页及告警/交互回复一律使用 `ComponentBuilderV2` / `MessagePrefab`。
 
 ### 6.2 刷新、限流与自愈策略
 
 - **周期 + 防抖双驱动**：
-  - 系统面板：由 `DashboardRefreshJob` 每 `DashboardRefreshSeconds`（默认 `60s`）原地编辑。
-  - Bot 卡片：状态变化（上线/离线/重启/Job 失败/Incident）触发 `DirtyDebouncer`（`3s–5s` 合并窗口）刷新，并配合 `60s` 兜底刷新。
-- **REST 限流与重试**：所有 Discord REST 读/发/改调用统一经 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig` 执行。
+  - 系统面板与 Bot 汇总页：由 `DashboardRefreshJob` / 周期循环每 `DashboardRefreshSeconds`（默认 `60s`）原地编辑；状态变化触发 `DirtyDebouncer`（`5s` 合并窗口）刷新，全量刷新开头顺带排空脏队列避免背靠背重复编辑。
+- **REST 限流与重试**：所有 Discord REST 读/发/改调用统一经 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig` 执行；其中展示板 `PATCH`（`EditEmbedAsync` / `EditComponentsAsync`）走**专用** `RateLimitedExecutor`（`concurrency: 1, qps: 0.8`，间隔 `1.25s`），彻底低于 Discord 同频道 `5 / 5s` 限流桶且不阻塞 20 QPS 通用告警通道。
 - **消息丢失自愈**：编辑已记录的 `MessageId` 时若返回 `404` / Unknown Message，自动在 `DashboardChannelId` 重新发送并调用 `FlushAsync()` 持久化新 `MessageId`。
 - **告警通知格式**：`AlertChannelId` 内通过 `OpsAlertCardBuilder` 构建 `ComponentBuilderV2` 结构化容器卡片：`Heading`（标题已含 `BotId` 时正文不重复）→ `Separator` → 多行 `**Key**: value` 正文（`Unit`、`PID`、`分类`、`持续时长`、`冷却期合并次数`及详情）→ `Separator` → 可选 `通知维护者`（涵盖 `PrimaryMaintainerId`、`MaintainerIds` 与 `MaintainerRoleIds`）+ 底部 `-# 时间: <t:unix:R> | <t:unix:d> <t:unix:T>`；仅非恢复高优事件按配置开关执行精准提及或私信。
 
@@ -755,9 +755,9 @@ Discord API 禁止在同一条消息内混用 `Embed` 与 `Component V2`，但�
 | --- | --- | --- |
 | `/monitor 刷新` | `RequireMaintainer` | 立即触发一轮状态评估并刷新系统面板与全部 Bot 卡片 |
 | `/monitor 状态` | `RequireMaintainer` | 返回当前全部已登记 Bot 的紧凑状态列表（含 `BotId`、状态、最后心跳、PID、Unit） |
-| `/monitor 移除 <botId>` | `RequireMaintainer` | 从注册表移除已确认下线的 Bot，清理（或标记移除）对应面板消息并 `FlushAsync` |
+| `/monitor 移除 <botId>` | `RequireMaintainer` | 从注册表移除已确认下线的 Bot，刷新汇总页并自动清理缩容后的尾页消息 |
 | `/monitor 静音 <botId> <分钟数>` | `RequireMaintainer` | 设置告警静音截止时间（`0` 表示立即取消静音），面板标示 `🔇` |
-| 卡片按钮「Systemd / 日志」 | `RequireMaintainer` | 现场执行一次只读 `SystemdProbe`，`ephemeral` 返回 unit 状态与最近 15 行日志 |
+| 宿主机面板按钮「立即刷新」 | `RequireMaintainer` | 立即触发一轮状态评估并刷新系统面板与全部 Bot 汇总页 |
 | 卡片按钮「Job 历史」 | `RequireMaintainer` | `ephemeral` 返回该 Bot `RingBuffer` 中最近 20 条 Job 执行记录 |
 | 卡片按钮「移除卡片」 | `RequireMaintainer` | 仅 `Offline` / `Stopped` 态启用，行为等价于 `/monitor 移除 <botId>` |
 

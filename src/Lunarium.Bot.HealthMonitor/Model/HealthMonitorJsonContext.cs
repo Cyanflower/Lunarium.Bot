@@ -14,6 +14,7 @@ namespace Lunarium.Bot.HealthMonitor.Model;
 [JsonSerializable(typeof(MonitorRegistryDocument))]
 [JsonSerializable(typeof(GuildDashboardBinding))]
 [JsonSerializable(typeof(List<GuildDashboardBinding>))]
+[JsonSerializable(typeof(List<ulong>))]
 [JsonSerializable(typeof(BotRegistryEntry))]
 [JsonSerializable(typeof(List<BotRegistryEntry>))]
 [JsonSerializable(typeof(BotCardBinding))]

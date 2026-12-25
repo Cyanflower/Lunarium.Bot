@@ -3,47 +3,33 @@ using System.Text;
 using Discord;
 using Lunarium.Bot.HealthMonitor.HostMetrics;
 using Lunarium.Bot.HealthMonitor.Model;
-using Lunarium.Bot.HealthMonitor.Probing;
 using Lunarium.Bot.Proto.Health;
 
 namespace Lunarium.Bot.HealthMonitor.Dashboard;
 
-/// <summary>展示板与卡片交互按钮的 <c>CustomId</c> 约定（Discord 上限 100 字符）。</summary>
+/// <summary>展示板交互按钮的 <c>CustomId</c> 约定。</summary>
 public static class DashboardCustomIds
 {
-    public const int MaxCustomIdLength = 100;
-
     public const string RefreshAll = "hm:refresh";
-    public const string ProbePrefix = "hm:probe:";
-    public const string JobsPrefix = "hm:jobs:";
-    public const string RemovePrefix = "hm:remove:";
-
-    public static bool TryBuildBotCustomId(string prefix, string botId, out string customId)
-    {
-        var candidate = prefix + botId;
-        if (string.IsNullOrWhiteSpace(botId) || candidate.Length > MaxCustomIdLength)
-        {
-            customId = prefix + "too-long";
-            return false;
-        }
-
-        customId = candidate;
-        return true;
-    }
 }
 
 /// <summary>
-/// 展示板与运维详情卡片纯渲染工厂（零网络依赖）。
+/// 展示板与运维总览卡片纯渲染工厂（零网络依赖）。
 /// <para>
 /// 说明：宿主机系统面板是仓库内对 <c>project_style.md §6.1</c> 的唯一有意识例外，
-/// 使用 <see cref="EmbedBuilder"/> 以利用 inline 多列网格；其余全部 Bot 卡片、告警与回复一律使用 <see cref="ComponentBuilderV2"/>。
+/// 使用 <see cref="EmbedBuilder"/> 以利用 inline 多列网格；其余 Bot 汇总页与回复一律使用 <see cref="ComponentBuilderV2"/>。
 /// </para>
 /// </summary>
 public static class DashboardMessageBuilder
 {
+    public const int MaxBotsPerMessage = 6;
+
+    private const int MaxPageTextChars = 3800;
     private const int MaxJobsOnCard = 8;
+    private const int CompactJobsOnCard = 3;
+    private const int MaxJobInfoChars = 60;
+    private const int CompactJobInfoChars = 30;
     private const int MaxIncidentsOnCard = 5;
-    private const int MaxHistoryOnCard = 20;
     private const int MaxSectionTextChars = 3200;
 
     public static (Embed Embed, MessageComponent RefreshComponent) BuildSystemDashboard(
@@ -113,87 +99,40 @@ public static class DashboardMessageBuilder
         return (embed, refreshComponent);
     }
 
-    public static MessageComponent BuildBotCard(BotRuntimeSnapshot bot, DateTimeOffset now)
+    /// <summary>
+    /// 按每条消息最多 <see cref="MaxBotsPerMessage"/> 个 Bot 渲染多 <see cref="ContainerBuilder"/> 汇总页。
+    /// 每个 Bot 占一个独立 <c>Container</c>（保留状态色条），内部无分隔线与按钮；整页文本总预算 ≤ 3800 字符。
+    /// </summary>
+    public static IReadOnlyList<MessageComponent> BuildBotSummaryPages(
+        IReadOnlyList<BotRuntimeSnapshot> bots,
+        DateTimeOffset now)
     {
-        ArgumentNullException.ThrowIfNull(bot);
+        ArgumentNullException.ThrowIfNull(bots);
 
-        var (accentColor, badge, statusLabel) = DescribeStatus(bot.Status);
-        var muteBadge = bot.MutedUntil is { } mutedUntil && mutedUntil > now
-            ? $" 🔇 *(静音至 <t:{mutedUntil.ToUnixTimeSeconds()}:R>)*"
-            : string.Empty;
-        var canRemove = bot.Status is BotHealthStatus.Offline or BotHealthStatus.Stopped;
-
-        var headerSb = new StringBuilder();
-        headerSb.AppendLine($"### {badge} {EscapeInline(bot.BotId)} · {statusLabel}{muteBadge}");
-        var uptimeText = bot.StartedAt is { } started ? SparklineFormatter.FormatDuration(now - started) : "N/A";
-        var heartbeatText = bot.LastHeartbeatAt is { } lastHb ? $"<t:{lastHb.ToUnixTimeSeconds()}:R>" : "无记录";
-        var unitText = string.IsNullOrWhiteSpace(bot.SystemdUnit) ? "非 systemd" : $"`{bot.SystemdUnit}`";
-        headerSb.AppendLine($"Unit: {unitText} | 版本: `{Truncate(bot.Version, 32)}`");
-        headerSb.AppendLine($"PID: `{bot.Pid}` | 重启: `{bot.RestartCount}`");
-        headerSb.Append($"运行时长: `{uptimeText}` | 最后心跳: {heartbeatText}");
-        if (!string.IsNullOrWhiteSpace(bot.DuplicateConflictWarning))
+        if (bots.Count == 0)
         {
-            headerSb.Append($"\n⚠️ **{Truncate(bot.DuplicateConflictWarning, 240)}**");
+            var emptyPage = new ComponentBuilderV2()
+                .WithContainer(container =>
+                {
+                    container.WithAccentColor(Color.Blue);
+                    container.WithTextDisplay("### 🤖 纳管服务状态\n当前尚未登记任何 Bot，等待服务上报接入。");
+                })
+                .Build();
+
+            return [emptyPage];
         }
 
-        var metricsLine = bot.LatestHeartbeat is { } hb
-            ? $"**网关**: `{hb.ConnectionState}` (`{hb.LatencyMs} ms`) · **内存**: `{SparklineFormatter.FormatBytes(hb.WorkingSetBytes)}` · **GC 堆**: `{SparklineFormatter.FormatBytes(hb.GcHeapBytes)}` · **线程**: `{hb.ThreadCount}`"
-            : "**网关 / 进程指标**: 暂无心跳数据";
+        var ordered = bots
+            .OrderBy(b => b.BotId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-        var detailSb = new StringBuilder();
-        AppendJobsSection(detailSb, bot.Jobs);
-        if (bot.ActiveIncidents.Count > 0)
+        var pages = new List<MessageComponent>((ordered.Count + MaxBotsPerMessage - 1) / MaxBotsPerMessage);
+        foreach (var chunk in ordered.Chunk(MaxBotsPerMessage))
         {
-            detailSb.AppendLine();
-            AppendIncidentsSection(detailSb, bot.ActiveIncidents);
+            pages.Add(BuildBotSummaryPage(chunk, now));
         }
 
-        var canProbeId = DashboardCustomIds.TryBuildBotCustomId(DashboardCustomIds.ProbePrefix, bot.BotId, out var probeId);
-        var canJobsId = DashboardCustomIds.TryBuildBotCustomId(DashboardCustomIds.JobsPrefix, bot.BotId, out var jobsId);
-        var canRemoveId = DashboardCustomIds.TryBuildBotCustomId(DashboardCustomIds.RemovePrefix, bot.BotId, out var removeId);
-
-        return new ComponentBuilderV2()
-            .WithContainer(container =>
-            {
-                container.WithAccentColor(accentColor);
-                container.WithTextDisplay(Truncate(headerSb.ToString(), MaxSectionTextChars));
-                container.WithSeparator();
-                container.WithTextDisplay(metricsLine);
-                if (detailSb.Length > 0)
-                {
-                    container.WithSeparator();
-                    container.WithTextDisplay(Truncate(detailSb.ToString().TrimEnd(), MaxSectionTextChars));
-                }
-
-                container.WithSeparator();
-                container.WithActionRow(row =>
-                {
-                    row.WithButton(
-                        label: "Systemd / 日志",
-                        customId: probeId,
-                        style: ButtonStyle.Secondary,
-                        emote: new Emoji("🩺"),
-                        disabled: !canProbeId);
-                    row.WithButton(
-                        label: "Job 历史",
-                        customId: jobsId,
-                        style: ButtonStyle.Secondary,
-                        emote: new Emoji("📜"),
-                        disabled: !canJobsId);
-                    row.WithButton(
-                        label: "移除卡片",
-                        customId: removeId,
-                        style: ButtonStyle.Danger,
-                        emote: new Emoji("🗑️"),
-                        disabled: !canRemove || !canRemoveId);
-                });
-
-                if (!canProbeId)
-                {
-                    container.WithTextDisplay("-# BotId 过长，请使用 `/monitor` 斜杠命令操作。");
-                }
-            })
-            .Build();
+        return pages;
     }
 
     public static MessageComponent BuildBotListCard(IReadOnlyList<BotRuntimeSnapshot> bots, DateTimeOffset now)
@@ -226,108 +165,108 @@ public static class DashboardMessageBuilder
             .Build();
     }
 
-    public static MessageComponent BuildDiagnosticDetailCard(BotRuntimeSnapshot bot, BotDiagnosticDetail detail)
+    private static MessageComponent BuildBotSummaryPage(IReadOnlyList<BotRuntimeSnapshot> pageBots, DateTimeOffset now)
     {
-        Color accent;
-        string summary;
+        var blocks = new List<(Color AccentColor, string Text)>(pageBots.Count);
+        var totalLength = 0;
 
-        var isUnitRunning = detail.UnitStatus is { } runningStatus
-            && string.Equals(runningStatus.ActiveState, "active", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(runningStatus.SubState, "running", StringComparison.OrdinalIgnoreCase);
-
-        var isNonSystemdRunning = !detail.IsSystemdManaged
-            && !detail.Diagnosis.Summary.Contains("已退出", StringComparison.Ordinal);
-
-        if (bot.Status is BotHealthStatus.Online or BotHealthStatus.Degraded && (isUnitRunning || isNonSystemdRunning))
+        foreach (var bot in pageBots)
         {
-            accent = bot.Status == BotHealthStatus.Online ? Color.DarkGreen : Color.Gold;
-
-            if (detail.UnitStatus is { } s)
-            {
-                summary = bot.Status == BotHealthStatus.Online
-                    ? $"运行正常（Active={s.ActiveState}/{s.SubState}, PID={s.ExecMainPid}, NRestarts={s.NRestarts}）"
-                    : $"进程运行中，当前处于降级态（请检查定时任务或活跃故障；Active={s.ActiveState}/{s.SubState}, PID={s.ExecMainPid}, NRestarts={s.NRestarts}）";
-            }
-            else
-            {
-                summary = bot.Status == BotHealthStatus.Online
-                    ? $"非 systemd 托管进程；PID={bot.Pid} 运行正常"
-                    : $"非 systemd 托管进程；PID={bot.Pid} 运行中（当前处于降级态）";
-            }
-        }
-        else
-        {
-            accent = detail.Diagnosis.IsGracefulOperatorStop
-                ? Color.LightGrey
-                : detail.Diagnosis.RecommendedSeverity == IncidentSeverity.Critical
-                    ? Color.Red
-                    : Color.Orange;
-            summary = detail.Diagnosis.Summary;
+            var (accentColor, _, _) = DescribeStatus(bot.Status);
+            var text = BuildBotBlockText(bot, now, MaxJobsOnCard, MaxJobInfoChars);
+            blocks.Add((accentColor, text));
+            totalLength += text.Length;
         }
 
-        var infoSb = new StringBuilder();
-        infoSb.AppendLine($"**Bot**: `{bot.BotId}` · **PID**: `{bot.Pid}` · **Unit**: `{(detail.UnitName ?? "无")}`");
-        infoSb.AppendLine($"**结论**: {summary}");
-
-        if (detail.UnitStatus is { } status)
+        // 超过整页预算时，优先压缩 Online 健康 Bot 的任务摘要，保留异常/降级 Bot 的完整信息。
+        if (totalLength > MaxPageTextChars)
         {
-            var mem = status.MemoryCurrentBytes is { } b ? SparklineFormatter.FormatBytes(b) : "N/A";
-            infoSb.AppendLine(
-                $"**状态**: `{status.ActiveState}/{status.SubState}` · Result: `{status.Result}` · Exit: `{status.ExecMainStatus}` · 重启: `{status.NRestarts}` · 内存: `{mem}`");
-        }
-
-        var logs = string.IsNullOrWhiteSpace(detail.RecentLogs)
-            ? null
-            : $"```log\n{Truncate(detail.RecentLogs, SystemdProbe.MaxLogChars)}\n```";
-
-        return new ComponentBuilderV2()
-            .WithContainer(container =>
+            totalLength = 0;
+            for (var i = 0; i < pageBots.Count; i++)
             {
-                container.WithAccentColor(accent);
-                container.WithTextDisplay($"### 🩺 诊断详情 · {EscapeInline(bot.BotId)}");
-                container.WithSeparator();
-                container.WithTextDisplay(Truncate(infoSb.ToString().TrimEnd(), MaxSectionTextChars));
-                if (logs is not null)
+                var bot = pageBots[i];
+                var block = blocks[i];
+                if (bot.Status == BotHealthStatus.Online)
                 {
-                    container.WithSeparator();
-                    container.WithTextDisplay($"**最近日志（最多 {SystemdProbe.MaxLogLines} 行）**\n{logs}");
+                    var compact = BuildBotBlockText(bot, now, CompactJobsOnCard, CompactJobInfoChars);
+                    block = (block.AccentColor, compact);
+                    blocks[i] = block;
                 }
-            })
-            .Build();
-    }
 
-    public static MessageComponent BuildJobHistoryCard(BotRuntimeSnapshot bot)
-    {
-        var sb = new StringBuilder();
-        if (bot.JobHistory.Count == 0)
-        {
-            sb.Append("暂无 Job 执行记录。");
-        }
-        else
-        {
-            foreach (var record in bot.JobHistory.Take(MaxHistoryOnCard))
-            {
-                var icon = record.Success ? "✅" : (record.Important ? "🚨" : "❌");
-                var summary = record.Success
-                    ? (record.FormatInfo ?? "成功")
-                    : (record.ErrorMessage ?? record.FormatInfo ?? "失败");
-                sb.AppendLine(
-                    $"{icon} **{EscapeInline(record.DisplayName)}** · `{record.DurationMs}ms` · <t:{record.FinishedAt.ToUnixTimeSeconds()}:R> — {Truncate(summary, 90)}");
+                totalLength += block.Text.Length;
             }
         }
 
-        return new ComponentBuilderV2()
-            .WithContainer(container =>
+        // 极端兜底：确保整页所有 TextDisplay 总字符数严格 ≤ MaxPageTextChars（低于 Discord 4000 硬上限）。
+        if (totalLength > MaxPageTextChars)
+        {
+            var perBotCap = Math.Max(1, MaxPageTextChars / pageBots.Count);
+            for (var i = 0; i < blocks.Count; i++)
             {
-                container.WithAccentColor(Color.Blue);
-                container.WithTextDisplay($"### 📜 Job 执行历史 · {EscapeInline(bot.BotId)}（最近 {bot.JobHistory.Count} 条）");
-                container.WithSeparator();
-                container.WithTextDisplay(Truncate(sb.ToString().TrimEnd(), MaxSectionTextChars));
-            })
-            .Build();
+                if (blocks[i].Text.Length > perBotCap)
+                {
+                    blocks[i] = (blocks[i].AccentColor, Truncate(blocks[i].Text, perBotCap));
+                }
+            }
+        }
+
+        var builder = new ComponentBuilderV2();
+        foreach (var (accentColor, text) in blocks)
+        {
+            builder.WithContainer(container =>
+            {
+                container.WithAccentColor(accentColor);
+                container.WithTextDisplay(text);
+            });
+        }
+
+        return builder.Build();
     }
 
-    private static void AppendJobsSection(StringBuilder sb, IReadOnlyList<JobStateSnapshot> jobs)
+    private static string BuildBotBlockText(
+        BotRuntimeSnapshot bot,
+        DateTimeOffset now,
+        int maxJobs,
+        int maxJobInfoChars)
+    {
+        var (_, badge, statusLabel) = DescribeStatus(bot.Status);
+        var muteBadge = bot.MutedUntil is { } mutedUntil && mutedUntil > now
+            ? $" 🔇 *(静音至 <t:{mutedUntil.ToUnixTimeSeconds()}:R>)*"
+            : string.Empty;
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"### {badge} {EscapeInline(bot.BotId)} · {statusLabel}{muteBadge}");
+        var uptimeText = bot.StartedAt is { } started ? SparklineFormatter.FormatDuration(now - started) : "N/A";
+        var heartbeatText = bot.LastHeartbeatAt is { } lastHb ? $"<t:{lastHb.ToUnixTimeSeconds()}:R>" : "无记录";
+        var unitText = string.IsNullOrWhiteSpace(bot.SystemdUnit) ? "非 systemd" : $"`{bot.SystemdUnit}`";
+        sb.AppendLine($"Unit: {unitText} | 版本: `{Truncate(bot.Version, 32)}`");
+        sb.AppendLine($"PID: `{bot.Pid}` | 重启: `{bot.RestartCount}`");
+        sb.AppendLine($"运行时长: `{uptimeText}` | 最后心跳: {heartbeatText}");
+        if (!string.IsNullOrWhiteSpace(bot.DuplicateConflictWarning))
+        {
+            sb.AppendLine($"⚠️ **{Truncate(bot.DuplicateConflictWarning, 240)}**");
+        }
+
+        var metricsLine = bot.LatestHeartbeat is { } hb
+            ? $"**网关**: `{hb.ConnectionState}` (`{hb.LatencyMs} ms`) · **内存**: `{SparklineFormatter.FormatBytes(hb.WorkingSetBytes)}` · **GC 堆**: `{SparklineFormatter.FormatBytes(hb.GcHeapBytes)}` · **线程**: `{hb.ThreadCount}`"
+            : "**网关 / 进程指标**: 暂无心跳数据";
+        sb.AppendLine(metricsLine);
+
+        AppendJobsSection(sb, bot.Jobs, maxJobs, maxJobInfoChars);
+        if (bot.ActiveIncidents.Count > 0)
+        {
+            sb.AppendLine();
+            AppendIncidentsSection(sb, bot.ActiveIncidents);
+        }
+
+        return Truncate(sb.ToString().TrimEnd(), MaxSectionTextChars);
+    }
+
+    private static void AppendJobsSection(
+        StringBuilder sb,
+        IReadOnlyList<JobStateSnapshot> jobs,
+        int maxJobs,
+        int maxJobInfoChars)
     {
         sb.AppendLine($"**定时任务（{jobs.Count}）**");
         if (jobs.Count == 0)
@@ -341,7 +280,7 @@ public static class DashboardMessageBuilder
             .ThenBy(j => j.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        foreach (var job in ordered.Take(MaxJobsOnCard))
+        foreach (var job in ordered.Take(maxJobs))
         {
             var icon = job.IsStuck
                 ? "🛑"
@@ -360,18 +299,18 @@ public static class DashboardMessageBuilder
                 : job.IsMissed
                     ? "漏调度"
                     : job.LastSuccess == false
-                        ? Truncate(job.LastErrorMessage ?? "失败", 60)
+                        ? Truncate(job.LastErrorMessage ?? "失败", maxJobInfoChars)
                         : job.LastFormatInfo is { Length: > 0 } info
-                            ? Truncate(info, 60)
+                            ? Truncate(info, maxJobInfoChars)
                             : (job.IsExecuting ? "执行中" : "待调度");
 
             var next = job.NextExpectedStartAt is { } n ? $" · 下次 <t:{n.ToUnixTimeSeconds()}:R>" : string.Empty;
             sb.AppendLine($"- {icon} **{EscapeInline(job.DisplayName)}**：{extra}{next}");
         }
 
-        if (ordered.Count > MaxJobsOnCard)
+        if (ordered.Count > maxJobs)
         {
-            sb.Append($"-# 其余 {ordered.Count - MaxJobsOnCard} 个任务请点击「Job 历史」查看");
+            sb.Append($"-# 其余 {ordered.Count - maxJobs} 个任务已折叠");
         }
     }
 
