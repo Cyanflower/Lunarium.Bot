@@ -224,6 +224,52 @@ public sealed class LocalHttpServerClientTests
     }
 
     [Fact]
+    public async Task ClientAndServer_UseShortConnectionsAndSucceedAcrossConcurrentAndSequentialCalls()
+    {
+        var port = TestPorts.GetFreeLoopbackPort();
+        await using var server = CreateServer(port);
+        server.MapPost(
+            "/echo",
+            TestJsonContext.Default.EchoRequest,
+            TestJsonContext.Default.EchoResponse,
+            (req, _) => Task.FromResult(RpcResult<EchoResponse>.Ok(new EchoResponse { Message = req.Message })));
+        server.Start();
+
+        using var client = CreateClient(port);
+
+        // 并发请求后再串行请求，验证短连接模式下无复用死连接错误
+        var concurrentTasks = Enumerable.Range(0, 6)
+            .Select(i => client.PostAsync(
+                "/echo",
+                new EchoRequest { Message = $"c-{i}" },
+                TestJsonContext.Default.EchoRequest,
+                TestJsonContext.Default.EchoResponse))
+            .ToArray();
+
+        var concurrentResults = await Task.WhenAll(concurrentTasks);
+        Assert.All(concurrentResults, r => Assert.True(r.IsSuccess));
+
+        for (var i = 0; i < 4; i++)
+        {
+            var seq = await client.PostAsync(
+                "/echo",
+                new EchoRequest { Message = $"s-{i}" },
+                TestJsonContext.Default.EchoRequest,
+                TestJsonContext.Default.EchoResponse);
+            Assert.True(seq.IsSuccess);
+            Assert.Equal($"s-{i}", seq.Body!.Message);
+        }
+
+        // 原始 HttpClient 校验服务端响应包含 Connection: close
+        using var rawClient = CreateRawClient(port);
+        using var rawResponse = await rawClient.PostAsync(
+            "/echo",
+            new StringContent("""{"Message":"raw"}""", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, rawResponse.StatusCode);
+        Assert.True(rawResponse.Headers.ConnectionClose);
+    }
+
+    [Fact]
     public void Client_RejectsNonLoopbackAddress()
     {
         Assert.Throws<ArgumentException>(() => new LocalHttpClient(

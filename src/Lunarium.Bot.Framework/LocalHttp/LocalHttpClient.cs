@@ -76,6 +76,8 @@ public sealed class LocalHttpClient : IDisposable
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
+        // Linux 托管 HttpListener 会回收空闲 keep-alive 连接，本机环回建连开销极低，显式短连接避免复用死连接触发 Broken pipe。
+        _httpClient.DefaultRequestHeaders.ConnectionClose = true;
 
         if (!string.IsNullOrWhiteSpace(options.AuthToken))
         {

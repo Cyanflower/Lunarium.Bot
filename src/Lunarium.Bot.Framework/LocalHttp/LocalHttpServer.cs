@@ -631,6 +631,7 @@ public sealed class LocalHttpServer : IAsyncDisposable
         var response = context.Response;
         try
         {
+            response.KeepAlive = false;
             response.StatusCode = (int)statusCode;
             response.ContentType = "application/json; charset=utf-8";
             response.ContentLength64 = bytes.Length;
