@@ -1,6 +1,8 @@
 using Lunarium.Bot.Framework.Interaction;
 using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.Configuration;
+using Lunarium.Bot.Framework.Notifications;
+using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 
@@ -63,10 +65,66 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
-    /// <summary>注册上线 / 重连 / 网关事件通知器（发送目标由调用方在调用时传入）。</summary>
+    /// <summary>注册通用 Discord 组件消息投递器（自动复用已注册的 <see cref="RateLimitedExecutor"/>）。</summary>
+    public static IServiceCollection AddNotificationSender(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IDiscordNotificationSender>(provider =>
+            new DiscordNotificationSender(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetService<RateLimitedExecutor>()));
+
+        return services;
+    }
+
+    /// <summary>注册上线 / 重连 / 网关事件通知器（内部复用 <see cref="IDiscordNotificationSender"/>）。</summary>
     public static IServiceCollection AddStatusNotifier(this IServiceCollection services)
     {
-        services.TryAddSingleton<Notifier>();
+        services.AddNotificationSender();
+        services.TryAddSingleton(provider =>
+            new Notifier(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredService<IDiscordNotificationSender>()));
+        return services;
+    }
+
+    /// <summary>注册带去重与限流保护的通用运维告警通知器（从 <see cref="IBotConfig"/> 动态读取回退目标）。</summary>
+    public static IServiceCollection AddOpsAlertNotifier<TConfig>(this IServiceCollection services)
+        where TConfig : class, IBotConfig, IValidatableObject, new()
+    {
+        services.AddNotificationSender();
+        services.TryAddSingleton<IOpsAlertNotifier>(provider =>
+        {
+            var logger = provider.GetRequiredService<ILogger>();
+            var sender = provider.GetRequiredService<IDiscordNotificationSender>();
+            var configLoader = provider.GetRequiredService<ConfigLoader<TConfig>>();
+            var initialFallback = configLoader.Value.HealthConfig.Fallback;
+
+            return new OpsAlertNotifier(
+                logger,
+                sender,
+                defaultTargetProvider: () =>
+                {
+                    var current = configLoader.Value;
+                    var fallback = current.HealthConfig.Fallback;
+                    var channelId = fallback.ChannelId != 0
+                        ? fallback.ChannelId
+                        : current.DeployerConfig.LogChannelId;
+
+                    return new OpsAlertTarget(
+                        ChannelId: channelId,
+                        PrimaryMaintainerId: current.DeployerConfig.PrimaryMaintainerId,
+                        MentionMaintainerOnCritical: fallback.MentionMaintainerOnCritical,
+                        DirectMessageOnCritical: fallback.DirectMessageOnCritical);
+                },
+                options: new OpsAlertOptions
+                {
+                    DedupeWindow = TimeSpan.FromMinutes(Math.Max(1, initialFallback.DedupeMinutes)),
+                    MaxAlertsPerMinute = Math.Max(1, initialFallback.MaxAlertsPerMinute),
+                });
+        });
+
         return services;
     }
 
@@ -141,9 +199,34 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
-    /// 注册健康监控（适用于实现 <see cref="IBotConfig"/> 的标准主配置，自动读取 <see cref="IBotConfig.HealthConfig"/>）。
+    /// 注册健康监控（适用于实现 <see cref="IBotConfig"/> 的标准主配置，自动读取 <see cref="IBotConfig.HealthConfig"/> 并接线本地回退通知器）。
     /// </summary>
     public static IServiceCollection AddHealthMonitor<TConfig>(this IServiceCollection services)
         where TConfig : class, IBotConfig, IValidatableObject, new()
-        => services.AddHealthMonitor<TConfig>(config => config.HealthConfig);
+    {
+        services.AddOpsAlertNotifier<TConfig>();
+        services.TryAddSingleton<HealthFallbackSink>(provider =>
+        {
+            var configLoader = provider.GetRequiredService<ConfigLoader<TConfig>>();
+            return new HealthFallbackSink(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<IOpsAlertNotifier>(),
+                () => configLoader.Value.HealthConfig.Fallback);
+        });
+        services.TryAddSingleton(provider =>
+        {
+            var logger = provider.GetRequiredService<ILogger>();
+            var rootConfig = provider.GetRequiredService<ConfigLoader<TConfig>>().Value;
+            var fallbackSink = provider.GetRequiredService<HealthFallbackSink>();
+
+            return new HealthMonitor(
+                provider.GetRequiredService<DiscordSocketClient>(),
+                logger,
+                rootConfig.HealthConfig,
+                reporterOptions: null,
+                fallbackSink: fallbackSink);
+        });
+
+        return services;
+    }
 }

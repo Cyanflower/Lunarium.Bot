@@ -1,18 +1,20 @@
 
-using Lunarium.Scheduler;
-using System.Text;
+using System.Diagnostics;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 
 using Discord;
-using Discord.Net;
 using Discord.WebSocket;
 
+using Lunarium.Bot.Proto.Health;
+using Lunarium.Common.UID;
 using Lunarium.Logging;
+using Lunarium.Scheduler;
+using Lunarium.Scheduler.Models;
 
 namespace Lunarium.Bot.Framework.Health;
 
-public class HealthMonitor : IDisposable
+public class HealthMonitor : IDisposable, IAsyncDisposable
 {
     public record Latency(DateTimeOffset Time, string State, int LatencyMs)
     {
@@ -37,11 +39,15 @@ public class HealthMonitor : IDisposable
     private readonly ILogger _logger;
     private readonly HealthMonitorConfig? _config;
     private readonly HealthConfig? _healthConfig;
+    private readonly HealthReporter? _reporter;
+    private readonly HealthReporter.BotIdentity? _identity;
+    private readonly IHealthFallbackSink? _fallbackSink;
     private readonly CancellationTokenSource _cts;
     private readonly Task _heartbeatLoopTask;
     private readonly Func<Task> _onConnected;
     private readonly Func<Exception, Task> _onDisconnected;
     private bool _handlersAttached = false;
+    private int _disposed;
     // WebSocket 延迟信息队列: 定时查询驱动
     private readonly Queue<Latency> _latencys = new();
     private readonly Lock _latencyLock = new();
@@ -60,12 +66,22 @@ public class HealthMonitor : IDisposable
     };
 
     public HealthMonitor(DiscordSocketClient discordClient, ILogger logger, HealthMonitorConfig config)
-        : this(discordClient, logger, legacyConfig: config, healthConfig: null)
+        : this(discordClient, logger, legacyConfig: config, healthConfig: null, reporterOptions: null, fallbackSink: null)
     {
     }
 
     public HealthMonitor(DiscordSocketClient discordClient, ILogger logger, HealthConfig config)
-        : this(discordClient, logger, legacyConfig: null, healthConfig: config)
+        : this(discordClient, logger, legacyConfig: null, healthConfig: config, reporterOptions: null, fallbackSink: null)
+    {
+    }
+
+    internal HealthMonitor(
+        DiscordSocketClient discordClient,
+        ILogger logger,
+        HealthConfig config,
+        HealthReporterOptions? reporterOptions,
+        IHealthFallbackSink? fallbackSink = null)
+        : this(discordClient, logger, legacyConfig: null, healthConfig: config, reporterOptions: reporterOptions, fallbackSink: fallbackSink)
     {
     }
 
@@ -73,17 +89,26 @@ public class HealthMonitor : IDisposable
         DiscordSocketClient discordClient,
         ILogger logger,
         HealthMonitorConfig? legacyConfig,
-        HealthConfig? healthConfig)
+        HealthConfig? healthConfig,
+        HealthReporterOptions? reporterOptions,
+        IHealthFallbackSink? fallbackSink)
     {
         _config = legacyConfig;
         _healthConfig = healthConfig;
+        _fallbackSink = fallbackSink;
         _discordClient = discordClient;
         _logger = logger.ForContext("HealthMonitoring");
         if (healthConfig is not null)
         {
+            _identity = HealthReporter.ResolveIdentity(healthConfig, reporterOptions);
             _logger.Info(
                 "健康监控配置: Monitor 上报 {Enabled} -> {Host}:{Port}",
                 healthConfig.Enabled, healthConfig.Host, healthConfig.Port);
+
+            if (healthConfig.Enabled)
+            {
+                _reporter = new HealthReporter(healthConfig, _logger, CaptureDiscordState, reporterOptions, _fallbackSink);
+            }
         }
         else if (legacyConfig is not null)
         {
@@ -106,6 +131,336 @@ public class HealthMonitor : IDisposable
         };
     }
 
+    /// <summary>启动向 <c>Lunarium.Bot.HealthMonitor</c> 的后台上报循环（未启用时为空操作，幂等）。</summary>
+    public void StartReporting()
+    {
+        _reporter?.Start();
+    }
+
+    /// <summary>优雅停止向 <c>Lunarium.Bot.HealthMonitor</c> 的上报并发送停机报备（未启用时为空操作）。</summary>
+    public Task StopReportingAsync(string? reason = null, CancellationToken cancellationToken = default)
+    {
+        return _reporter is null ? Task.CompletedTask : _reporter.StopAsync(reason, cancellationToken);
+    }
+
+    /// <summary>向 <c>Lunarium.Bot.HealthMonitor</c> 注册非 <see cref="LunariumScheduler"/> 驱动的初始周期任务清单。</summary>
+    public void RegisterJobs(IEnumerable<JobRegistrationSpec> jobs)
+    {
+        ArgumentNullException.ThrowIfNull(jobs);
+        _reporter?.RegisterInitialJobs(jobs);
+    }
+
+    /// <summary>从 <see cref="LunariumScheduler"/> 采集全部已注册任务作为注册时的 <c>InitialJobs</c>。</summary>
+    public void RegisterScheduledJobs(LunariumScheduler scheduler, TimeSpan? defaultGracePeriod = null)
+    {
+        ArgumentNullException.ThrowIfNull(scheduler);
+
+        if (_reporter is null)
+        {
+            return;
+        }
+
+        var graceSeconds = ClampGraceSeconds(defaultGracePeriod ?? TimeSpan.FromMinutes(2));
+        var specs = scheduler.GetJobs()
+            .Select(job => new JobRegistrationSpec
+            {
+                JobId = job.Name,
+                DisplayName = job.Name,
+                NextExpectedStartAt = job.NextRun,
+                GracePeriodSeconds = graceSeconds,
+            })
+            .ToList();
+
+        _reporter.RegisterInitialJobs(specs);
+    }
+
+    /// <summary>以托管方式执行任务并自动上报开始/结束事件（异常原样重抛，绝不吞掉业务异常）。</summary>
+    public async Task RunJobAsync(
+        string jobId,
+        Func<HealthJobContext, Task> action,
+        HealthJobOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+        ArgumentNullException.ThrowIfNull(action);
+
+        await RunJobAsync<object?>(
+            jobId,
+            async ctx =>
+            {
+                await action(ctx);
+                return null;
+            },
+            options,
+            cancellationToken);
+    }
+
+    /// <summary>以托管方式执行带返回值的任务并自动上报开始/结束事件（异常原样重抛，绝不吞掉业务异常）。</summary>
+    public async Task<T> RunJobAsync<T>(
+        string jobId,
+        Func<HealthJobContext, Task<T>> action,
+        HealthJobOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+        ArgumentNullException.ThrowIfNull(action);
+
+        var startedAt = DateTimeOffset.UtcNow;
+        if (_reporter is null)
+        {
+            var noopContext = CreateJobContext(jobId, string.Empty, startedAt, options);
+            var localStopwatch = Stopwatch.StartNew();
+            try
+            {
+                var result = await action(noopContext);
+                if (noopContext.IsFailed
+                    && noopContext.IsImportant
+                    && _fallbackSink is not null
+                    && _healthConfig is { Fallback.Enabled: true }
+                    && _identity is { } identity)
+                {
+                    localStopwatch.Stop();
+                    var finish = new JobFinishRequest
+                    {
+                        RunId = string.Empty,
+                        JobId = HealthProtoLimits.Truncate(jobId.Trim(), HealthProtoLimits.MaxKeyLength)!,
+                        ExecId = string.Empty,
+                        FinishedAt = DateTimeOffset.UtcNow,
+                        DurationMs = Math.Max(0, localStopwatch.ElapsedMilliseconds),
+                        Success = false,
+                        Important = true,
+                        FormatInfo = HealthProtoLimits.Truncate(noopContext.Summary, HealthProtoLimits.MaxFormatInfoLength),
+                        ErrorMessage = HealthProtoLimits.Truncate(noopContext.FailureMessage, HealthProtoLimits.MaxDetailLength),
+                    };
+                    _fallbackSink.OnJobFailureFallback(
+                        identity.BotId,
+                        identity.Pid,
+                        identity.SystemdUnit,
+                        finish,
+                        HealthFallbackMode.DirectLocal,
+                        failureReason: null);
+                }
+
+                return result;
+            }
+            catch (Exception ex) when (noopContext.IsImportant && _fallbackSink is not null && _healthConfig is { Fallback.Enabled: true } && _identity is { } identity)
+            {
+                localStopwatch.Stop();
+                var finish = new JobFinishRequest
+                {
+                    RunId = string.Empty,
+                    JobId = HealthProtoLimits.Truncate(jobId.Trim(), HealthProtoLimits.MaxKeyLength)!,
+                    ExecId = string.Empty,
+                    FinishedAt = DateTimeOffset.UtcNow,
+                    DurationMs = Math.Max(0, localStopwatch.ElapsedMilliseconds),
+                    Success = false,
+                    Important = true,
+                    FormatInfo = HealthProtoLimits.Truncate(noopContext.Summary, HealthProtoLimits.MaxFormatInfoLength),
+                    ErrorMessage = HealthProtoLimits.Truncate($"{ex.GetType().Name}: {ex.Message}", HealthProtoLimits.MaxDetailLength),
+                };
+                _fallbackSink.OnJobFailureFallback(
+                    identity.BotId,
+                    identity.Pid,
+                    identity.SystemdUnit,
+                    finish,
+                    HealthFallbackMode.DirectLocal,
+                    failureReason: null);
+                throw;
+            }
+        }
+
+        var execId = NanoId.Generate();
+        var graceSeconds = ClampGraceSeconds(options?.GracePeriod ?? TimeSpan.FromMinutes(2));
+        DateTimeOffset? deadlineAt = options?.Timeout is { } timeout ? startedAt + timeout : null;
+        var context = CreateJobContext(jobId, execId, startedAt, options);
+
+        _reporter.EnqueueJobStart(
+            jobId,
+            execId,
+            startedAt,
+            displayName: options?.DisplayName,
+            deadlineAt: deadlineAt,
+            gracePeriodSeconds: graceSeconds,
+            startMessage: options?.StartMessage);
+
+        var stopwatch = Stopwatch.StartNew();
+        var success = false;
+        string? errorMessage = null;
+
+        try
+        {
+            var result = await action(context);
+            if (context.IsFailed)
+            {
+                success = false;
+                errorMessage = context.FailureMessage;
+            }
+            else
+            {
+                success = true;
+            }
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"{ex.GetType().Name}: {ex.Message}";
+            throw;
+        }
+        finally
+        {
+            stopwatch.Stop();
+            _reporter.EnqueueJobFinish(
+                jobId,
+                execId,
+                DateTimeOffset.UtcNow,
+                stopwatch.ElapsedMilliseconds,
+                success,
+                context.IsImportant && !success,
+                formatInfo: context.Summary,
+                errorMessage: errorMessage,
+                nextExpectedStartAt: context.NextExpectedStartAt,
+                gracePeriodSeconds: graceSeconds);
+        }
+    }
+
+    /// <summary>配合 <see cref="LunariumScheduler"/> 执行异步任务，自动读取任务名与下次执行时间。</summary>
+    public async Task RunScheduledJobAsync(
+        LunariumScheduler scheduler,
+        Func<HealthJobContext, Task> action,
+        HealthJobOptions? options = null,
+        string? fallbackJobId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scheduler);
+        ArgumentNullException.ThrowIfNull(action);
+
+        await RunScheduledJobAsync<object?>(
+            scheduler,
+            async ctx =>
+            {
+                await action(ctx);
+                return null;
+            },
+            options,
+            fallbackJobId,
+            cancellationToken);
+    }
+
+    /// <summary>配合 <see cref="LunariumScheduler"/> 执行带返回值的异步任务，自动读取任务名与下次执行时间。</summary>
+    public async Task<T> RunScheduledJobAsync<T>(
+        LunariumScheduler scheduler,
+        Func<HealthJobContext, Task<T>> action,
+        HealthJobOptions? options = null,
+        string? fallbackJobId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scheduler);
+        ArgumentNullException.ThrowIfNull(action);
+
+        var currentCtx = JobExecutionContext.Current;
+        var jobId = !string.IsNullOrWhiteSpace(currentCtx?.Name)
+            ? currentCtx.Name
+            : (!string.IsNullOrWhiteSpace(fallbackJobId)
+                ? fallbackJobId.Trim()
+                : throw new ArgumentException(
+                    "无法从 JobExecutionContext.Current 获取任务名，请在调度器外调用时提供 fallbackJobId。",
+                    nameof(fallbackJobId)));
+
+        return await RunJobAsync(
+            jobId,
+            async ctx =>
+            {
+                try
+                {
+                    return await action(ctx);
+                }
+                finally
+                {
+                    if (!ctx.HasExplicitNextExpectedStart)
+                    {
+                        var nextRun = scheduler.GetJob(jobId)?.NextRun ?? currentCtx?.Job.NextRun;
+                        ctx.SetNextExpectedStart(nextRun);
+                    }
+                }
+            },
+            options,
+            cancellationToken);
+    }
+
+    /// <summary>上报非 Job 类运行期事件或故障（未启用 Monitor 且未启用本地回退时为空操作）。</summary>
+    public void ReportIncident(
+        string category,
+        IncidentSeverity severity,
+        string title,
+        string? detail = null,
+        string? dedupeKey = null)
+    {
+        if (_reporter is not null)
+        {
+            _reporter.EnqueueIncident(category, severity, title, detail, dedupeKey, resolved: false);
+            return;
+        }
+
+        TryEmitDirectIncident(category, severity, title, detail, dedupeKey, resolved: false);
+    }
+
+    /// <summary>标记此前通过 <paramref name="dedupeKey"/> 上报的运行期故障已恢复（未启用 Monitor 且未启用本地回退时为空操作）。</summary>
+    public void ResolveIncident(
+        string category,
+        string dedupeKey,
+        string title,
+        string? detail = null)
+    {
+        if (_reporter is not null)
+        {
+            _reporter.EnqueueIncident(category, IncidentSeverity.Info, title, detail, dedupeKey, resolved: true);
+            return;
+        }
+
+        TryEmitDirectIncident(category, IncidentSeverity.Info, title, detail, dedupeKey, resolved: true);
+    }
+
+    private void TryEmitDirectIncident(
+        string category,
+        IncidentSeverity severity,
+        string title,
+        string? detail,
+        string? dedupeKey,
+        bool resolved)
+    {
+        if (_fallbackSink is null
+            || _healthConfig is not { Fallback.Enabled: true }
+            || _identity is not { } identity
+            || string.IsNullOrWhiteSpace(category)
+            || string.IsNullOrWhiteSpace(title))
+        {
+            return;
+        }
+
+        var payload = new IncidentReportRequest
+        {
+            RunId = string.Empty,
+            Category = HealthProtoLimits.Truncate(category.Trim(), HealthProtoLimits.MaxKeyLength)!,
+            Severity = severity,
+            Title = HealthProtoLimits.Truncate(title.Trim(), HealthProtoLimits.MaxTitleLength)!,
+            Detail = HealthProtoLimits.Truncate(detail, HealthProtoLimits.MaxDetailLength),
+            DedupeKey = HealthProtoLimits.Truncate(
+                string.IsNullOrWhiteSpace(dedupeKey) ? null : dedupeKey.Trim(),
+                HealthProtoLimits.MaxKeyLength),
+            Resolved = resolved,
+            OccurredAt = DateTimeOffset.UtcNow,
+        };
+
+        _fallbackSink.OnIncidentFallback(
+            identity.BotId,
+            identity.Pid,
+            identity.SystemdUnit,
+            payload,
+            HealthFallbackMode.DirectLocal,
+            failureReason: null);
+    }
+
     public void AddConnectEventHandler()
     {
         if (_handlersAttached) return;
@@ -114,6 +469,7 @@ public class HealthMonitor : IDisposable
             _handlersAttached = true;
             _discordClient.Connected += _onConnected;
             _discordClient.Disconnected += _onDisconnected;
+            _reporter?.Start();
             _logger.Info("✅ 连接事件处理方法已添加");
         }
         catch (Exception ex)
@@ -302,9 +658,66 @@ public class HealthMonitor : IDisposable
         }
     }
     
+    private (string ConnectionState, int LatencyMs) CaptureDiscordState()
+    {
+        var status = _discordClient.ConnectionState switch
+        {
+            ConnectionState.Connected => "Connected",
+            ConnectionState.Connecting => "Connecting",
+            ConnectionState.Disconnected => "Disconnected",
+            ConnectionState.Disconnecting => "Disconnecting",
+            _ => "Unknown"
+        };
+
+        return (status, _discordClient.Latency);
+    }
+
+    private static HealthJobContext CreateJobContext(
+        string jobId,
+        string execId,
+        DateTimeOffset startedAt,
+        HealthJobOptions? options)
+    {
+        return new HealthJobContext(
+            jobId,
+            execId,
+            startedAt,
+            summary: null,
+            isImportant: options?.ImportantOnFailure ?? false,
+            nextExpectedStartAt: options?.NextExpectedStartAt,
+            hasExplicitNextExpectedStart: options?.NextExpectedStartAt is not null);
+    }
+
+    private static int ClampGraceSeconds(TimeSpan gracePeriod)
+    {
+        if (gracePeriod <= TimeSpan.Zero)
+        {
+            return 0;
+        }
+
+        return (int)Math.Clamp(Math.Ceiling(gracePeriod.TotalSeconds), 0, int.MaxValue);
+    }
+
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         RemoveConnectEventHandler();
+
+        if (_reporter is not null)
+        {
+            try
+            {
+                Task.Run(() => _reporter.StopAsync("Disposing")).Wait(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+            }
+        }
+
         _cts?.Cancel();
         try
         {
@@ -312,5 +725,30 @@ public class HealthMonitor : IDisposable
         }
         catch { }
         _cts?.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        RemoveConnectEventHandler();
+
+        if (_reporter is not null)
+        {
+            await _reporter.DisposeAsync();
+        }
+
+        _cts.Cancel();
+        try
+        {
+            await _heartbeatLoopTask.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        catch
+        {
+        }
+        _cts.Dispose();
     }
 }
