@@ -208,6 +208,7 @@ public interface IDashboardNotifier
 {
     void MarkBotDirty(string botId);
     void MarkSystemDirty();
+    void MarkPanelsDirty();
 }
 
 internal sealed class NullDashboardNotifier : IDashboardNotifier
@@ -217,6 +218,10 @@ internal sealed class NullDashboardNotifier : IDashboardNotifier
     }
 
     public void MarkSystemDirty()
+    {
+    }
+
+    public void MarkPanelsDirty()
     {
     }
 }

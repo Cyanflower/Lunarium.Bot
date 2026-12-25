@@ -125,10 +125,13 @@ internal sealed class RecordingDashboardNotifier : IDashboardNotifier
 {
     public ConcurrentQueue<string> DirtyBots { get; } = new();
     public int SystemDirtyCount;
+    public int PanelsDirtyCount;
 
     public void MarkBotDirty(string botId) => DirtyBots.Enqueue(botId);
 
     public void MarkSystemDirty() => Interlocked.Increment(ref SystemDirtyCount);
+
+    public void MarkPanelsDirty() => Interlocked.Increment(ref PanelsDirtyCount);
 }
 
 internal static class TestRegistryFactory

@@ -99,6 +99,40 @@ public static class DashboardMessageBuilder
         return (embed, refreshComponent);
     }
 
+    /// <summary>渲染通用附属监控面板 Embed（与宿主机面板保持统一 inline 网格风格）。</summary>
+    public static Embed BuildCustomPanel(PanelSnapshot panel)
+    {
+        ArgumentNullException.ThrowIfNull(panel);
+
+        var color = panel.StatusLevel switch
+        {
+            PanelStatusLevel.Ok => Color.DarkGreen,
+            PanelStatusLevel.Degraded => Color.Gold,
+            PanelStatusLevel.Critical => Color.Red,
+            PanelStatusLevel.Info => Color.Blue,
+            _ => Color.Blue,
+        };
+
+        var builder = new EmbedBuilder()
+            .WithTitle(NonEmptyOrFallback(Truncate(panel.Title, 256), panel.PanelId))
+            .WithColor(color);
+
+        if (!string.IsNullOrWhiteSpace(panel.Description))
+        {
+            builder.WithDescription(Truncate(panel.Description, HealthProtoLimits.MaxPanelDescriptionLength));
+        }
+
+        foreach (var field in panel.Fields.Take(HealthProtoLimits.MaxPanelFields))
+        {
+            builder.AddField(
+                NonEmptyOrFallback(Truncate(field.Name, HealthProtoLimits.MaxPanelFieldNameLength), "-"),
+                NonEmptyOrFallback(Truncate(field.Value, HealthProtoLimits.MaxPanelFieldValueLength), "N/A"),
+                inline: field.Inline);
+        }
+
+        return builder.Build();
+    }
+
     /// <summary>
     /// 按每条消息最多 <see cref="MaxBotsPerMessage"/> 个 Bot 渲染多 <see cref="ContainerBuilder"/> 汇总页。
     /// 每个 Bot 占一个独立 <c>Container</c>（保留状态色条），内部无分隔线与按钮；整页文本总预算 ≤ 3800 字符。

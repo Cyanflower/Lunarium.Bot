@@ -159,6 +159,7 @@ public sealed class BotRegistryAndIngressTests
             var regA = await registry1.HandleRegisterAsync(CreateRegister(botId: "BotA", binName: "BotA", startupId: "sa", pid: 101));
             await registry1.HandleRegisterAsync(CreateRegister(botId: "BotB", binName: "BotB", startupId: "sb", pid: 102));
             await registry1.SetBotListMessageIdsAsync(999UL, 888UL, [777UL, 778UL]);
+            await registry1.SetPanelMessagesAsync(999UL, 888UL, [new PanelMessageBinding { PanelKey = "BotA::pg", MessageId = 555UL }]);
             await registry1.SetSystemMessageIdAsync(999UL, 888UL, 666UL);
             await registry1.SetBotListMessageIdsAsync(999UL, 888UL, [777UL, 778UL, 779UL]);
             oldRunId = regA.AllocRunId;
@@ -195,6 +196,9 @@ public sealed class BotRegistryAndIngressTests
         var sysBinding = Assert.Single(registry2.GetGuildDashboardBindings());
         Assert.Equal(666UL, sysBinding.SystemMessageId);
         Assert.Equal([777UL, 778UL, 779UL], sysBinding.BotListMessageIds);
+        var panelBinding = Assert.Single(sysBinding.PanelMessages);
+        Assert.Equal("BotA::pg", panelBinding.PanelKey);
+        Assert.Equal(555UL, panelBinding.MessageId);
 
         // 宽限期内 BotB 尚未告警（保持 BotA 正常上报心跳）
         time.Advance(TimeSpan.FromSeconds(30));

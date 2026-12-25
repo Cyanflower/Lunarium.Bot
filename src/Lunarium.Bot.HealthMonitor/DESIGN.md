@@ -93,6 +93,7 @@ flowchart LR
 | `JobFinish` | `/api/health/job/finish` | 任务执行结束上报（成功或失败，含下次预期启动时间） |
 | `Incident` | `/api/health/incident` | 非 Job 类运行期故障上报或恢复闭环（支持 `DedupeKey` 合并） |
 | `Shutdown` | `/api/health/shutdown` | 进程优雅停机报备，Monitor 转入重启宽限态以避免发版误报 |
+| `Panel` | `/api/health/panel` | 通用附属监控面板快照上报（如无 Discord 轻探针 `PgSqlMonitor`），`NeedReRegister` 后自动重发最新快照 |
 
 ### 2.2 协议模型（DTO 与枚举）
 
@@ -730,6 +731,7 @@ Discord API 禁止在同一条消息内混用 `Embed` 与 `Component V2`，但�
 | 展示对象 | 消息形态 | 关键设计 |
 | --- | --- | --- |
 | 宿主机系统面板（频道首条固定消息） | **`Embed`** + 可选 V1「立即刷新」按钮 | 标题 `🖥️ 宿主机与服务健康监控面板`；5 行描述放 `系统信息`、报告时间（`<t:unix:f> \| <t:unix:R>`）、挂载点与纳管服务数、全局状态汇总以及单反引号 `DISK` 进度条；主体使用 3×3 inline Field：第 1 行 `OS 版本` / `内核版本` / `.Net Runtime`，第 2 行 Braille 趋势图 `CPU` / `MEM` / `SWAP`，第 3 行 `LoadAvg (1/5/15m)` / `系统运行时间` / `最近采样`（无 Embed Footer/Timestamp，除 DISK 进度条外不使用反引号/代码块） |
+| 附属监控面板（可选，介于宿主机与 Bot 汇总之间） | **`Embed`**（无按钮） | 由无 Discord 探针等经 `POST /api/health/panel` 推送快照，按 `StatusLevel` 着色，最多 12 个 inline Field；`GuildDashboardBinding.PanelMessages` 持久化消息 ID，Monitor 重启空窗期不误删，所属 Bot 被 `/monitor 移除` 后自动清理 |
 | 全部被监控 Bot（每页最多 6 个 Bot，超量自动续页） | **`ComponentBuilderV2` 多 `Container`** | 每个 Bot 占一个独立 `Container`，左侧 `AccentColor` 作健康灯（绿 `Online` / 黄 `Degraded`·`Restarting` / 红 `Offline`·`DuplicateConflict` / 灰 `Stopped`）；固定按 `BotId` 字母序排列，**无内部分隔线、无底部按钮**；单 `TextDisplay` 依次包含标题 + 3 行头部（`Unit \| 版本`、`PID \| 重启`、`运行时长 \| 最后心跳`）、指标行、定时任务摘要与活跃 Incident；单页总文本预算钳制 `≤ 3800` 字符（低于 4000 硬上限）；升级重启首次刷新自动删除旧版独立 Bot 卡片绑定 |
 
 > 规范备注：宿主机系统面板使用 `EmbedBuilder` 是对 [`project_style.md`](../../project_style.md) §6.1「不手拼 `EmbedBuilder`」的**唯一有意识例外**，原因在于 `Component V2` 尚无 inline 多列网格；所有拼装必须严格收敛在 `Dashboard/DashboardRenderer.cs` 内，Bot 汇总页及告警/交互回复一律使用 `ComponentBuilderV2` / `MessagePrefab`。

@@ -40,14 +40,36 @@ public sealed class MonitorRegistryDocument
     public List<BotRegistryEntry> Bots { get; set; } = [];
 }
 
-/// <summary>单个服务器的展示板消息绑定（宿主机面板 + 分页 Bot 汇总消息）。</summary>
+/// <summary>单个附属监控面板的消息绑定（主键 <c>BotId::PanelId</c>）。</summary>
+public sealed class PanelMessageBinding
+{
+    public string PanelKey { get; set; } = string.Empty;
+    public ulong MessageId { get; set; }
+
+    public static string BuildPanelKey(string botId, string panelId) => $"{botId}::{panelId}";
+}
+
+/// <summary>单个服务器的展示板消息绑定（宿主机面板 + 附属监控面板 + 分页 Bot 汇总消息）。</summary>
 public sealed class GuildDashboardBinding
 {
     public ulong GuildId { get; set; }
     public ulong ChannelId { get; set; }
     public ulong SystemMessageId { get; set; }
+    public List<PanelMessageBinding> PanelMessages { get; set; } = [];
     public List<ulong> BotListMessageIds { get; set; } = [];
 }
+
+/// <summary>单个附属监控面板的最新运行态快照。</summary>
+public sealed record PanelSnapshot(
+    string PanelKey,
+    string BotId,
+    string PanelId,
+    string Title,
+    PanelStatusLevel StatusLevel,
+    string? Description,
+    IReadOnlyList<PanelFieldSpec> Fields,
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset ReceivedAt);
 
 /// <summary>单个已发现 Bot 的持久化元数据。</summary>
 public sealed class BotRegistryEntry

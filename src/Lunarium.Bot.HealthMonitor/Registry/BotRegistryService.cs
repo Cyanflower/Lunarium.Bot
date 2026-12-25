@@ -763,6 +763,80 @@ public sealed class BotRegistryService
         return new HealthAckResponse { Accepted = true };
     }
 
+    /// <summary>处理 <c>POST /api/health/panel</c>（保存最新附属监控面板快照并触发面板脏刷新）。</summary>
+    public Task<HealthAckResponse> HandlePanelAsync(
+        PanelReportRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var now = _timeProvider.GetUtcNow();
+        var panelId = HealthProtoLimits.Truncate(request.PanelId.Trim(), HealthProtoLimits.MaxKeyLength)!;
+        var title = HealthProtoLimits.Truncate(request.Title.Trim(), HealthProtoLimits.MaxTitleLength)!;
+        var description = HealthProtoLimits.Truncate(request.Description, HealthProtoLimits.MaxPanelDescriptionLength);
+
+        var fields = new List<PanelFieldSpec>();
+        if (request.Fields is { Count: > 0 })
+        {
+            foreach (var field in request.Fields)
+            {
+                if (fields.Count >= HealthProtoLimits.MaxPanelFields)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(field.Name) || string.IsNullOrWhiteSpace(field.Value))
+                {
+                    continue;
+                }
+
+                fields.Add(new PanelFieldSpec
+                {
+                    Name = HealthProtoLimits.Truncate(field.Name.Trim(), HealthProtoLimits.MaxPanelFieldNameLength)!,
+                    Value = HealthProtoLimits.Truncate(field.Value, HealthProtoLimits.MaxPanelFieldValueLength)!,
+                    Inline = field.Inline,
+                });
+            }
+        }
+
+        lock (_lock)
+        {
+            if (!TryGetBotByRunIdLocked(request.RunId, out var state))
+            {
+                return Task.FromResult(new HealthAckResponse
+                {
+                    Accepted = false,
+                    NeedReRegister = true,
+                    Message = "RunId 已失效，请重新注册。",
+                });
+            }
+
+            if (!state.Panels.ContainsKey(panelId) && state.Panels.Count >= HealthProtoLimits.MaxPanelsPerBot)
+            {
+                return Task.FromResult(new HealthAckResponse
+                {
+                    Accepted = false,
+                    Message = $"单个 Bot 的附属面板数量已达上限 {HealthProtoLimits.MaxPanelsPerBot}。",
+                });
+            }
+
+            var panelKey = PanelMessageBinding.BuildPanelKey(state.BotId, panelId);
+            state.Panels[panelId] = new PanelSnapshot(
+                panelKey,
+                state.BotId,
+                panelId,
+                title,
+                request.StatusLevel,
+                description,
+                fields,
+                request.UpdatedAt == default ? now : request.UpdatedAt,
+                now);
+        }
+
+        _dashboardNotifier.MarkPanelsDirty();
+        return Task.FromResult(new HealthAckResponse { Accepted = true });
+    }
+
     /// <summary>处理 <c>POST /api/health/shutdown</c>。</summary>
     public Task<HealthAckResponse> HandleShutdownAsync(
         BotShutdownRequest request,
@@ -1085,16 +1159,56 @@ public sealed class BotRegistryService
     {
         lock (_lock)
         {
-            var existingBotIds = _guildDashboards.TryGetValue(guildId, out var existing)
-                && existing.ChannelId == channelId
-                ? [.. existing.BotListMessageIds]
-                : new List<ulong>();
+            var sameChannel = _guildDashboards.TryGetValue(guildId, out var existing) && existing.ChannelId == channelId;
+            var existingBotIds = sameChannel ? [.. existing!.BotListMessageIds] : new List<ulong>();
+            var existingPanels = sameChannel ? ClonePanelBindings(existing!.PanelMessages) : [];
 
             _guildDashboards[guildId] = new GuildDashboardBinding
             {
                 GuildId = guildId,
                 ChannelId = channelId,
                 SystemMessageId = messageId,
+                PanelMessages = existingPanels,
+                BotListMessageIds = existingBotIds,
+            };
+            PersistSnapshotLocked();
+        }
+
+        await FlushSafeAsync();
+    }
+
+    public async Task SetPanelMessagesAsync(ulong guildId, ulong channelId, IReadOnlyList<PanelMessageBinding> panelMessages)
+    {
+        ArgumentNullException.ThrowIfNull(panelMessages);
+
+        var sanitized = new List<PanelMessageBinding>(panelMessages.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in panelMessages)
+        {
+            if (string.IsNullOrWhiteSpace(item.PanelKey) || item.MessageId == 0)
+            {
+                continue;
+            }
+
+            var key = item.PanelKey.Trim();
+            if (seen.Add(key))
+            {
+                sanitized.Add(new PanelMessageBinding { PanelKey = key, MessageId = item.MessageId });
+            }
+        }
+
+        lock (_lock)
+        {
+            var sameChannel = _guildDashboards.TryGetValue(guildId, out var existing) && existing.ChannelId == channelId;
+            var existingSystemId = sameChannel ? existing!.SystemMessageId : 0UL;
+            var existingBotIds = sameChannel ? [.. existing!.BotListMessageIds] : new List<ulong>();
+
+            _guildDashboards[guildId] = new GuildDashboardBinding
+            {
+                GuildId = guildId,
+                ChannelId = channelId,
+                SystemMessageId = existingSystemId,
+                PanelMessages = sanitized,
                 BotListMessageIds = existingBotIds,
             };
             PersistSnapshotLocked();
@@ -1119,22 +1233,33 @@ public sealed class BotRegistryService
 
         lock (_lock)
         {
-            var existingSystemId = _guildDashboards.TryGetValue(guildId, out var existing)
-                && existing.ChannelId == channelId
-                ? existing.SystemMessageId
-                : 0UL;
+            var sameChannel = _guildDashboards.TryGetValue(guildId, out var existing) && existing.ChannelId == channelId;
+            var existingSystemId = sameChannel ? existing!.SystemMessageId : 0UL;
+            var existingPanels = sameChannel ? ClonePanelBindings(existing!.PanelMessages) : [];
 
             _guildDashboards[guildId] = new GuildDashboardBinding
             {
                 GuildId = guildId,
                 ChannelId = channelId,
                 SystemMessageId = existingSystemId,
+                PanelMessages = existingPanels,
                 BotListMessageIds = sanitized,
             };
             PersistSnapshotLocked();
         }
 
         await FlushSafeAsync();
+    }
+
+    public IReadOnlyList<PanelSnapshot> GetAllPanelSnapshots()
+    {
+        lock (_lock)
+        {
+            return _bots.Values
+                .SelectMany(b => b.Panels.Values)
+                .OrderBy(p => p.PanelKey, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
     }
 
     public async Task ClearLegacyBotCardBindingsAsync()
@@ -1206,6 +1331,7 @@ public sealed class BotRegistryService
                     GuildId = b.GuildId,
                     ChannelId = b.ChannelId,
                     SystemMessageId = b.SystemMessageId,
+                    PanelMessages = ClonePanelBindings(b.PanelMessages),
                     BotListMessageIds = [.. b.BotListMessageIds],
                 })
                 .ToList();
@@ -1230,6 +1356,7 @@ public sealed class BotRegistryService
             {
                 if (binding.GuildId != 0)
                 {
+                    binding.PanelMessages ??= [];
                     binding.BotListMessageIds ??= [];
                     _guildDashboards[binding.GuildId] = binding;
                 }
@@ -1309,6 +1436,7 @@ public sealed class BotRegistryService
                     GuildId = g.GuildId,
                     ChannelId = g.ChannelId,
                     SystemMessageId = g.SystemMessageId,
+                    PanelMessages = ClonePanelBindings(g.PanelMessages),
                     BotListMessageIds = [.. g.BotListMessageIds],
                 })
                 .ToList(),
@@ -1350,6 +1478,12 @@ public sealed class BotRegistryService
 
         _store.Set(doc);
     }
+
+    private static List<PanelMessageBinding> ClonePanelBindings(List<PanelMessageBinding> source) =>
+        source
+            .Where(p => !string.IsNullOrWhiteSpace(p.PanelKey) && p.MessageId != 0)
+            .Select(p => new PanelMessageBinding { PanelKey = p.PanelKey, MessageId = p.MessageId })
+            .ToList();
 
     private async Task FlushSafeAsync()
     {
@@ -1609,6 +1743,7 @@ public sealed class BotRegistryService
         public long Generation { get; set; }
         public HeartbeatSnapshot? LatestHeartbeat { get; set; }
         public List<BotCardBinding> CardMessages { get; set; } = [];
+        public Dictionary<string, PanelSnapshot> Panels { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, JobState> Jobs { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, ActiveIncidentState> ActiveIncidents { get; } = new(StringComparer.Ordinal);
         public RingBuffer<JobHistoryRecord> JobHistory { get; } = new(Math.Max(1, jobHistoryCapacity));

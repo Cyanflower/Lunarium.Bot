@@ -15,7 +15,7 @@ public sealed class DashboardAndSparklineTests
     {
         private ulong _nextId = 1000;
 
-        public List<(ulong ChannelId, Embed Embed, MessageComponent Components)> SentEmbeds { get; } = [];
+        public List<(ulong ChannelId, Embed Embed, MessageComponent? Components)> SentEmbeds { get; } = [];
         public List<(ulong ChannelId, ulong MessageId, Embed Embed)> EditedEmbeds { get; } = [];
         public List<(ulong ChannelId, MessageComponent Components)> SentComponents { get; } = [];
         public List<(ulong ChannelId, ulong MessageId, MessageComponent Components)> EditedComponents { get; } = [];
@@ -23,14 +23,14 @@ public sealed class DashboardAndSparklineTests
 
         public HashSet<ulong> MissingMessageIds { get; } = [];
 
-        public Task<ulong?> SendEmbedAsync(ulong channelId, Embed embed, MessageComponent components, CancellationToken cancellationToken)
+        public Task<ulong?> SendEmbedAsync(ulong channelId, Embed embed, MessageComponent? components, CancellationToken cancellationToken)
         {
             var id = ++_nextId;
             SentEmbeds.Add((channelId, embed, components));
             return Task.FromResult<ulong?>(id);
         }
 
-        public Task<DashboardEditOutcome> EditEmbedAsync(ulong channelId, ulong messageId, Embed embed, MessageComponent components, CancellationToken cancellationToken)
+        public Task<DashboardEditOutcome> EditEmbedAsync(ulong channelId, ulong messageId, Embed embed, MessageComponent? components, CancellationToken cancellationToken)
         {
             if (MissingMessageIds.Contains(messageId))
             {
@@ -449,5 +449,79 @@ public sealed class DashboardAndSparklineTests
         var rebuiltBinding = Assert.Single(registry.GetGuildDashboardBindings());
         Assert.NotEqual(sysBinding.SystemMessageId, rebuiltBinding.SystemMessageId);
         Assert.NotEqual(page1Id, Assert.Single(rebuiltBinding.BotListMessageIds));
+    }
+
+    [Fact]
+    public async Task DashboardRenderer_ManagesCustomPanels_PreservesAcrossRestartGap_AndDeletesOnBotRemove()
+    {
+        using var dir = new TempDirectory();
+        var configLoader = CreateConfigLoader(dir, guildId: 100UL, dashId: 200UL, alertId: 300UL);
+        await using var store = TestRegistryFactory.CreateStore(dir, "PanelDashRegistry");
+        var dirtyQueue = new DashboardDirtyQueue();
+        var registry = new BotRegistryService(
+            TestLoggers.Create(),
+            store,
+            configLoader.Value.MonitorOptions,
+            new FakeLivenessChecker(),
+            new RecordingAlertSink(),
+            dirtyQueue);
+        var metrics = new HostMetricsService(TestLoggers.Create(), new StaticSampler(), dirtyQueue, configLoader.Value.MonitorOptions);
+        metrics.SampleOnce();
+
+        var reg = await registry.HandleRegisterAsync(new BotRegisterRequest
+        {
+            BotId = "PgMonitor",
+            BinName = "Lunarium.Bot.PgSqlMonitor",
+            Version = "v1",
+            StartupId = "s-pg",
+            Pid = 321,
+            StartedAt = DateTimeOffset.UtcNow,
+        });
+
+        var gateway = new FakeDashboardGateway();
+        await using var renderer = new DashboardRenderer(
+            TestLoggers.Create(),
+            configLoader,
+            registry,
+            metrics,
+            dirtyQueue,
+            gateway);
+
+        // 1. 预置重启后的空窗期绑定（Bot 尚未重新推送面板）：不应误删旧面板消息 5555
+        await registry.SetPanelMessagesAsync(100UL, 200UL, [new PanelMessageBinding { PanelKey = "PgMonitor::pgsql-primary", MessageId = 5555UL }]);
+        await renderer.RefreshAllAsync();
+        Assert.Empty(gateway.DeletedMessages);
+        var gapBinding = Assert.Single(registry.GetGuildDashboardBindings());
+        Assert.Single(gapBinding.PanelMessages);
+        Assert.Equal(5555UL, gapBinding.PanelMessages[0].MessageId);
+
+        // 2. 上报面板快照：应原地编辑 5555（不重发新 Embed）
+        var ack = await registry.HandlePanelAsync(new PanelReportRequest
+        {
+            RunId = reg.AllocRunId,
+            PanelId = "pgsql-primary",
+            Title = "🐘 PostgreSQL 性能与健康监控面板",
+            StatusLevel = PanelStatusLevel.Ok,
+            Description = "运行正常",
+            Fields = [new PanelFieldSpec { Name = "TPS", Value = "88/s", Inline = true }],
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        Assert.True(ack.Accepted);
+        await renderer.FlushDirtyAsync();
+        Assert.Contains(gateway.EditedEmbeds, e => e.MessageId == 5555UL && e.Embed.Title == "🐘 PostgreSQL 性能与健康监控面板");
+        Assert.Single(gateway.SentEmbeds); // 只有宿主机面板是新发的
+
+        // 3. 面板 404 重建
+        gateway.MissingMessageIds.Add(5555UL);
+        await renderer.RefreshAllAsync();
+        var rebuiltPanel = Assert.Single(Assert.Single(registry.GetGuildDashboardBindings()).PanelMessages);
+        Assert.NotEqual(5555UL, rebuiltPanel.MessageId);
+
+        // 4. 移除所属 Bot：自动删除对应面板消息并清空绑定
+        Assert.True(await registry.RemoveBotAsync("PgMonitor"));
+        gateway.DeletedMessages.Clear();
+        await renderer.RefreshAllAsync();
+        Assert.Contains((200UL, rebuiltPanel.MessageId), gateway.DeletedMessages);
+        Assert.Empty(Assert.Single(registry.GetGuildDashboardBindings()).PanelMessages);
     }
 }

@@ -25,8 +25,8 @@ internal enum DashboardEditOutcome
 /// <summary>展示板 Discord REST 网关抽象（便于单测 mock）。</summary>
 internal interface IDashboardDiscordGateway
 {
-    Task<ulong?> SendEmbedAsync(ulong channelId, Embed embed, MessageComponent components, CancellationToken cancellationToken);
-    Task<DashboardEditOutcome> EditEmbedAsync(ulong channelId, ulong messageId, Embed embed, MessageComponent components, CancellationToken cancellationToken);
+    Task<ulong?> SendEmbedAsync(ulong channelId, Embed embed, MessageComponent? components, CancellationToken cancellationToken);
+    Task<DashboardEditOutcome> EditEmbedAsync(ulong channelId, ulong messageId, Embed embed, MessageComponent? components, CancellationToken cancellationToken);
     Task<ulong?> SendComponentsAsync(ulong channelId, MessageComponent components, CancellationToken cancellationToken);
     Task<DashboardEditOutcome> EditComponentsAsync(ulong channelId, ulong messageId, MessageComponent components, CancellationToken cancellationToken);
     Task DeleteMessageAsync(ulong channelId, ulong messageId, CancellationToken cancellationToken);
@@ -73,7 +73,7 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsync
     public async Task<ulong?> SendEmbedAsync(
         ulong channelId,
         Embed embed,
-        MessageComponent components,
+        MessageComponent? components,
         CancellationToken cancellationToken)
     {
         try
@@ -105,7 +105,7 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsync
         ulong channelId,
         ulong messageId,
         Embed embed,
-        MessageComponent components,
+        MessageComponent? components,
         CancellationToken cancellationToken)
     {
         try
@@ -390,23 +390,23 @@ public sealed class DashboardRenderer : IAsyncDisposable
         _logger.Info("展示板渲染器已停止");
     }
 
-    /// <summary>立即全量刷新所有已配置服务器的宿主机面板与全部 Bot 汇总页。</summary>
+    /// <summary>立即全量刷新所有已配置服务器的宿主机面板、附属面板与全部 Bot 汇总页。</summary>
     public async Task RefreshAllAsync(CancellationToken cancellationToken = default)
     {
         _dirtyQueue.Drain();
-        await RefreshCoreAsync(refreshSystem: true, refreshBots: true, cancellationToken);
+        await RefreshCoreAsync(refreshSystem: true, refreshPanels: true, refreshBots: true, cancellationToken);
     }
 
     /// <summary>消费当前脏标记并按需局部刷新。</summary>
     public async Task FlushDirtyAsync(CancellationToken cancellationToken = default)
     {
-        var (systemDirty, dirtyBotIds) = _dirtyQueue.Drain();
-        if (!systemDirty && dirtyBotIds.Count == 0)
+        var (systemDirty, panelsDirty, dirtyBotIds) = _dirtyQueue.Drain();
+        if (!systemDirty && !panelsDirty && dirtyBotIds.Count == 0)
         {
             return;
         }
 
-        await RefreshCoreAsync(systemDirty, refreshBots: dirtyBotIds.Count > 0, cancellationToken);
+        await RefreshCoreAsync(systemDirty, panelsDirty, refreshBots: dirtyBotIds.Count > 0, cancellationToken);
     }
 
     public async ValueTask DisposeAsync()
@@ -475,13 +475,14 @@ public sealed class DashboardRenderer : IAsyncDisposable
 
     private async Task RefreshCoreAsync(
         bool refreshSystem,
+        bool refreshPanels,
         bool refreshBots,
         CancellationToken cancellationToken)
     {
         await _refreshLock.WaitAsync(cancellationToken);
         try
         {
-            if (refreshSystem && refreshBots)
+            if (refreshSystem && refreshPanels && refreshBots)
             {
                 // 避免全量周期刷新刚拿锁时，又与同时入队的脏标记产生背靠背重复刷新。
                 _dirtyQueue.Drain();
@@ -495,6 +496,8 @@ public sealed class DashboardRenderer : IAsyncDisposable
 
             var now = _timeProvider.GetUtcNow();
             var allBots = _registry.GetAllSnapshots();
+            var allPanels = refreshPanels ? _registry.GetAllPanelSnapshots() : [];
+            var activeBotIds = new HashSet<string>(allBots.Select(b => b.BotId), StringComparer.Ordinal);
             var systemBindings = _registry.GetGuildDashboardBindings()
                 .ToDictionary(b => b.GuildId);
 
@@ -503,6 +506,14 @@ public sealed class DashboardRenderer : IAsyncDisposable
             {
                 var metrics = _hostMetrics.GetSnapshot();
                 systemPayload = DashboardMessageBuilder.BuildSystemDashboard(metrics, allBots, now);
+            }
+
+            List<(PanelSnapshot Snapshot, Embed Embed)>? panelPayloads = null;
+            if (refreshPanels)
+            {
+                panelPayloads = allPanels
+                    .Select(p => (p, DashboardMessageBuilder.BuildCustomPanel(p)))
+                    .ToList();
             }
 
             IReadOnlyList<MessageComponent>? botPages = null;
@@ -526,6 +537,11 @@ public sealed class DashboardRenderer : IAsyncDisposable
                     await UpsertSystemMessageAsync(guildId, channelId, existingBinding, sys.Embed, sys.RefreshComponent, cancellationToken);
                 }
 
+                if (panelPayloads is not null)
+                {
+                    await UpsertPanelsAsync(guildId, channelId, existingBinding, panelPayloads, activeBotIds, cancellationToken);
+                }
+
                 if (botPages is not null)
                 {
                     await UpsertBotPagesAsync(guildId, channelId, existingBinding, botPages, cancellationToken);
@@ -538,6 +554,124 @@ public sealed class DashboardRenderer : IAsyncDisposable
         {
             _refreshLock.Release();
         }
+    }
+
+    private async Task UpsertPanelsAsync(
+        ulong guildId,
+        ulong channelId,
+        GuildDashboardBinding? existing,
+        IReadOnlyList<(PanelSnapshot Snapshot, Embed Embed)> panels,
+        IReadOnlySet<string> activeBotIds,
+        CancellationToken cancellationToken)
+    {
+        List<PanelMessageBinding> existingBindings;
+        var channelChanged = existing is not null && existing.ChannelId != 0 && existing.ChannelId != channelId;
+        if (channelChanged)
+        {
+            foreach (var old in existing!.PanelMessages)
+            {
+                if (old.MessageId != 0)
+                {
+                    await _gateway.DeleteMessageAsync(existing.ChannelId, old.MessageId, cancellationToken);
+                }
+            }
+
+            existingBindings = [];
+        }
+        else
+        {
+            existingBindings = existing?.PanelMessages is { Count: > 0 } items
+                ? items.Select(p => new PanelMessageBinding { PanelKey = p.PanelKey, MessageId = p.MessageId }).ToList()
+                : [];
+        }
+
+        var existingMap = existingBindings.ToDictionary(b => b.PanelKey, b => b.MessageId, StringComparer.Ordinal);
+        var updatedBindings = new List<PanelMessageBinding>();
+        var currentKeys = new HashSet<string>(StringComparer.Ordinal);
+        var botsWithPanels = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var (snapshot, embed) in panels)
+        {
+            currentKeys.Add(snapshot.PanelKey);
+            botsWithPanels.Add(snapshot.BotId);
+
+            if (existingMap.TryGetValue(snapshot.PanelKey, out var existingId) && existingId != 0)
+            {
+                var outcome = await _gateway.EditEmbedAsync(channelId, existingId, embed, components: null, cancellationToken);
+                if (outcome != DashboardEditOutcome.NotFound)
+                {
+                    updatedBindings.Add(new PanelMessageBinding { PanelKey = snapshot.PanelKey, MessageId = existingId });
+                    continue;
+                }
+
+                _logger.Warning(
+                    "附属监控面板消息丢失（404），正在重建: GuildId={GuildId}, ChannelId={ChannelId}, PanelKey={PanelKey}, OldMessageId={MessageId}",
+                    guildId, channelId, snapshot.PanelKey, existingId);
+            }
+
+            var sentId = await _gateway.SendEmbedAsync(channelId, embed, components: null, cancellationToken);
+            if (sentId is > 0)
+            {
+                updatedBindings.Add(new PanelMessageBinding { PanelKey = snapshot.PanelKey, MessageId = sentId.Value });
+            }
+        }
+
+        // 防误删：仅在所属 Bot 已不在注册表，或该 Bot 已上报了新面板集合且不再包含该 PanelKey 时才删除旧消息；
+        // Monitor 刚重启、Bot 尚未重发面板快照的空窗期保留持久化绑定，确保面板顺序固定在宿主机面板与 Bot 汇总卡之间。
+        foreach (var old in existingBindings)
+        {
+            if (currentKeys.Contains(old.PanelKey))
+            {
+                continue;
+            }
+
+            var ownerBotId = ExtractBotIdFromPanelKey(old.PanelKey);
+            var ownerRemoved = ownerBotId is not null && !activeBotIds.Contains(ownerBotId);
+            var ownerReplacedPanels = ownerBotId is not null && botsWithPanels.Contains(ownerBotId);
+
+            if (ownerRemoved || ownerReplacedPanels)
+            {
+                if (old.MessageId != 0)
+                {
+                    await _gateway.DeleteMessageAsync(channelId, old.MessageId, cancellationToken);
+                }
+            }
+            else
+            {
+                updatedBindings.Add(old);
+            }
+        }
+
+        var changed = channelChanged
+            || existingBindings.Count != updatedBindings.Count
+            || !existingBindings.OrderBy(b => b.PanelKey, StringComparer.Ordinal)
+                .SequenceEqual(
+                    updatedBindings.OrderBy(b => b.PanelKey, StringComparer.Ordinal),
+                    PanelMessageBindingComparer.Instance);
+
+        if (changed)
+        {
+            await _registry.SetPanelMessagesAsync(guildId, channelId, updatedBindings);
+        }
+    }
+
+    private static string? ExtractBotIdFromPanelKey(string panelKey)
+    {
+        var idx = panelKey.IndexOf("::", StringComparison.Ordinal);
+        return idx > 0 ? panelKey[..idx] : null;
+    }
+
+    private sealed class PanelMessageBindingComparer : IEqualityComparer<PanelMessageBinding>
+    {
+        public static readonly PanelMessageBindingComparer Instance = new();
+
+        public bool Equals(PanelMessageBinding? x, PanelMessageBinding? y) =>
+            x is not null && y is not null
+            && string.Equals(x.PanelKey, y.PanelKey, StringComparison.Ordinal)
+            && x.MessageId == y.MessageId;
+
+        public int GetHashCode(PanelMessageBinding obj) =>
+            HashCode.Combine(StringComparer.Ordinal.GetHashCode(obj.PanelKey), obj.MessageId);
     }
 
     private async Task UpsertSystemMessageAsync(

@@ -91,6 +91,12 @@ public sealed class HealthIngressServer : IAsyncDisposable
             HandleIncidentAsync);
 
         _server.MapPost(
+            HealthProtoRoutes.Panel,
+            HealthProtoJson.Context.PanelReportRequest,
+            HealthProtoJson.Context.HealthAckResponse,
+            HandlePanelAsync);
+
+        _server.MapPost(
             HealthProtoRoutes.Shutdown,
             HealthProtoJson.Context.BotShutdownRequest,
             HealthProtoJson.Context.HealthAckResponse,
@@ -218,6 +224,21 @@ public sealed class HealthIngressServer : IAsyncDisposable
         }
 
         var response = await _registry.HandleIncidentAsync(request, cancellationToken);
+        return RpcResult<HealthAckResponse>.Ok(response);
+    }
+
+    private async Task<RpcResult<HealthAckResponse>> HandlePanelAsync(
+        PanelReportRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.RunId)
+            || string.IsNullOrWhiteSpace(request.PanelId)
+            || string.IsNullOrWhiteSpace(request.Title))
+        {
+            return BadRequestAck("RunId、PanelId 与 Title 不能为空。");
+        }
+
+        var response = await _registry.HandlePanelAsync(request, cancellationToken);
         return RpcResult<HealthAckResponse>.Ok(response);
     }
 
