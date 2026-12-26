@@ -390,28 +390,51 @@ public static class ModerationCardBuilder
     /// <summary>发往用户的温和提醒 DM 卡（第 1~3 档，以系统名义发送，不暴露任何管理员信息）。</summary>
     public static MessageComponent BuildDmReminderCard(DmReminderPayload payload)
     {
+        var (accentColor, heading, introLine, actionLine, resetLine) = payload.AppliedTier switch
+        {
+            <= 1 => (
+                new Color(0x58B9FF),
+                "### 💬 论坛互动节奏小提示",
+                "你好呀，系统留意到你近期在论坛中的互动频率偏高，这里善意提醒一下，希望能让社区里更多作品和讨论都有被看到的机会：",
+                $"仅作温和提醒，**不影响正常发言**（当前第 {payload.AppliedTier} / {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒）",
+                $"只要从现在起连续 {payload.CleanResetDays} 天保持正常互动节奏，本次提醒记录就会自动清零。"),
+            2 => (
+                Color.Teal,
+                "### 💬 论坛互动节奏提醒",
+                "你好呀，系统再次留意到你近期的论坛互动频率偏高，麻烦稍微放慢一下发帖或顶帖的间隔哦：",
+                $"仍为温和提醒，**不影响正常发言**（当前第 {payload.AppliedTier} / {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒）",
+                $"只要从现在起连续 {payload.CleanResetDays} 天保持正常互动节奏，此前的提醒记录都会自动清零。"),
+            _ => (
+                Color.Gold,
+                $"### 📌 论坛互动节奏提醒（第 {payload.AppliedTier} 次）",
+                "你好呀，系统近期已经多次检测到你的论坛互动频率偏高。本次仍是最后一次温和提醒，不会限制发言，但之后就需要特别留意一下频率啦：",
+                $"最后一次温和提醒，**本次仍不影响正常发言**（当前第 {payload.AppliedTier} / {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒）",
+                $"只要从现在起连续 {payload.CleanResetDays} 天保持正常互动节奏，累计提醒记录就会自动清零。"),
+        };
+
         var sb = new StringBuilder();
-        sb.AppendLine($"你在论坛中的近期发言触发了社区秩序规则：**{payload.PrimaryRule.DescribeForPublicity()}**。");
-        sb.AppendLine($"- 说明: {Flatten(payload.Reason, 240)}");
-        sb.AppendLine($"- 本次处理: **温和提醒 + 记入违规记录**（第 {payload.AppliedTier} / {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒）");
+        sb.AppendLine(introLine);
+        sb.AppendLine();
+        sb.AppendLine($"- **触发情形**：{payload.PrimaryRule.DescribeForUserTitle()}（{Flatten(payload.Reason, 240)}）");
+        sb.AppendLine($"- **本次处理**：{actionLine}");
 
         if (!string.IsNullOrWhiteSpace(payload.ThreadPenaltySummary))
         {
-            sb.AppendLine($"- 涉事帖子处理: {payload.ThreadPenaltySummary}");
+            sb.AppendLine($"- **涉事帖子处理**：{payload.ThreadPenaltySummary}");
         }
 
-        sb.AppendLine($"- 升级提示: {payload.NextEscalationHint}");
-        sb.AppendLine($"- 清零机制: 自本次记录起连续 {payload.CleanResetDays} 天无新违规，违规次数将自动清零。");
+        sb.AppendLine($"- **后续说明**：{payload.NextEscalationHint}");
+        sb.AppendLine($"- **记录清零**：{resetLine}");
 
         var hasAppealChannel = payload.AppealChannelId != 0;
         var footerText = hasAppealChannel
-            ? $"-# 本消息由社区风控系统自动发送；如果对该结果有异议，请前往 <#{payload.AppealChannelId}> 联系管理。"
-            : "-# 本消息由社区风控系统自动发送；如有异议请通过社区工单申诉。";
+            ? $"-# 本消息由社区风控系统自动发送。如果是正常交流被系统误判，或想了解具体节奏建议，随时可以点下方按钮前往 <#{payload.AppealChannelId}> 联系管理，我们会尽快核实。"
+            : "-# 本消息由社区风控系统自动发送。如果是正常交流被系统误判，或对规则有疑问，欢迎随时通过社区工单联系管理核实。";
 
         return new ComponentBuilderV2().WithContainer(container =>
         {
-            container.WithAccentColor(Color.Gold);
-            container.WithTextDisplay("### 📌 论坛秩序提醒");
+            container.WithAccentColor(accentColor);
+            container.WithTextDisplay(heading);
             container.WithSeparator();
             container.WithTextDisplay(sb.ToString());
             container.WithSeparator();

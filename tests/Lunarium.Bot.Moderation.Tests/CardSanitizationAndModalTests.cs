@@ -8,6 +8,69 @@ namespace Lunarium.Bot.Moderation.Tests;
 public sealed class CardSanitizationAndModalTests
 {
     [Fact]
+    public void BuildDmReminderCard_UsesTieredColorsHeadingsAndNeutralUserDescriptions()
+    {
+        var tier1 = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
+            GuildId: 10001,
+            UserId: 1,
+            AppliedTier: 1,
+            PrimaryRule: ModerationRuleKind.NonOpSingleThreadFreq,
+            Reason: ModerationRuleKind.NonOpSingleThreadFreq.DescribeForUserNotice(),
+            ThreadPenaltySummary: null,
+            NextEscalationHint: PunishmentTierTable.GetSpec(1).NextEscalationHint,
+            CleanResetDays: 7));
+        var tier1Container = Assert.IsType<ContainerComponent>(Assert.Single(tier1.Components));
+        Assert.Equal(new Color(0x58B9FF), tier1Container.AccentColor);
+        var tier1Text = CollectAllTextDisplays(tier1);
+        Assert.Contains("### 💬 论坛互动节奏小提示", tier1Text);
+        Assert.Contains("单帖高频顶帖", tier1Text);
+        Assert.Contains("不影响正常发言", tier1Text);
+
+        var tier2 = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
+            GuildId: 10001,
+            UserId: 1,
+            AppliedTier: 2,
+            PrimaryRule: ModerationRuleKind.OpOldMultiThreadRhythm,
+            Reason: ModerationRuleKind.OpOldMultiThreadRhythm.DescribeForUserNotice(),
+            ThreadPenaltySummary: null,
+            NextEscalationHint: PunishmentTierTable.GetSpec(2).NextEscalationHint,
+            CleanResetDays: 7));
+        var tier2Container = Assert.IsType<ContainerComponent>(Assert.Single(tier2.Components));
+        Assert.Equal(Color.Teal, tier2Container.AccentColor);
+        var tier2Text = CollectAllTextDisplays(tier2);
+        Assert.Contains("### 💬 论坛互动节奏提醒", tier2Text);
+        Assert.Contains("多篇老帖集中捞帖", tier2Text);
+        Assert.Contains("此前的提醒记录都会自动清零", tier2Text);
+
+        var tier3 = ModerationCardBuilder.BuildDmReminderCard(new DmReminderPayload(
+            GuildId: 10001,
+            UserId: 1,
+            AppliedTier: 3,
+            PrimaryRule: ModerationRuleKind.ScriptPatternSuspected,
+            Reason: ModerationRuleKind.ScriptPatternSuspected.DescribeForUserNotice(),
+            ThreadPenaltySummary: null,
+            NextEscalationHint: PunishmentTierTable.GetSpec(3).NextEscalationHint,
+            CleanResetDays: 7));
+        var tier3Container = Assert.IsType<ContainerComponent>(Assert.Single(tier3.Components));
+        Assert.Equal(Color.Gold, tier3Container.AccentColor);
+        var tier3Text = CollectAllTextDisplays(tier3);
+        Assert.Contains("### 📌 论坛互动节奏提醒（第 3 次）", tier3Text);
+        Assert.Contains("最后一次温和提醒", tier3Text);
+        Assert.Contains("累计提醒记录就会自动清零", tier3Text);
+
+        foreach (var kind in Enum.GetValues<ModerationRuleKind>())
+        {
+            var title = kind.DescribeForUserTitle();
+            var notice = kind.DescribeForUserNotice();
+            Assert.False(string.IsNullOrWhiteSpace(title));
+            Assert.False(string.IsNullOrWhiteSpace(notice));
+            Assert.DoesNotContain("A/B", notice, StringComparison.Ordinal);
+            Assert.DoesNotContain("保护底线", notice, StringComparison.Ordinal);
+            Assert.DoesNotContain("纯水", notice, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void PublicityCard_NeverLeaksStaffId_CaseId_OrThreadLinks()
     {
         var payload = new PublicityPayload(
@@ -53,11 +116,11 @@ public sealed class CardSanitizationAndModalTests
             UserId: 777,
             AppliedTier: 1,
             PrimaryRule: ModerationRuleKind.OpNewThreadFreq,
-            Reason: "新帖超频",
+            Reason: ModerationRuleKind.OpNewThreadFreq.DescribeForUserNotice(),
             ThreadPenaltySummary: null,
-            NextEscalationHint: "第 1/3 次温和提醒",
+            NextEscalationHint: PunishmentTierTable.GetSpec(1).NextEscalationHint,
             CleanResetDays: 7));
-        Assert.Contains("如有异议请通过社区工单申诉", CollectAllTextDisplays(dmDefault));
+        Assert.Contains("欢迎随时通过社区工单联系管理核实", CollectAllTextDisplays(dmDefault));
         Assert.Empty(CollectButtons(dmDefault));
 
         // 已配置时 DM 与公示卡均渲染 <#{appealChannelId}> 与 Link 按钮
@@ -66,13 +129,13 @@ public sealed class CardSanitizationAndModalTests
             UserId: 777,
             AppliedTier: 1,
             PrimaryRule: ModerationRuleKind.OpNewThreadFreq,
-            Reason: "新帖超频",
+            Reason: ModerationRuleKind.OpNewThreadFreq.DescribeForUserNotice(),
             ThreadPenaltySummary: null,
-            NextEscalationHint: "第 1/3 次温和提醒",
+            NextEscalationHint: PunishmentTierTable.GetSpec(1).NextEscalationHint,
             CleanResetDays: 7,
             AppealChannelId: appealChannelId));
         var dmText = CollectAllTextDisplays(dmWithAppeal);
-        Assert.Contains($"如果对该结果有异议，请前往 <#{appealChannelId}> 联系管理。", dmText);
+        Assert.Contains($"随时可以点下方按钮前往 <#{appealChannelId}> 联系管理，我们会尽快核实。", dmText);
         var dmBtn = Assert.Single(CollectButtons(dmWithAppeal));
         Assert.Equal(ButtonStyle.Link, dmBtn.Style);
         Assert.Equal("联系管理", dmBtn.Label);
@@ -250,13 +313,15 @@ public sealed class CardSanitizationAndModalTests
             UserId: 777,
             AppliedTier: 2,
             PrimaryRule: ModerationRuleKind.NonOpCrossThreadSweep,
-            Reason: "短时间内在大量不同帖子连续发送无实质内容的纯水回复",
+            Reason: ModerationRuleKind.NonOpCrossThreadSweep.DescribeForUserNotice(),
             ThreadPenaltySummary: null,
-            NextEscalationHint: "第 2/3 次温和提醒；再有 1 次提醒后再犯将禁言 1 小时",
+            NextEscalationHint: PunishmentTierTable.GetSpec(2).NextEscalationHint,
             CleanResetDays: 7));
         var dmText = CollectAllTextDisplays(dmCard);
         Assert.Contains("第 2 / 3 次提醒", dmText);
+        Assert.Contains("多帖连续简短回复", dmText);
         Assert.DoesNotContain("嫌疑人", dmText);
+        Assert.DoesNotContain("纯水", dmText);
 
         var queryStatus = new UserViolationStatus
         {

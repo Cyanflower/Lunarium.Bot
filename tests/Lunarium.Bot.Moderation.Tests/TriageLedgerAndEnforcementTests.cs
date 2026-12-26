@@ -1182,8 +1182,8 @@ public sealed class TriageLedgerAndEnforcementTests
             var dm = Assert.Single(gateway.DmPayloads);
             Assert.DoesNotContain("嫌疑人", dm.Reason);
             Assert.DoesNotContain("10:33:56", dm.Reason);
-            Assert.Contains("大量不同帖子", dm.Reason);
-            Assert.Contains("连续发送多条重复内容", dm.Reason);
+            Assert.Contains("较多不同帖子", dm.Reason);
+            Assert.Contains("连续发送了多条相似或重复内容", dm.Reason);
             var rec1 = Assert.Single(ledger.GetUserStatus(GuildId, 501, 7, DateTimeOffset.UtcNow).ActiveRecords);
             Assert.Contains("嫌疑人", rec1.Reason);
 

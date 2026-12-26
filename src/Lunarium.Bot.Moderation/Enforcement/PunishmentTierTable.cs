@@ -62,9 +62,9 @@ public static class PunishmentTierTable
         var clamped = Math.Clamp(tier, 1, MaxTier);
         return clamped switch
         {
-            1 => new TierSpec(1, null, ThreadEnforcementAction.None, null, false, "第 1/3 次温和提醒；连续满 3 次提醒后再犯将禁言 1 小时", false),
-            2 => new TierSpec(2, null, ThreadEnforcementAction.None, null, false, "第 2/3 次温和提醒；再有 1 次提醒后再犯将禁言 1 小时", false),
-            3 => new TierSpec(3, null, ThreadEnforcementAction.None, null, false, "第 3/3 次温和提醒；下次违规将禁言 1 小时并进入处罚公示", false),
+            1 => new TierSpec(1, null, ThreadEnforcementAction.None, null, false, "前 3 次都会以温和提醒为主；如果短期内满 3 次后仍持续触发，第 4 次起才会进入 1 小时禁言。", false),
+            2 => new TierSpec(2, null, ThreadEnforcementAction.None, null, false, "目前还有 1 次提醒缓冲；如果满 3 次后再次触发，第 4 次起将会进入 1 小时禁言并公示。", false),
+            3 => new TierSpec(3, null, ThreadEnforcementAction.None, null, false, "温和提醒次数已满，如果接下来再次触发，将会进入 **1 小时禁言** 并发布处罚公示（若涉及本人帖子的自顶情形，相关帖子也会被优先归档）。", false),
             4 => new TierSpec(4, 1 * 60, ThreadEnforcementAction.PriorityArchive, 12 * 60, true, "下次违规将禁言 6 小时", false),
             5 => new TierSpec(5, 6 * 60, ThreadEnforcementAction.PriorityArchive, 24 * 60, true, "下次违规将禁言 12 小时", false),
             6 => new TierSpec(6, 12 * 60, ThreadEnforcementAction.PriorityArchive, 48 * 60, true, "下次违规将禁言 18 小时", false),

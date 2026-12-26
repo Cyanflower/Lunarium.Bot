@@ -94,20 +94,36 @@ public static class ModerationRuleKindExtensions
         _ => "违反论坛秩序",
     };
 
+    /// <summary>面向被提醒用户的柔和规则简称（用于 DM 提醒卡片）。</summary>
+    public static string DescribeForUserTitle(this ModerationRuleKind kind) => kind switch
+    {
+        ModerationRuleKind.NonOpSingleThreadFreq => "单帖高频顶帖",
+        ModerationRuleKind.NonOpCrossThreadSweep => "多帖连续简短回复",
+        ModerationRuleKind.OpNewThreadFreq => "新帖高频自顶",
+        ModerationRuleKind.OpOldThreadCooldown => "老帖高频自顶",
+        ModerationRuleKind.OpOldMultiThreadRhythm => "多篇老帖集中捞帖",
+        ModerationRuleKind.ScriptPatternSuspected => "发言节奏异常规律",
+        ModerationRuleKind.ManualAntiEvasion => "论坛秩序提醒",
+        ModerationRuleKind.NonOpSameThreadRepeat => "同帖连续重复发言",
+        ModerationRuleKind.OpHighFreqSelfBump => "帖子高频自顶",
+        ModerationRuleKind.OpGhostBump => "帖子发后删除顶帖",
+        _ => "论坛秩序提醒",
+    };
+
     /// <summary>面向被提醒用户的中性私信说明（不包含内部审单视角措辞或 AI 调查细节）。</summary>
     public static string DescribeForUserNotice(this ModerationRuleKind kind) => kind switch
     {
-        ModerationRuleKind.NonOpSingleThreadFreq => "同一帖子内非对话情况下高频发送无实质内容的纯顶帖消息",
-        ModerationRuleKind.NonOpCrossThreadSweep => "短时间内在大量不同帖子连续发送无实质内容的纯水回复",
-        ModerationRuleKind.OpNewThreadFreq => "30 天内新帖在单帖保护底线外高频纯自顶",
-        ModerationRuleKind.OpOldThreadCooldown => "超过 30 天的老帖在同一帖子内纯自顶间隔过短",
-        ModerationRuleKind.OpOldMultiThreadRhythm => "超过 30 天的多篇老帖超出 A/B 两种集中捞帖节奏上限",
-        ModerationRuleKind.ScriptPatternSuspected => "发言呈现异常规律或机械操作特征，请遵守禁止脚本顶帖规范",
-        ModerationRuleKind.ManualAntiEvasion => "经社区审核触发论坛秩序或反规避规则",
-        ModerationRuleKind.NonOpSameThreadRepeat => "同一帖子内短时间连续发送多条重复内容",
-        ModerationRuleKind.OpHighFreqSelfBump => "在自己名下帖子中无他人互动的情况下高频自顶",
-        ModerationRuleKind.OpGhostBump => "在自己名下帖子中短时间内反复发送并删除消息顶帖",
-        _ => "触发论坛秩序规则",
+        ModerationRuleKind.NonOpSingleThreadFreq => "同一帖子内非对话情况下，短时间发送了较多简短顶帖消息",
+        ModerationRuleKind.NonOpCrossThreadSweep => "短时间内在较多不同帖子连续发送了简短的无实质回复",
+        ModerationRuleKind.OpNewThreadFreq => "30 天内的新帖自顶频率略高，建议适当拉长顶帖间隔",
+        ModerationRuleKind.OpOldThreadCooldown => "超过 30 天的老帖在同一帖子内自顶间隔过短",
+        ModerationRuleKind.OpOldMultiThreadRhythm => "短时间内集中顶起多篇超过 30 天的老帖，频率超出了社区建议节奏",
+        ModerationRuleKind.ScriptPatternSuspected => "近期发言间隔呈现较明显的固定规律，请确认未借助脚本或自动工具并适当放慢频率",
+        ModerationRuleKind.ManualAntiEvasion => "经社区管理核查，近期互动行为涉及论坛秩序相关规范",
+        ModerationRuleKind.NonOpSameThreadRepeat => "同一帖子内短时间连续发送了多条相似或重复内容",
+        ModerationRuleKind.OpHighFreqSelfBump => "在自己名下帖子中无他人互动的情况下连续自顶频率偏高",
+        ModerationRuleKind.OpGhostBump => "在自己名下帖子中短时间内反复发送并删除消息",
+        _ => "近期互动频率略高于社区建议节奏",
     };
 
     public static bool IsOpRule(this ModerationRuleKind kind) =>
