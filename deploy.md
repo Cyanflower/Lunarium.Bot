@@ -163,7 +163,7 @@ dotnet publish src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj \
 
 CLI：`python3 build-deploy-tools/deploy.py build Ticket`
 
-**通过标准**：`rm` 后的目录里只包含 1 个可执行文件 + 配置模板——采用统一 `HealthConfig` 的标准 Bot（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `_template`）共 **2 个文件**（可执行 + `appsettings.template.json`）；仍使用独立健康配置文件的存量 Bot（如 `DataCenter`）共 **3 个文件**（另含 `appsettings.health.template.json`）。出现 `.dll` / `.pdb` 即为发布形态错误，停下。
+**通过标准**：`rm` 后的目录里只包含 1 个可执行文件 + 配置模板——采用统一 `HealthConfig` 的标准 Bot（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `DataCenter` / `_template`）共 **2 个文件**（可执行 + `appsettings.template.json`；`DataCenter` 另含 `Resources/` 资源目录，不再包含 `appsettings.health.template.json`）。出现 `.dll` / `.pdb` 即为发布形态错误，停下。
 
 ### Step 2 剔除本地配置
 

@@ -38,7 +38,7 @@
 | `Lunarium.Bot.AI` | 共享库 | ✅ 标准 | DeepSeek Responses 推理客户端（单次 `IAiClient` + 多轮工具调用 `IAiAgentRunner`），含公共 `AiConfig`、密钥文件与热更新 |
 | `Lunarium.Bot.AI.Interaction` | 共享库 | ✅ 标准 | `Framework` × `AI` 交互桥接层：通用 `/llm配置`（编辑 / 状态 / 设置·清除·重载·覆盖密钥）与缺 Key 运维频道入口按钮 |
 | `Lunarium.Bot.Archive` | 应用 | ✅ 标准 | 论坛 / 线程自动归档、优先归档、置顶监控、临时锁帖与本机 RPC 服务端；采用 `BotConfig<T>` + `RpcConfig.Local`，已接入 `HealthMonitor` |
-| `Lunarium.Bot.DataCenter` | 应用 | 🚧 部分迁移 | 已用 Framework 扩展 / 健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`；仍自带 `ConfigLoader`、`AuthUtils` 与旧消息拼装 |
+| `Lunarium.Bot.DataCenter` | 应用 | ✅ 标准 | 数据采集 / 分词 / PostgreSQL 持久化 / 每日活动分析；采用 `BotConfig<DataCenterGuildConfig>` 单文件配置 + 结构化 `DatabaseConfig`、`RuleEngine`、`ComponentBuilderV2` / `MessagePrefab`，已全面接入 `HealthMonitor`（7 项 `LunariumScheduler` 任务与运行期故障事件） |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
 | `Lunarium.Bot.Lum` | 应用 | 🧪 本机实验 | 已入库，`slnx` 中已登记；已迁移至 `BotConfig<T>` 单文件配置与标准宿主契约（无 AI/RPC） |
 | `Lunarium.Bot.Logger` / `Lunarium.Bot.Scheduler` | 遗留副本 | 🗑 已删除 | 2026-10-29 移除；`SearchBot` 仍引用它们，**当前无法编译**（待迁移到 NuGet） |
@@ -120,8 +120,7 @@ new ServiceCollection()
 
 | 模式 | 文件 | 内容 | 是否入库 |
 | --- | --- | --- | --- |
-| 新标准（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `_template`） | `appsettings.json` | 继承 `BotConfig<TGuildConfig>` 的完整单文件配置（`DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`，AI Bot 另含 `AiConfig`） | 否，只提交 `appsettings.template.json` |
-| 存量旧项目（`DataCenter`） | `appsettings.json` + `appsettings.health.json` | 业务配置与独立健康监控配置分文件 | 主配置不入库；`appsettings.health.json` 无敏感信息可入库 |
+| 新标准（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `DataCenter` / `_template`） | `appsettings.json` | 继承 `BotConfig<TGuildConfig>` 的完整单文件配置（`DeployerConfig` / `HealthConfig` / `RpcConfig` / `GuildConfigs`，AI Bot 另含 `AiConfig`） | 否，只提交 `appsettings.template.json` |
 
 > **密钥规范**：Bot Token、AI API Key、RPC 内部 Token 均禁止写入 `appsettings.json`。新标准统一按「独立密钥文件（`DeployerConfig.BotTokenFile`、`AiConfig.ApiKeyFile`、`RpcConfig.*AuthTokenFile`，由 `SecretFileReader` 按 4 KB 上限读取并自动 Trim）→ 环境变量」解析（`BotTokenFile` 须为绝对路径，文件不存在时自动回落环境变量）；AI Key 另支持运行期内存注入（`IAiKeyConfigurator`）。
 
@@ -321,9 +320,9 @@ Bot 基础设施的唯一来源。按目录划分：
 - **展示板与告警分离**：`Dashboard/` 在监控面板频道维护 1 条宿主机 `Embed`（5 行摘要含磁盘进度条 + 3×3 inline 字段含 Braille 趋势图）及每个 Bot 1 条 `ComponentBuilderV2` 卡片；`Alerting/AlertNotifier` 在告警频道推送结构化运维告警与恢复通知（支持 `PrimaryMaintainerId` / `MaintainerIds` / `MaintainerRoleIds`）。
 - **交互命令**：提供 `/monitor` 运维命令（刷新 / 状态 / 移除 / 静音）与 Bot 卡片按钮（`Systemd / 日志` / `Job 历史` / `移除卡片`）。详见 [`src/Lunarium.Bot.HealthMonitor/DESIGN.md`](./src/Lunarium.Bot.HealthMonitor/DESIGN.md)。
 
-### 4.5 `Lunarium.Bot.DataCenter`（部分迁移）
+### 4.5 `Lunarium.Bot.DataCenter`（标准）
 
-数据采集 / 分词 / PostgreSQL 持久化 / 活动分析。已完成：`Program.cs` 四段式、`EnvVar` / `ProxyUrl`、Framework 私有容器扩展与健康监控、NuGet `Lunarium.Logging` / `Lunarium.Scheduler`（`SchedulerJob/*` 在私有容器内调度）。仍属迁移中间态：自带 `ConfigLoader` 与 `AuthUtils`，未使用 `ConfigLoader<T>`、`RuleEngine`、`MessagePrefab`、`CommandSynchronizer` 等标准设施。
+数据采集 / 分词 / PostgreSQL 持久化 / 每日活动分析机器人：已全面完成新标准迁移，采用 `BotConfig<DataCenterGuildConfig>` 单文件配置与结构化 `DatabaseConfig`（Bot Token 与 DB 密码均走独立 `0600` 密钥文件或环境变量，零明文入库）、`RuleEngine` + `BaseRuleSet` 鉴权、`MessagePrefab` / `ComponentBuilderV2` 消息与日报展示、`LogConfigurator` 审计/扫描分流，以及 `HealthMonitor` 全量托管（7 项 `LunariumScheduler` 定时任务、`每日分析` 错峰至 `06:30 Asia/Shanghai` 避让 `06:00` R2 备份，并上报 `Listener` / `DataProcess` / `UrlSignedInfoCache` / `ThreadActivityTracker` 运行期故障与恢复事件）。
 
 ### 4.6 旧架构项目
 
@@ -389,17 +388,16 @@ Bot 基础设施的唯一来源。按目录划分：
 
 ## 8. 当前状态与已知不一致
 
-> 快照：2026-12-25。架构信息以本文为准，功能进度以 `git log` 为准。
+> 快照：2026-12-26。架构信息以本文为准，功能进度以 `git log` 为准。
 
 - Framework 完成公共配置基类（`BotConfig<T>` / `DeployerConfig` / `HealthConfig` / `RpcConfig` / `SecretFileReader`）、本机 HTTP RPC、`HealthReporter` / `HealthFallbackSink` 健康上报与 `Notifications/` 统一运维告警回退发送器；AI 完成 `IAiAgentRunner` 与 `AiConfig` 热更新扩展；`AI.Interaction` 抽离通用 `/llm配置` 交互桥接层
-- `Lunarium.Bot.HealthMonitor` 完成宿主机监控、只读 systemd 诊断、展示板与告警中心并上线；`Archive`、`Ticket`、`Moderation` 均已完成 Job / Incident / 优雅停机接入并部署至生产（`Moderation` 首次直接复用 `LunariumScheduler` 健康接入）
-- Ticket、Archive、Moderation、HealthMonitor 与 `_template` 均已统一至单文件 `BotConfig<T>`（Ticket / Moderation 接入 `/llm配置`，Archive RPC 接入 `RpcConfig.Local`）
-- DataCenter 已迁移 Program / 日志 / 调度 / Framework 接入，剩余配置、鉴权、消息模板待迁移
+- `Lunarium.Bot.HealthMonitor` 完成宿主机监控、只读 systemd 诊断、展示板与告警中心并上线；`Archive`、`Ticket`、`Moderation`、`DataCenter` 均已完成 Job / Incident / 优雅停机接入并部署至生产（`Moderation` 与 `DataCenter` 直接复用 `LunariumScheduler` 健康接入）
+- Ticket、Archive、Moderation、HealthMonitor、DataCenter 与 `_template` 均已统一至单文件 `BotConfig<T>`（Ticket / Moderation 接入 `/llm配置`，Archive RPC 接入 `RpcConfig.Local`，DataCenter 使用结构化 `DatabaseConfig` 外置 DB 密码）
 - SearchBot 仍为旧架构（引用已删除的仓库内 Logger / Scheduler，当前无法编译）；Examples 已移除
 
 已知待收敛项：
 
-1. `tests/Lunarium.Bot.Framework.Tests`、`tests/Lunarium.Bot.AI.Tests`、`tests/Lunarium.Bot.AI.Interaction.Tests`、`tests/Lunarium.Bot.Proto.Tests`、`tests/Lunarium.Bot.HealthMonitor.Tests`、`tests/Lunarium.Bot.Archive.Tests`、`tests/Lunarium.Bot.Ticket.Tests`、`tests/Lunarium.Bot.Moderation.Tests` 及 `tests/Lunarium.Bot.Archive.E2ETests` 已覆盖核心共享库、健康监控与三大标准 Bot 模块；其余项目与真实 Discord E2E 待补
+1. `tests/Lunarium.Bot.Framework.Tests`、`tests/Lunarium.Bot.AI.Tests`、`tests/Lunarium.Bot.AI.Interaction.Tests`、`tests/Lunarium.Bot.Proto.Tests`、`tests/Lunarium.Bot.HealthMonitor.Tests`、`tests/Lunarium.Bot.Archive.Tests`、`tests/Lunarium.Bot.Ticket.Tests`、`tests/Lunarium.Bot.Moderation.Tests`、`tests/Lunarium.Bot.DataCenter.Tests` 及 `tests/Lunarium.Bot.Archive.E2ETests` 已覆盖核心共享库、健康监控与四大标准 Bot 模块；其余项目与真实 Discord E2E 待补
 
 ## 9. 参考资料
 

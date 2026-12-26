@@ -8,20 +8,20 @@
 - **新代码 / 重构照 `src/Lunarium.Bot.Ticket`**；共享设施只加到 `Lunarium.Bot.Framework` / `Lunarium.Bot.AI` / `Lunarium.Bot.AI.Interaction`。
 - **不要引用已删除的工程**：`Lunarium.Bot.Extensions`、`Lunarium.Bot.Logger`、`Lunarium.Bot.Scheduler`（2026-10-29 删除，统一用 NuGet `Lunarium.Logging` / `Lunarium.Scheduler`）；`SearchBot` 仍引用后两者，**当前无法编译**。
 - **不要引用已移出仓库的项目**：`ReleaseBot`、`VoteBot`、`LunariumProxy`、`Examples`（2026-10-29 移出，前三个见提交 `97d4c89`，Examples 见 `3ea8a1d`）；也不要参考 `SearchBot` 的架构。
-- **配置文件**：`appsettings.json` 是本地运行配置，**不入库**；只提交 `appsettings.template.json`。标准 Bot（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `_template`）通过 `BotConfig<T>` 将 `DeployerConfig` / `HealthConfig` / `RpcConfig` 合并至单文件 `appsettings.json`；存量未迁移项目（`DataCenter`）的 `appsettings.health.json` 可入库。密钥只走独立密钥文件（`BotTokenFile` / `ApiKeyFile` / `AuthTokenFile`）、环境变量或运行期内存，不进配置文件。
+- **配置文件**：`appsettings.json` 是本地运行配置，**不入库**；只提交 `appsettings.template.json`。标准 Bot（`Ticket` / `Archive` / `Moderation` / `HealthMonitor` / `DataCenter` / `_template`）通过 `BotConfig<T>` 将 `DeployerConfig` / `HealthConfig` / `RpcConfig` 合并至单文件 `appsettings.json`。密钥只走独立密钥文件（`BotTokenFile` / `ApiKeyFile` / `AuthTokenFile` / `PasswordFile`）、环境变量或运行期内存，不进配置文件。
 - **配置写回**只能走 `ConfigLoader<T>.TryUpdate`；不要直接改 `.Value` 上的属性。
 - **鉴权**用 `RuleEngine` + `BaseRuleSet`；不要新写 `AuthUtils`。
 - **消息**用 `MessagePrefab` / `ModalWindowPrefab`；不要新写 `EmbedBuilder` 拼装。
-- 改到 `DataCenter` 时先确认其迁移状态（README §1.3），不要假设其已符合标准。
 
 ## 常用命令
 
 ```bash
-# 构建（Ticket / Archive / Moderation / HealthMonitor 均已统一到 BotConfig<T> 单文件配置基类）
+# 构建（Ticket / Archive / Moderation / HealthMonitor / DataCenter 均已统一到 BotConfig<T> 单文件配置基类）
 dotnet build src/Lunarium.Bot.Ticket/Lunarium.Bot.Ticket.csproj
 dotnet build src/Lunarium.Bot.Archive/Lunarium.Bot.Archive.csproj
 dotnet build src/Lunarium.Bot.Moderation/Lunarium.Bot.Moderation.csproj
 dotnet build src/Lunarium.Bot.HealthMonitor/Lunarium.Bot.HealthMonitor.csproj
+dotnet build src/Lunarium.Bot.DataCenter/Lunarium.Bot.DataCenter.csproj
 
 # 构建共享库
 dotnet build src/Lunarium.Bot.Proto/Lunarium.Bot.Proto.csproj
@@ -37,6 +37,7 @@ dotnet build src/Lunarium.Bot.AI.Interaction/Lunarium.Bot.AI.Interaction.csproj
 #       dotnet test tests/Lunarium.Bot.Archive.Tests/Lunarium.Bot.Archive.Tests.csproj
 #       dotnet test tests/Lunarium.Bot.Ticket.Tests/Lunarium.Bot.Ticket.Tests.csproj
 #       dotnet test tests/Lunarium.Bot.Moderation.Tests/Lunarium.Bot.Moderation.Tests.csproj
+#       dotnet test tests/Lunarium.Bot.DataCenter.Tests/Lunarium.Bot.DataCenter.Tests.csproj
 #       dotnet test tests/Lunarium.Bot.Archive.E2ETests/Lunarium.Bot.Archive.E2ETests.csproj  # 真实测试服，需本地 env
 
 # 本地运行（CWD 必须是项目目录，配置按 CWD → 程序目录查找）
