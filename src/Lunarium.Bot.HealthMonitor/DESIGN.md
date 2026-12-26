@@ -525,7 +525,7 @@ public sealed class MonitorOptions : IValidatableObject
     public int ShutdownGraceSeconds { get; set; } = 90;           // 优雅停机重启宽限，范围 15..600
     public int EvaluateIntervalSeconds { get; set; } = 10;        // 巡检周期，范围 5..60
     public int SystemSampleIntervalSeconds { get; set; } = 60;    // 系统采样周期，固定支持 60s 驱动 60m 缓冲
-    public int DashboardRefreshSeconds { get; set; } = 60;        // 兜底刷新周期，范围 15..300
+    public int DashboardRefreshSeconds { get; set; } = 180;       // 兜底刷新周期，范围 15..300
     public int JobHistoryCapacity { get; set; } = 20;             // 单 Bot Job RingBuffer 容量
     public int IncidentHistoryCapacity { get; set; } = 20;        // 单 Bot Incident RingBuffer 容量
     public int IncidentDedupeMinutes { get; set; } = 10;          // DedupeKey 冷却窗口
@@ -567,7 +567,7 @@ public sealed class MonitorOptions : IValidatableObject
     "ShutdownGraceSeconds": 90,
     "EvaluateIntervalSeconds": 10,
     "SystemSampleIntervalSeconds": 60,
-    "DashboardRefreshSeconds": 60,
+    "DashboardRefreshSeconds": 180,
     "JobHistoryCapacity": 20,
     "IncidentHistoryCapacity": 20,
     "IncidentDedupeMinutes": 10,
@@ -739,8 +739,8 @@ Discord API 禁止在同一条消息内混用 `Embed` 与 `Component V2`，但�
 ### 6.2 刷新、限流与自愈策略
 
 - **周期 + 防抖双驱动**：
-  - 系统面板与 Bot 汇总页：由 `DashboardRefreshJob` / 周期循环每 `DashboardRefreshSeconds`（默认 `60s`）原地编辑；状态变化触发 `DirtyDebouncer`（`5s` 合并窗口）刷新，全量刷新开头顺带排空脏队列避免背靠背重复编辑。
-- **REST 限流与重试**：所有 Discord REST 读/发/改调用统一经 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig` 执行；其中展示板 `PATCH`（`EditEmbedAsync` / `EditComponentsAsync`）走**专用** `RateLimitedExecutor`（`concurrency: 1, qps: 0.8`，间隔 `1.25s`），彻底低于 Discord 同频道 `5 / 5s` 限流桶且不阻塞 20 QPS 通用告警通道。
+  - 系统面板与 Bot 汇总页：由 `DashboardRefreshJob` / 周期循环每 `DashboardRefreshSeconds`（默认 `180s`）原地编辑；状态变化触发 `DirtyDebouncer`（`15s` 合并窗口）刷新，全量刷新开头顺带排空脏队列避免背靠背重复编辑。常规 `JobStart` 及摘要未变化的成功 `JobFinish` 不触发标脏。
+- **REST 限流与重试**：所有 Discord REST 读/发/改调用统一经 `RateLimitedExecutor` + `DiscordRetryPolicy.HttpRetryPolicyConfig` 执行；其中展示板 `PATCH`（`EditEmbedAsync` / `EditComponentsAsync`）走**专用** `RateLimitedExecutor`（`concurrency: 1, qps: 0.4`，`TokenLimit=1`、间隔 `2.5s`）并传入 `UseSystemClock = false`，彻底低于 Discord 同频道 `5 / 5s` 限流桶且不阻塞 20 QPS 通用告警通道。
 - **消息丢失自愈**：编辑已记录的 `MessageId` 时若返回 `404` / Unknown Message，自动在 `DashboardChannelId` 重新发送并调用 `FlushAsync()` 持久化新 `MessageId`。
 - **告警通知格式**：`AlertChannelId` 内通过 `OpsAlertCardBuilder` 构建 `ComponentBuilderV2` 结构化容器卡片：`Heading`（标题已含 `BotId` 时正文不重复）→ `Separator` → 多行 `**Key**: value` 正文（`Unit`、`PID`、`分类`、`持续时长`、`冷却期合并次数`及详情）→ `Separator` → 可选 `通知维护者`（涵盖 `PrimaryMaintainerId`、`MaintainerIds` 与 `MaintainerRoleIds`）+ 底部 `-# 时间: <t:unix:R> | <t:unix:d> <t:unix:T>`；仅非恢复高优事件按配置开关执行精准提及或私信。
 

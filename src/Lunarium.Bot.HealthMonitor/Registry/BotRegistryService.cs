@@ -435,6 +435,8 @@ public sealed class BotRegistryService
                 };
             }
 
+            var previousStatus = state.Status;
+            var missedRecovered = false;
             var jobId = HealthProtoLimits.Truncate(request.JobId.Trim(), HealthProtoLimits.MaxKeyLength)!;
             var execId = HealthProtoLimits.Truncate(request.ExecId.Trim(), HealthProtoLimits.MaxKeyLength)!;
             var displayName = HealthProtoLimits.Truncate(
@@ -452,6 +454,7 @@ public sealed class BotRegistryService
             if (job.MissedAlerted)
             {
                 job.MissedAlerted = false;
+                missedRecovered = true;
                 pendingAlerts.Add(CreatePendingAlert(
                     state,
                     MonitorAlertKind.JobMissedRecovered,
@@ -467,10 +470,18 @@ public sealed class BotRegistryService
                 RecomputeActiveStatusLocked(state);
             }
 
-            dirtyBotId = state.BotId;
+            // 常规瞬时任务开始不标脏，避免高频巡检在 Start/Finish 之间额外触发 PATCH。
+            if (missedRecovered || state.Status != previousStatus)
+            {
+                dirtyBotId = state.BotId;
+            }
         }
 
-        _dashboardNotifier.MarkBotDirty(dirtyBotId);
+        if (dirtyBotId is not null)
+        {
+            _dashboardNotifier.MarkBotDirty(dirtyBotId);
+        }
+
         await DispatchAlertsAsync(pendingAlerts, cancellationToken);
         return new HealthAckResponse { Accepted = true };
     }
@@ -498,12 +509,16 @@ public sealed class BotRegistryService
                 };
             }
 
+            var previousStatus = state.Status;
+            var hadAlertTransition = false;
             var jobId = HealthProtoLimits.Truncate(request.JobId.Trim(), HealthProtoLimits.MaxKeyLength)!;
             var execId = HealthProtoLimits.Truncate(request.ExecId.Trim(), HealthProtoLimits.MaxKeyLength)!;
             var formatInfo = HealthProtoLimits.Truncate(request.FormatInfo, HealthProtoLimits.MaxFormatInfoLength);
             var errorMessage = HealthProtoLimits.Truncate(request.ErrorMessage, HealthProtoLimits.MaxDetailLength);
 
             var job = GetOrCreateJobLocked(state, jobId, displayName: null);
+            var previousSuccess = job.LastSuccess;
+            var previousFormatInfo = job.LastFormatInfo;
             var startedAt = string.Equals(job.CurrentExecId, execId, StringComparison.Ordinal)
                 ? job.CurrentStartedAt
                 : null;
@@ -518,6 +533,7 @@ public sealed class BotRegistryService
                 if (job.StuckAlerted)
                 {
                     job.StuckAlerted = false;
+                    hadAlertTransition = true;
                     pendingAlerts.Add(CreatePendingAlert(
                         state,
                         MonitorAlertKind.JobStuckRecovered,
@@ -532,6 +548,7 @@ public sealed class BotRegistryService
             if (job.MissedAlerted)
             {
                 job.MissedAlerted = false;
+                hadAlertTransition = true;
                 pendingAlerts.Add(CreatePendingAlert(
                     state,
                     MonitorAlertKind.JobMissedRecovered,
@@ -569,6 +586,7 @@ public sealed class BotRegistryService
                 if (shouldAlert)
                 {
                     job.FailureAlerted = true;
+                    hadAlertTransition = true;
                     if (request.Important)
                     {
                         job.FailureEscalatedToImportant = true;
@@ -588,6 +606,7 @@ public sealed class BotRegistryService
             {
                 job.FailureAlerted = false;
                 job.FailureEscalatedToImportant = false;
+                hadAlertTransition = true;
                 pendingAlerts.Add(CreatePendingAlert(
                     state,
                     MonitorAlertKind.JobFailedRecovered,
@@ -606,10 +625,21 @@ public sealed class BotRegistryService
             }
 
             PersistSnapshotLocked();
-            dirtyBotId = state.BotId;
+            if (!request.Success
+                || hadAlertTransition
+                || state.Status != previousStatus
+                || previousSuccess != true
+                || !string.Equals(previousFormatInfo, formatInfo, StringComparison.Ordinal))
+            {
+                dirtyBotId = state.BotId;
+            }
         }
 
-        _dashboardNotifier.MarkBotDirty(dirtyBotId);
+        if (dirtyBotId is not null)
+        {
+            _dashboardNotifier.MarkBotDirty(dirtyBotId);
+        }
+
         await DispatchAlertsAsync(pendingAlerts, cancellationToken);
         return new HealthAckResponse { Accepted = true };
     }

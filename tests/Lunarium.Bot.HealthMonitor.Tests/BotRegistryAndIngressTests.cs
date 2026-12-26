@@ -494,4 +494,90 @@ public sealed class BotRegistryAndIngressTests
         Assert.Single(snap.JobHistory);
         Assert.Single(snap.ActiveIncidents);
     }
+
+    [Fact]
+    public async Task JobStartAndUnchangedFinish_DoNotMarkBotDirty_ButChangesAndFailuresDo()
+    {
+        using var dir = new TempDirectory();
+        await using var store = TestRegistryFactory.CreateStore(dir);
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 26, 4, 0, 0, TimeSpan.Zero));
+        var dashboard = new RecordingDashboardNotifier();
+        var registry = new BotRegistryService(
+            TestLoggers.Create(),
+            store,
+            new MonitorOptions(),
+            new FakeLivenessChecker(),
+            new RecordingAlertSink(),
+            dashboard,
+            time);
+
+        var reg = await registry.HandleRegisterAsync(CreateRegister(
+            botId: "Lunarium.Bot.PgSqlMonitor",
+            binName: "Lunarium.Bot.PgSqlMonitor"));
+        while (dashboard.DirtyBots.TryDequeue(out _)) { }
+
+        // 常规 JobStart 不标脏
+        await registry.HandleJobStartAsync(new JobStartRequest
+        {
+            RunId = reg.AllocRunId,
+            JobId = "pg-activity-check",
+            ExecId = "e-1",
+            StartedAt = time.GetUtcNow(),
+        });
+        Assert.Empty(dashboard.DirtyBots);
+
+        // 首次 JobFinish 标脏
+        await registry.HandleJobFinishAsync(new JobFinishRequest
+        {
+            RunId = reg.AllocRunId,
+            JobId = "pg-activity-check",
+            ExecId = "e-1",
+            FinishedAt = time.GetUtcNow(),
+            DurationMs = 20,
+            Success = true,
+            FormatInfo = "慢查询 0 · 长事务 0",
+        });
+        Assert.Single(dashboard.DirtyBots);
+        while (dashboard.DirtyBots.TryDequeue(out _)) { }
+
+        // 相同摘要重复成功 JobFinish 不标脏
+        await registry.HandleJobFinishAsync(new JobFinishRequest
+        {
+            RunId = reg.AllocRunId,
+            JobId = "pg-activity-check",
+            ExecId = "e-2",
+            FinishedAt = time.GetUtcNow().AddSeconds(30),
+            DurationMs = 18,
+            Success = true,
+            FormatInfo = "慢查询 0 · 长事务 0",
+        });
+        Assert.Empty(dashboard.DirtyBots);
+
+        // 摘要变更立即标脏
+        await registry.HandleJobFinishAsync(new JobFinishRequest
+        {
+            RunId = reg.AllocRunId,
+            JobId = "pg-activity-check",
+            ExecId = "e-3",
+            FinishedAt = time.GetUtcNow().AddSeconds(60),
+            DurationMs = 25,
+            Success = true,
+            FormatInfo = "慢查询 1 · 长事务 0",
+        });
+        Assert.Single(dashboard.DirtyBots);
+        while (dashboard.DirtyBots.TryDequeue(out _)) { }
+
+        // 失败立即标脏
+        await registry.HandleJobFinishAsync(new JobFinishRequest
+        {
+            RunId = reg.AllocRunId,
+            JobId = "pg-activity-check",
+            ExecId = "e-4",
+            FinishedAt = time.GetUtcNow().AddSeconds(90),
+            DurationMs = 10,
+            Success = false,
+            ErrorMessage = "timeout",
+        });
+        Assert.Single(dashboard.DirtyBots);
+    }
 }

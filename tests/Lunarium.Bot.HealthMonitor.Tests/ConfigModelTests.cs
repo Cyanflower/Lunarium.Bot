@@ -33,7 +33,7 @@ public sealed class ConfigModelTests
         Assert.Equal(90, config.MonitorOptions.ShutdownGraceSeconds);
         Assert.Equal(10, config.MonitorOptions.EvaluateIntervalSeconds);
         Assert.Equal(60, config.MonitorOptions.SystemSampleIntervalSeconds);
-        Assert.Equal(60, config.MonitorOptions.DashboardRefreshSeconds);
+        Assert.Equal(180, config.MonitorOptions.DashboardRefreshSeconds);
         Assert.Equal(20, config.MonitorOptions.JobHistoryCapacity);
         Assert.Equal(20, config.MonitorOptions.IncidentHistoryCapacity);
         Assert.Equal(10, config.MonitorOptions.IncidentDedupeMinutes);

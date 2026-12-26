@@ -91,7 +91,7 @@ public sealed class MonitorOptions : IValidatableObject
     public int SystemSampleIntervalSeconds { get; set; } = 60;
 
     /// <summary>展示板兜底刷新周期（秒，15–300）。</summary>
-    public int DashboardRefreshSeconds { get; set; } = 60;
+    public int DashboardRefreshSeconds { get; set; } = 180;
 
     /// <summary>单个 Bot 保留的 Job 执行历史环形缓冲容量（1–200）。</summary>
     public int JobHistoryCapacity { get; set; } = 20;

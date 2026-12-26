@@ -58,10 +58,10 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsync
         }
         else
         {
-            // Discord 同频道 PATCH 共享 5 次 / 5s 桶；专用 0.8 QPS（间隔 1.25s）串行编辑，避免撞桶也避免阻塞告警发送。
+            // Discord 同频道 PATCH 共享 5 次 / 5s 桶；专用 0.4 QPS（TokenLimit=1，间隔 2.5s）严格禁突发，任意 5s 窗口最多 2 次 PATCH。
             _patchExecutor = RateLimitedExecutor.CreateSmoothPerRequest(
                 concurrency: 1,
-                qps: 0.8,
+                qps: 0.4,
                 channelSize: 256,
                 onError: ex => _logger.Error(ex, "HealthMonitor 展示板 PATCH 限速器异常"));
             _ownsPatchExecutor = true;
@@ -118,12 +118,15 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsync
 
             await _retryPolicy.ExecuteAsync(
                 token => _patchExecutor.WriteAndWaitAsync(
-                    async _ => await channel.ModifyMessageAsync(messageId, props =>
-                    {
-                        props.Embed = embed;
-                        props.Components = components;
-                        props.AllowedMentions = AllowedMentions.None;
-                    }),
+                    async _ => await channel.ModifyMessageAsync(
+                        messageId,
+                        props =>
+                        {
+                            props.Embed = embed;
+                            props.Components = components;
+                            props.AllowedMentions = AllowedMentions.None;
+                        },
+                        options: new RequestOptions { UseSystemClock = false }),
                     token),
                 cancellationToken);
             return DashboardEditOutcome.Succeeded;
@@ -184,11 +187,14 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsync
 
             await _retryPolicy.ExecuteAsync(
                 token => _patchExecutor.WriteAndWaitAsync(
-                    async _ => await channel.ModifyMessageAsync(messageId, props =>
-                    {
-                        props.Components = components;
-                        props.AllowedMentions = AllowedMentions.None;
-                    }),
+                    async _ => await channel.ModifyMessageAsync(
+                        messageId,
+                        props =>
+                        {
+                            props.Components = components;
+                            props.AllowedMentions = AllowedMentions.None;
+                        },
+                        options: new RequestOptions { UseSystemClock = false }),
                     token),
                 cancellationToken);
             return DashboardEditOutcome.Succeeded;
@@ -266,11 +272,11 @@ internal sealed class DiscordDashboardGateway : IDashboardDiscordGateway, IAsync
 
 /// <summary>
 /// 展示板渲染与同步控制器：
-/// 支持脏标记防抖合并（5s）、兜底周期刷新、多 Container 分页汇总（每页最多 6 Bot）、原地编辑、404 重建与旧单卡自动清理。
+/// 支持脏标记防抖合并（15s）、兜底周期刷新、多 Container 分页汇总（每页最多 6 Bot）、原地编辑、404 重建与旧单卡自动清理。
 /// </summary>
 public sealed class DashboardRenderer : IAsyncDisposable
 {
-    public static readonly TimeSpan DirtyDebounceInterval = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DirtyDebounceInterval = TimeSpan.FromSeconds(15);
 
     private readonly ILogger _logger;
     private readonly ConfigLoader<HealthMonitorConfig> _configLoader;
