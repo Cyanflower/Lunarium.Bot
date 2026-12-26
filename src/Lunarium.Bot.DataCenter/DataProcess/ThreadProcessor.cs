@@ -245,12 +245,14 @@ public partial class DataProcessService
             _logger.Info("✅ 成功插入帖子: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId}), 有效性: {IsValid}",
                 socketThreadChannel.Guild.Name, socketForumChannel.Name, socketThreadChannel.Name,
                 socketThreadChannel.Id, threadData.IsValid);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
 
             _logger.Error(ex, "❌ 创建帖子失败: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId})",
                 socketThreadChannel.Guild.Name, socketForumChannel.Name, socketThreadChannel.Name, socketThreadChannel.Id);
+            RecordProcessFailure(nameof(CreateForumThreadProcessAsync), ex);
         }
     }
 
@@ -358,12 +360,14 @@ public partial class DataProcessService
             _logger.Info("✅ 成功插入帖子: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId}), 有效性: {IsValid}",
                 socketThreadChannel.Guild.Name, socketThreadChannel.Name, socketThreadChannel.Name,
                 socketThreadChannel.Id, threadData.IsValid);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
 
             _logger.Error(ex, "❌ 创建帖子失败: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId})",
                 socketThreadChannel.Guild.Name, socketThreadChannel.Name, socketThreadChannel.Name, socketThreadChannel.Id);
+            RecordProcessFailure(nameof(CreateTextThreadProcessAsync), ex);
         }
     }
 
@@ -439,11 +443,13 @@ public partial class DataProcessService
             _logger.Info("✅ 成功更新帖子: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId}), 锁定状态: {IsLocked}",
                 socketThreadChannel.Guild.Name, socketForumChannel.Name, socketThreadChannel.Name,
                 socketThreadChannel.Id, threadData.IsLocked);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 更新帖子失败: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId})",
                 socketThreadChannel.Guild.Name, socketForumChannel.Name, socketThreadChannel.Name, socketThreadChannel.Id);
+            RecordProcessFailure(nameof(UpdateForumThreadProcessAsync), ex);
         }
     }
 
@@ -496,11 +502,13 @@ public partial class DataProcessService
             _logger.Info("✅ 成功更新帖子: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId}), 锁定状态: {IsLocked}",
                 socketThreadChannel.Guild.Name, socketTextChannel.Name, socketThreadChannel.Name,
                 socketThreadChannel.Id, threadData.IsLocked);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 更新帖子失败: [{GuildName}.{ChannelName}.{ThreadName}] (ID: {ThreadId})",
                 socketThreadChannel.Guild.Name, socketTextChannel.Name, socketThreadChannel.Name, socketThreadChannel.Id);
+            RecordProcessFailure(nameof(UpdateTextThreadProcessAsync), ex);
         }
     }
     
@@ -541,10 +549,12 @@ public partial class DataProcessService
             });
 
             _logger.Info("✅ 成功更新帖子反应计数: 帖子 ID: ThreadId}", threadId);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 更新帖子反应计数失败: 帖子 ID: {ThreadId}", threadId);
+            RecordProcessFailure(nameof(UpdateTheradReactionProcessAsync), ex);
         }
     }
 
@@ -586,10 +596,12 @@ public partial class DataProcessService
             {
                 _logger.Warning("⚠️ 尝试软删除帖子 {ThreadId}，但该帖子未找到或已被删除。", threadId);
             }
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 软删除帖子失败 (ID: {ThreadId})", threadId);
+            RecordProcessFailure(nameof(DeleteThreadProcessAsync), ex);
         }
     }
     #endregion
@@ -637,11 +649,13 @@ public partial class DataProcessService
             _logger.Info("✅ 成功处理成员加入帖子");
             _logger.Info("用户: {UserName}, 用户ID: {UserId}, 帖子: {ThreadName}, 帖子ID: {ThreadId}, 加入于: {ThreadJoinedAt}",
                 socketThreadUser.GlobalName, socketThreadUser.Id, socketThreadUser.Thread.Name ,socketThreadUser.Thread.Id, socketThreadUser.ThreadJoinedAt);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理成员加入帖子失败: 用户: {UserName}, 用户ID: {UserId}, 帖子: {ThreadName}, 帖子ID: {ThreadId}, 加入于: {ThreadJoinedAt}",
                 socketThreadUser.GlobalName, socketThreadUser.Id, socketThreadUser.Thread.Name ,socketThreadUser.Thread.Id, socketThreadUser.ThreadJoinedAt);
+            RecordProcessFailure(nameof(ThreadMemberJoinedProcessAsync), ex);
         }
     }
     public async Task ThreadMemberLeftProcessAsync(SocketThreadUser socketThreadUser)
@@ -672,11 +686,13 @@ public partial class DataProcessService
 
             _logger.Info("✅ 成功处理成员离开帖子: 用户: {UserName}, 用户ID: {UserId}, 帖子: {ThreadName}, 帖子ID: {ThreadId}, 加入于: {ThreadJoinedAt}",
                 socketThreadUser.GlobalName, socketThreadUser.Id, socketThreadUser.Thread.Name ,socketThreadUser.Thread.Id, socketThreadUser.ThreadJoinedAt);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理成员离开帖子失败: 用户: {UserName}, 用户ID: {UserId}, 帖子: {ThreadName}, 帖子ID: {ThreadId}, 加入于: {ThreadJoinedAt}",
                 socketThreadUser.GlobalName, socketThreadUser.Id, socketThreadUser.Thread.Name ,socketThreadUser.Thread.Id, socketThreadUser.ThreadJoinedAt);
+            RecordProcessFailure(nameof(ThreadMemberLeftProcessAsync), ex);
         }
     }
     

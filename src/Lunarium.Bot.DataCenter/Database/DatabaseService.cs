@@ -19,7 +19,7 @@ namespace Lunarium.Bot.DataCenter.Database;
 public partial class DatabaseService : IDisposable
 {
     private readonly ILogger _logger;
-    private readonly ConfigLoader _configLoader;
+    private readonly DataCenterConfigLoader _configLoader;
     private readonly string _connectionString;
     internal readonly string _migrationsPath;
 
@@ -27,14 +27,12 @@ public partial class DatabaseService : IDisposable
     /// 初始化数据库服务。
     /// </summary>
     /// <param name="logger">日志记录器。</param>
-    /// <param name="configuration">应用程序配置，用于获取连接字符串。</param>
-    public DatabaseService(ILogger logger, ConfigLoader configLoader)
+    /// <param name="configLoader">配置加载器，用于构建数据库连接字符串。</param>
+    public DatabaseService(ILogger logger, DataCenterConfigLoader configLoader)
     {
         _logger = logger.ForContext("DatabaseService");
         _configLoader = configLoader;
-        // 从 appsettings.json 读取连接字符串
-        _connectionString = _configLoader.Config.DatabaseConnection
-            ?? throw new InvalidOperationException("在配置中未找到 'PostgresSQL' 的连接字符串。");
+        _connectionString = _configLoader.Value.Database.BuildConnectionString(_logger);
 
         Dapper.DefaultTypeMap.MatchNamesWithUnderscores = true;
         SqlMapper.AddTypeHandler(new JsonTypeHandler<List<string>>());

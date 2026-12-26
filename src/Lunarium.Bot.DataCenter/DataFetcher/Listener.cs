@@ -15,8 +15,10 @@ using Lunarium.Bot.Framework.RateLimiting;
 
 // 项目内命名空间
 using Lunarium.Bot.DataCenter.Database;
+using Lunarium.Bot.DataCenter.Health;
 using Lunarium.Bot.DataCenter.Models;
 using Lunarium.Bot.DataCenter.DataProcess;
+using Lunarium.Bot.Proto.Health;
 using Discord.Rest;
 
 namespace Lunarium.Bot.DataCenter.DataFetcher;
@@ -28,25 +30,29 @@ namespace Lunarium.Bot.DataCenter.DataFetcher;
 /// </summary>
 public class Listener
 {
+    internal const int ConsecutiveFailureThreshold = 3;
+
     private readonly ILogger _logger;
     private readonly DiscordSocketClient _client;
-    private readonly ConfigLoader _configLoader;
+    private readonly DataCenterConfigLoader _configLoader;
     private readonly DataProcessService _dataProcessService;
     private readonly ThreadActivityTracker _activityTracker;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
+    private readonly IDataCenterHealthReporter _healthReporter;
+    private int _consecutiveFailures;
 
     /// <summary>
     /// 获取需要监控的所有频道ID集合。
     /// 从配置文件中读取并合并所有扫描频道ID。
     /// </summary>
-    private HashSet<ulong> ChannelIds => _configLoader.ValidChannelSet;
+    private IReadOnlySet<ulong> ChannelIds => _configLoader.ValidChannelSet;
 
     /// <summary>
     /// 获取需要监控的所有服务器ID集合。
     /// 从配置文件中读取并合并所有扫描频道ID。
     /// </summary>
-    private HashSet<ulong> GuildIds => _configLoader.Config.DeployConfig.DeployGuildIds;
+    private IReadOnlySet<ulong> GuildIds => _configLoader.DeployGuildIds;
 
     /// <summary>
     /// 论坛帖子ID缓存字典。
@@ -73,11 +79,24 @@ public class Listener
     public Listener(
         ILogger logger,
         DiscordSocketClient client,
-        ConfigLoader configLoader,
+        DataCenterConfigLoader configLoader,
         DataProcessService dataProcessService,
         ThreadActivityTracker activityTracker,
         RateLimitedExecutor rateLimitedExecutor,
         [FromKeyedServices("HttpPolicy")] AsyncRetryPolicy httpRetryPolicy
+    ) : this(logger, client, configLoader, dataProcessService, activityTracker, rateLimitedExecutor, httpRetryPolicy, null)
+    {
+    }
+
+    internal Listener(
+        ILogger logger,
+        DiscordSocketClient client,
+        DataCenterConfigLoader configLoader,
+        DataProcessService dataProcessService,
+        ThreadActivityTracker activityTracker,
+        RateLimitedExecutor rateLimitedExecutor,
+        AsyncRetryPolicy httpRetryPolicy,
+        IDataCenterHealthReporter? healthReporter = null
     )
     {
         _logger = logger.ForContext("Listener");
@@ -87,6 +106,45 @@ public class Listener
         _activityTracker = activityTracker;
         _rateLimitedExecutor = rateLimitedExecutor;
         _httpRetryPolicy = httpRetryPolicy;
+        _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
+    }
+
+    internal void RecordListenerSuccess()
+    {
+        Interlocked.Exchange(ref _consecutiveFailures, 0);
+        _healthReporter.ResolveIncidentIfActive(
+            "Database",
+            "listener-db",
+            "实时监听写入数据库已恢复正常");
+        _healthReporter.ResolveIncidentIfActive(
+            "Listener",
+            "listener-event-errors",
+            "实时事件监听处理已恢复正常");
+    }
+
+    internal void RecordListenerFailure(string eventName, Exception ex)
+    {
+        if (DataProcessService.IsDatabaseException(ex))
+        {
+            _healthReporter.ReportIncident(
+                "Database",
+                IncidentSeverity.Error,
+                "实时监听写入数据库失败",
+                $"事件 {eventName}: {ex.GetType().Name}: {ex.Message}",
+                "listener-db");
+            return;
+        }
+
+        var consecutive = Interlocked.Increment(ref _consecutiveFailures);
+        if (consecutive >= ConsecutiveFailureThreshold)
+        {
+            _healthReporter.ReportIncident(
+                "Listener",
+                IncidentSeverity.Error,
+                "实时事件监听连续处理失败",
+                $"连续失败 {consecutive} 次，最近事件 {eventName}: {ex.GetType().Name}: {ex.Message}",
+                "listener-event-errors");
+        }
     }
 
     /// <summary>
@@ -346,11 +404,13 @@ public class Listener
                         socketMessage.Id, channel.Id, (channel as IGuildChannel)?.Name ?? "未知或无名称", channel.GetType().Name);
                     break;
             }
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理接收到的消息事件时发生错误, 消息ID: {MessageId}, 频道ID: {ChannelId}, 消息链接: {MessageJumpUrl}",
                 socketMessage.Id, socketMessage.Channel.Id, socketMessage.GetJumpUrl());
+            RecordListenerFailure(nameof(MessageReceivedAsync), ex);
         }
     }
 
@@ -371,12 +431,14 @@ public class Listener
             if (socketMessage.Id == socketMessageChannel.Id)
             {
                 await _dataProcessService.ThreadFirstMessageUpdateProcess(socketMessage, socketMessageChannel);
+                RecordListenerSuccess();
             }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理接收到的消息更新事件时发生错误, 消息ID: {MessageId}, 频道ID: {ChannelId}, 消息链接: {MessageJumpUrl}",
                 socketMessage.Id, socketMessage.Channel.Id, socketMessage.GetJumpUrl());
+            RecordListenerFailure(nameof(MessageUpdatedAsync), ex);
         }
     }
 
@@ -397,11 +459,13 @@ public class Listener
             _logger.Debug("🗑️ 处理单条消息删除: 消息ID {MessageId}, 频道ID {ChannelId}", 
                 cacheableMessage.Id, cacheableMessageChannel.Id);
             await _dataProcessService.MessagesDeleteProcess([cacheableMessage.Id]);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理单条消息删除事件时发生错误, 消息ID: {MessageId}, 频道ID: {ChannelId}", 
                 cacheableMessage.Id, cacheableMessageChannel.Id);
+            RecordListenerFailure(nameof(MessageDeleteAsync), ex);
         }
     }
 
@@ -418,11 +482,13 @@ public class Listener
             _logger.Debug("🗑️ 处理批量消息删除: 数量 {Count}, 频道ID {ChannelId}", 
                 messageIds.Count, cacheableMessageChannel.Id);
             await _dataProcessService.MessagesDeleteProcess(messageIds);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理批量消息删除事件时发生错误, 消息ID列表: {MessageIds}, 频道ID: {ChannelId}", 
                 cacheableMessages.Select(cache => cache.Id).ToArray(), cacheableMessageChannel.Id);
+            RecordListenerFailure(nameof(MessageBulkDeleteAsync), ex);
         }
     }
     #endregion
@@ -499,11 +565,13 @@ public class Listener
             {
                 _logger.Debug("⏭️ 父频道类型不支持: {ParentChannelType}", parentChannel.GetType().Name);
             }
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理帖子创建事件时发生错误, 帖子ID: {ThreadId}, 频道ID: {ChannelId}", 
-                socketThreadChannel.Id, socketThreadChannel.ParentChannel.Id, $"https://discord.com/channels/{socketThreadChannel.Guild.Id}/{socketThreadChannel.Id}");
+                socketThreadChannel.Id, socketThreadChannel.ParentChannel?.Id ?? socketThreadChannel.CategoryId ?? 0, $"https://discord.com/channels/{socketThreadChannel.Guild.Id}/{socketThreadChannel.Id}");
+            RecordListenerFailure(nameof(ThreadCreatedAsync), ex);
         }
     }
 
@@ -580,11 +648,13 @@ public class Listener
             {
                 _logger.Debug("⏭️ 父频道类型不支持: {ParentChannelType}", parentChannel.GetType().Name);
             }
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理帖子更新事件时发生错误, 帖子ID: {ThreadId}, 频道ID: {ChannelId}", 
-                socketThreadChannel.Id, socketThreadChannel.ParentChannel.Id, $"https://discord.com/channels/{socketThreadChannel.Guild.Id}/{socketThreadChannel.Id}");
+                socketThreadChannel.Id, socketThreadChannel.ParentChannel?.Id ?? socketThreadChannel.CategoryId ?? 0, $"https://discord.com/channels/{socketThreadChannel.Guild.Id}/{socketThreadChannel.Id}");
+            RecordListenerFailure(nameof(ThreadUpdateAsync), ex);
         }
     }
 
@@ -602,10 +672,12 @@ public class Listener
             
             // 从缓存中移除该帖子
             _forumThreadIds.TryRemove(cacheableChannel.Id, out _);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理帖子删除事件时发生错误, 帖子ID: {ThreadId}", cacheableChannel.Id);
+            RecordListenerFailure(nameof(DeleteThreadAsync), ex);
         }
     }
     #endregion
@@ -624,10 +696,12 @@ public class Listener
             _logger.Debug("➕ 检测到反应添加: 消息ID {MessageId}, 频道ID {ChannelId}", 
                 cacheableMessage.Id, cacheableChannel.Id);
             await ReactionProcessAsync(cacheableMessage, cacheableChannel, reaction, NumericUpdateType.Increase);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "❌ <Task>: 处理反应添加事件时发生错误, 消息ID: {Messaged}, 频道ID: {ChannelId}", cacheableChannel.Id, cacheableChannel.Id);
+            _logger.Error(ex, "❌ <Task>: 处理反应添加事件时发生错误, 消息ID: {MessageId}, 频道ID: {ChannelId}", cacheableMessage.Id, cacheableChannel.Id);
+            RecordListenerFailure(nameof(ReactionAddedAsync), ex);
         }
     }
 
@@ -644,10 +718,12 @@ public class Listener
             _logger.Debug("➖ 检测到反应移除: 消息ID {MessageId}, 频道ID {ChannelId}", 
                 cacheableMessage.Id, cacheableChannel.Id);
             await ReactionProcessAsync(cacheableMessage, cacheableChannel, reaction, NumericUpdateType.Decrease);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "❌ <Task>: 处理反应移除事件时发生错误, 消息ID: {Messaged}, 频道ID: {ChannelId}", cacheableChannel.Id, cacheableChannel.Id);
+            _logger.Error(ex, "❌ <Task>: 处理反应移除事件时发生错误, 消息ID: {MessageId}, 频道ID: {ChannelId}", cacheableMessage.Id, cacheableChannel.Id);
+            RecordListenerFailure(nameof(ReactionRemovedAsync), ex);
         }
     }
 
@@ -754,14 +830,14 @@ public class Listener
             if (socketChannel is SocketForumChannel socketForumChannel && socketForumChannel.CategoryId.HasValue)
             {
                 // 检查是否在排除的服务器列表中
-                if (_configLoader.Config.DeployConfig.ExcludeGuildIds.Contains(socketForumChannel.Guild.Id))
+                if (_configLoader.Value.ScanFilters.ExcludeGuildIds.Contains(socketForumChannel.Guild.Id))
                 {
                     _logger.Debug("⏭️ 论坛频道所在服务器被排除: [{GuildName}]", socketForumChannel.Guild.Name);
                     return;
                 }
                 
                 // 检查是否在排除的分类列表中
-                if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(socketForumChannel.CategoryId.Value))
+                if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(socketForumChannel.CategoryId.Value))
                 {
                     _logger.Debug("⏭️ 论坛频道所在分类被排除: CategoryId {CategoryId}", socketForumChannel.CategoryId.Value);
                     return;
@@ -773,12 +849,14 @@ public class Listener
                 await _dataProcessService.CreateOrUpdateChannelProcessAsync(socketForumChannel);
                 _logger.Info("✅ 论坛频道创建处理完成: [{GuildName}.{ChannelName}]", 
                     socketForumChannel.Guild.Name, socketForumChannel.Name);
+                RecordListenerSuccess();
             }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理频道创建事件时发生错误: 频道ID {ChannelId}", 
                 socketChannel.Id);
+            RecordListenerFailure(nameof(ChannelCreatedAsync), ex);
         }
     }
 
@@ -796,14 +874,14 @@ public class Listener
             if (socketAfterChannel is SocketForumChannel socketForumChannel && socketForumChannel.CategoryId.HasValue)
             {
                 // 检查是否在排除的服务器列表中
-                if (_configLoader.Config.DeployConfig.ExcludeGuildIds.Contains(socketForumChannel.Guild.Id))
+                if (_configLoader.Value.ScanFilters.ExcludeGuildIds.Contains(socketForumChannel.Guild.Id))
                 {
                     _logger.Debug("⏭️ 论坛频道所在服务器被排除: [{GuildName}]", socketForumChannel.Guild.Name);
                     return;
                 }
                 
                 // 检查是否在排除的分类列表中
-                if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(socketForumChannel.CategoryId.Value))
+                if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(socketForumChannel.CategoryId.Value))
                 {
                     _logger.Debug("⏭️ 论坛频道所在分类被排除: CategoryId {CategoryId}", socketForumChannel.CategoryId.Value);
                     return;
@@ -815,12 +893,14 @@ public class Listener
                 await _dataProcessService.CreateOrUpdateChannelProcessAsync(socketForumChannel);
                 _logger.Info("✅ 论坛频道更新处理完成: [{GuildName}.{ChannelName}]", 
                     socketForumChannel.Guild.Name, socketForumChannel.Name);
+                RecordListenerSuccess();
             }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理频道更新事件时发生错误: 频道ID {ChannelId}", 
                 socketAfterChannel.Id);
+            RecordListenerFailure(nameof(ChannelUpdatedAsync), ex);
         }
     }
 
@@ -837,14 +917,14 @@ public class Listener
             if (socketChannel is SocketForumChannel socketForumChannel && socketForumChannel.CategoryId.HasValue)
             {
                 // 检查是否在排除的服务器列表中
-                if (_configLoader.Config.DeployConfig.ExcludeGuildIds.Contains(socketForumChannel.Guild.Id))
+                if (_configLoader.Value.ScanFilters.ExcludeGuildIds.Contains(socketForumChannel.Guild.Id))
                 {
                     _logger.Debug("⏭️ 论坛频道所在服务器被排除: [{GuildName}]", socketForumChannel.Guild.Name);
                     return;
                 }
 
                 // 检查是否在排除的分类列表中
-                if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(socketForumChannel.CategoryId.Value))
+                if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(socketForumChannel.CategoryId.Value))
                 {
                     _logger.Debug("⏭️ 论坛频道所在分类被排除: CategoryId {CategoryId}", socketForumChannel.CategoryId.Value);
                     return;
@@ -864,12 +944,14 @@ public class Listener
                     _forumThreadIds.TryRemove(threadId, out _);
                     _logger.Debug("🧹 清理缓存: 移除帖子ID {ThreadId}", threadId);
                 }
+                RecordListenerSuccess();
             }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理频道删除事件时发生错误: 频道ID {ChannelId}",
                 socketChannel.Id);
+            RecordListenerFailure(nameof(ChannelDestroyedAsync), ex);
         }
     }
     #endregion
@@ -881,11 +963,13 @@ public class Listener
         try
         {
             await _dataProcessService.ThreadMemberJoinedProcessAsync(socketThreadUser);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理帖子成员加入时发生错误, 用户: {UserName}, 用户ID: {UserId}, 帖子: {ThreadName}, 帖子ID: {ThreadId}, 加入于: {ThreadJoinedAt}",
                 socketThreadUser.GlobalName, socketThreadUser.Id, socketThreadUser.Thread.Name ,socketThreadUser.Thread.Id, socketThreadUser.ThreadJoinedAt);
+            RecordListenerFailure(nameof(ThreadMemberJoinedAsync), ex);
         }
     }
     public async Task ThreadMemberLeftAsync(SocketThreadUser socketThreadUser)
@@ -893,11 +977,13 @@ public class Listener
         try
         {
             await _dataProcessService.ThreadMemberLeftProcessAsync(socketThreadUser);
+            RecordListenerSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ <Task>: 处理帖子成员离开时发生错误, 用户: {UserName}, 用户ID: {UserId}, 帖子: {ThreadName}, 帖子ID: {ThreadId}, 曾加入于: {ThreadJoinedAt}",
                 socketThreadUser.GlobalName, socketThreadUser.Id, socketThreadUser.Thread.Name ,socketThreadUser.Thread.Id, socketThreadUser.ThreadJoinedAt);
+            RecordListenerFailure(nameof(ThreadMemberLeftAsync), ex);
         }
 
     }
@@ -926,7 +1012,7 @@ public class Listener
             }
             
             // 检查服务器是否在排除列表中
-            if (_configLoader.Config.DeployConfig.ExcludeGuildIds.Contains(channel.Guild.Id))
+            if (_configLoader.Value.ScanFilters.ExcludeGuildIds.Contains(channel.Guild.Id))
             {
                 _logger.Debug("🔍 过滤检查: 服务器 [{GuildName}] (ID: {GuildId}) 在排除列表中", 
                     channel.Guild.Name, channel.Guild.Id);
@@ -940,7 +1026,7 @@ public class Listener
             
             // 检查频道ID是否在排除列表中
             var channelId = actualChannel.Id;
-            if (_configLoader.Config.DeployConfig.ExcludeChannelIds.Contains(channelId))
+            if (_configLoader.Value.ScanFilters.ExcludeChannelIds.Contains(channelId))
             {
                 _logger.Debug("🔍 过滤检查: 频道 (ID: {ChannelId}) 在排除列表中", channelId);
                 return true;
@@ -964,7 +1050,7 @@ public class Listener
                 return true;
             }
             
-            if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(categoryId.Value))
+            if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(categoryId.Value))
             {
                 _logger.Debug("🔍 过滤检查: 分类 (ID: {CategoryId}) 在排除列表中", categoryId.Value);
                 return true;
@@ -999,7 +1085,7 @@ public class Listener
 
             // 检查频道ID是否在排除列表中
             var channelId = socketForumChannel.Id;
-            if (_configLoader.Config.DeployConfig.ExcludeChannelIds.Contains(channelId))
+            if (_configLoader.Value.ScanFilters.ExcludeChannelIds.Contains(channelId))
             {
                 _logger.Debug("🔍 过滤检查: 论坛频道 [{ChannelName}] (ID: {ChannelId}) 在排除列表中", 
                     socketForumChannel.Name, channelId);
@@ -1016,7 +1102,7 @@ public class Listener
                 return true;
             }
             
-            if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(categoryId.Value))
+            if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(categoryId.Value))
             {
                 _logger.Debug("🔍 过滤检查: 论坛频道 [{ChannelName}] 的分类 (ID: {CategoryId}) 在排除列表中", 
                     socketForumChannel.Name, categoryId.Value);
@@ -1052,7 +1138,7 @@ public class Listener
 
             // 检查频道ID是否在排除列表中
             var channelId = socketTextChannel.Id;
-            if (_configLoader.Config.DeployConfig.ExcludeChannelIds.Contains(channelId))
+            if (_configLoader.Value.ScanFilters.ExcludeChannelIds.Contains(channelId))
             {
                 _logger.Debug("🔍 过滤检查: 文字频道 [{ChannelName}] (ID: {ChannelId}) 在排除列表中",
                     socketTextChannel.Name, channelId);
@@ -1069,7 +1155,7 @@ public class Listener
                 return true;
             }
 
-            if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(categoryId.Value))
+            if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(categoryId.Value))
             {
                 _logger.Debug("🔍 过滤检查: 文字频道 [{ChannelName}] 的分类 (ID: {CategoryId}) 在排除列表中",
                     socketTextChannel.Name, categoryId.Value);

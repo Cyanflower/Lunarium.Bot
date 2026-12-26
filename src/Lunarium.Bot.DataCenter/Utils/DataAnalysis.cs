@@ -16,10 +16,10 @@ namespace Lunarium.Bot.DataCenter.Utils;
 public class DataAnalysis
 {
     private readonly DatabaseService _databaseService;
-    private readonly ConfigLoader _configLoader;
+    private readonly DataCenterConfigLoader _configLoader;
     private readonly ILogger _logger;
 
-    public DataAnalysis(DatabaseService databaseService, ConfigLoader configLoader, ILogger logger)
+    public DataAnalysis(DatabaseService databaseService, DataCenterConfigLoader configLoader, ILogger logger)
     {
         _databaseService = databaseService;
         _configLoader = configLoader;
@@ -40,9 +40,14 @@ public class DataAnalysis
 
         try
         {
-            // 遍历每个配置的服务器
-            foreach (var (guildId, guildConfig) in _configLoader.Config.DeployConfig.GuildAnalysisConfigs)
+            // 遍历每个配置了分析报告的服务器
+            foreach (var (guildId, guildEntry) in _configLoader.Value.GuildConfigs)
             {
+                if (guildEntry.Analysis is not { } guildConfig)
+                {
+                    continue;
+                }
+
                 _logger.Info("📊 正在为服务器 {GuildId} 生成报告...", guildId);
 
                 try

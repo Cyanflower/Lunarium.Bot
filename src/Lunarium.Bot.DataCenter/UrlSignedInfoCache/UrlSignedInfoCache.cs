@@ -1,6 +1,8 @@
 using System.Text;
 
+using Lunarium.Bot.DataCenter.Health;
 using Lunarium.Bot.DataCenter.Models;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Logging;
 
 namespace Lunarium.Bot.DataCenter.UrlSignedInfoCache;
@@ -8,6 +10,7 @@ namespace Lunarium.Bot.DataCenter.UrlSignedInfoCache;
 public class UrlSignedInfoCacheService
 {
     private readonly ILogger _logger;
+    private readonly IDataCenterHealthReporter _healthReporter;
     private readonly ReaderWriterLockSlim _lock = new();
     private readonly UrlSignedBuckets _buckets = new(bucketCount: 24);
 
@@ -17,8 +20,14 @@ public class UrlSignedInfoCacheService
     private DateTimeOffset _planTime = DateTimeOffset.UtcNow;
 
     public UrlSignedInfoCacheService(ILogger logger)
+        : this(logger, healthReporter: null)
+    {
+    }
+
+    internal UrlSignedInfoCacheService(ILogger logger, IDataCenterHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("UrlSignedInfoCacheService");
+        _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
     }
 
     /// <summary>
@@ -47,10 +56,12 @@ public class UrlSignedInfoCacheService
         {
             _lock.ExitWriteLock();
         }
-    }
 
-    /// <summary>
-    /// 领取 0..当前小时 之间所有尚未执行的桶（正常只有一个；漏跑时合并追补），
+        _healthReporter.ResolveIncidentIfActive(
+            "Cache",
+            "url-cache-requeue-overflow",
+            "URL 签名计划已重建，重试队列恢复正常");
+    }
     /// 并把它们标记为已执行。桶索引由计划建立时刻起算的小时数决定。
     /// </summary>
     public UrlCheckResult HourlyCheck()
@@ -115,12 +126,13 @@ public class UrlSignedInfoCacheService
 
     /// <summary>
     /// 把本轮处理失败的条目塞进下一个尚未执行的桶，下一小时重试。
-    /// 若已经没有未执行的桶，则丢弃；这些条目不会被写 null，下一次 DailySync 会把它们重新排入计划。
+    /// 若已经没有未执行的桶，则返回 <see langword="false"/> 并上报警告；这些条目不会被写 null，下一次 DailySync 会把它们重新排入计划。
     /// </summary>
-    public void RequeueToNextBucket(IReadOnlyCollection<UrlSignedInfo> items)
+    public bool RequeueToNextBucket(IReadOnlyCollection<UrlSignedInfo> items)
     {
-        if (items.Count == 0) return;
+        if (items.Count == 0) return true;
 
+        bool overflow = false;
         _lock.EnterWriteLock();
         try
         {
@@ -128,26 +140,41 @@ public class UrlSignedInfoCacheService
             HourlyBucket? bucket = _buckets.GetNextUnrunBucket(current);
             if (bucket is null)
             {
+                overflow = true;
                 _logger.Error(
                     "URL 重试队列已无未执行的桶，本轮 {Count} 条无法回插，等待下一次 DailySync 重排",
                     items.Count);
-                return;
             }
-
-            foreach (UrlSignedInfo item in items)
+            else
             {
-                bucket.AddSignedUrl(item);
-            }
+                foreach (UrlSignedInfo item in items)
+                {
+                    bucket.AddSignedUrl(item);
+                }
 
-            _logger.Info(
-                "URL 处理失败重试: {Count} 条已排入下一个未执行的桶 (Bucket={BucketIndex})",
-                items.Count,
-                bucket.Index);
+                _logger.Info(
+                    "URL 处理失败重试: {Count} 条已排入下一个未执行的桶 (Bucket={BucketIndex})",
+                    items.Count,
+                    bucket.Index);
+            }
         }
         finally
         {
             _lock.ExitWriteLock();
         }
+
+        if (overflow)
+        {
+            _healthReporter.ReportIncident(
+                "Cache",
+                IncidentSeverity.Warning,
+                "URL 签名重试队列溢出",
+                $"本轮 {items.Count} 条 URL 重试无法回插，已无未执行桶，等待下次 DailySync 重排",
+                "url-cache-requeue-overflow");
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>

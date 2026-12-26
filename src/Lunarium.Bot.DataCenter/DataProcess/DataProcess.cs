@@ -1,26 +1,24 @@
-using Microsoft.Extensions.DependencyInjection;
-
-using Npgsql;
+using System.Net.Sockets;
 using Discord;
-using Discord.Net;
-using Polly;
-using Polly.Retry;
-
+using Discord.WebSocket;
+using Lunarium.Bot.DataCenter.Database;
+using Lunarium.Bot.DataCenter.Health;
+using Lunarium.Bot.Framework.RateLimiting;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
-using Lunarium.Bot.Framework.RateLimiting;
-
-using Lunarium.Bot.DataCenter.Database;
-using Lunarium.Bot.DataCenter.Models;
-using Lunarium.Bot.DataCenter.Utils;
-using Discord.WebSocket;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Polly.Retry;
 
 namespace Lunarium.Bot.DataCenter.DataProcess;
 
 public partial class DataProcessService
 {
+    internal const int ConsecutiveFailureThreshold = 3;
+
     public readonly ILogger _logger;
-    public readonly ConfigLoader _configLoader;
+    public readonly DataCenterConfigLoader _configLoader;
     private readonly DatabaseService _databaseService;
     private readonly DiscordSocketClient _discordSocketClient;
     private readonly HttpClient _httpClient;
@@ -28,19 +26,34 @@ public partial class DataProcessService
     private readonly RequestOptions _requestOptions;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly AsyncRetryPolicy _dbRetryPolicy;
-
+    private readonly IDataCenterHealthReporter _healthReporter;
+    private int _consecutiveFailures;
 
     public DataProcessService(
         ILogger logger,
-        ConfigLoader configLoader,
+        DataCenterConfigLoader configLoader,
         DatabaseService databaseService,
         DiscordSocketClient discordSocketClient,
         ProxyUrl? proxyUrl,
         RateLimitedExecutor rateLimitedExecutor,
         RequestOptions requestOptions,
         [FromKeyedServices("HttpPolicy")] AsyncRetryPolicy httpRetryPolicy,
-        [FromKeyedServices("DbPolicy")] AsyncRetryPolicy dbRetryPolicy
-    )
+        [FromKeyedServices("DbPolicy")] AsyncRetryPolicy dbRetryPolicy)
+        : this(logger, configLoader, databaseService, discordSocketClient, proxyUrl, rateLimitedExecutor, requestOptions, httpRetryPolicy, dbRetryPolicy, null)
+    {
+    }
+
+    internal DataProcessService(
+        ILogger logger,
+        DataCenterConfigLoader configLoader,
+        DatabaseService databaseService,
+        DiscordSocketClient discordSocketClient,
+        ProxyUrl? proxyUrl,
+        RateLimitedExecutor rateLimitedExecutor,
+        RequestOptions requestOptions,
+        AsyncRetryPolicy httpRetryPolicy,
+        AsyncRetryPolicy dbRetryPolicy,
+        IDataCenterHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("DataProcessService");
         _configLoader = configLoader;
@@ -52,8 +65,63 @@ public partial class DataProcessService
         _requestOptions = requestOptions;
         _httpRetryPolicy = httpRetryPolicy;
         _dbRetryPolicy = dbRetryPolicy;
+        _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
 
         _logger.Info("✅ 数据处理服务已初始化。");
+    }
+
+    internal static bool IsDatabaseException(Exception ex)
+    {
+        Exception? current = ex;
+        while (current is not null)
+        {
+            if (current is NpgsqlException or TimeoutException or SocketException)
+            {
+                return true;
+            }
+
+            current = current.InnerException;
+        }
+
+        return false;
+    }
+
+    internal void RecordProcessSuccess()
+    {
+        Interlocked.Exchange(ref _consecutiveFailures, 0);
+        _healthReporter.ResolveIncidentIfActive(
+            "Database",
+            "dataprocess-db",
+            "实时数据处理数据库写入已恢复正常");
+        _healthReporter.ResolveIncidentIfActive(
+            "DataProcess",
+            "dataprocess-errors",
+            "实时数据处理已恢复正常");
+    }
+
+    internal void RecordProcessFailure(string operation, Exception ex)
+    {
+        if (IsDatabaseException(ex))
+        {
+            _healthReporter.ReportIncident(
+                "Database",
+                IncidentSeverity.Error,
+                "实时数据处理数据库写入失败",
+                $"操作 {operation}: {ex.GetType().Name}: {ex.Message}",
+                "dataprocess-db");
+            return;
+        }
+
+        var consecutive = Interlocked.Increment(ref _consecutiveFailures);
+        if (consecutive >= ConsecutiveFailureThreshold)
+        {
+            _healthReporter.ReportIncident(
+                "DataProcess",
+                IncidentSeverity.Error,
+                "实时数据处理连续失败",
+                $"连续失败 {consecutive} 次，最近操作 {operation}: {ex.GetType().Name}: {ex.Message}",
+                "dataprocess-errors");
+        }
     }
 
     /// <summary>

@@ -28,7 +28,7 @@ namespace Lunarium.Bot.DataCenter.DataFetcher;
 public class MembersScanner
 {
     private readonly ILogger _logger;
-    private readonly ConfigLoader _configLoader;
+    private readonly DataCenterConfigLoader _configLoader;
     private readonly DiscordSocketClient _client;
     private readonly DataProcessService _dataProcessService;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
@@ -36,11 +36,11 @@ public class MembersScanner
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly AsyncRetryPolicy _dbRetryPolicy;
     private Dictionary<ulong, RestRole> _rolesCache = new();
-    private HashSet<ulong> DeployGuildIds => _configLoader.Config.DeployConfig.DeployGuildIds;
-    private HashSet<ulong> ExcludeGuildIds => _configLoader.Config.DeployConfig.ExcludeGuildIds;
+    private IReadOnlySet<ulong> DeployGuildIds => _configLoader.DeployGuildIds;
+    private IReadOnlyCollection<ulong> ExcludeGuildIds => _configLoader.Value.ScanFilters.ExcludeGuildIds;
     public MembersScanner(
         ILogger logger,
-        ConfigLoader configLoader,
+        DataCenterConfigLoader configLoader,
         DiscordSocketClient discordSocketClient,
         DataProcessService dataProcessService,
         RateLimitedExecutor rateLimitedExecutor,
@@ -60,6 +60,12 @@ public class MembersScanner
     }
 
     public async Task<string> SyncScanAsync(ScanProgressReporter? reporter = null)
+    {
+        var (report, _, _, _) = await SyncScanWithSummaryAsync(reporter);
+        return report;
+    }
+
+    internal async Task<(string Report, int Guilds, int Roles, int Members)> SyncScanWithSummaryAsync(ScanProgressReporter? reporter = null)
     {
         var startTime = DateTimeOffset.UtcNow;
         _logger.Info("🚀 开始执行成员与身份组同步任务...");
@@ -140,7 +146,8 @@ public class MembersScanner
             statsBuilder.AppendLine($"> - 成员获取: {(phase3Start - phase2Start).TotalSeconds:F2} 秒");
             statsBuilder.AppendLine($"> - 数据库写入: {phase3Duration.TotalSeconds:F2} 秒");
 
-            return statsBuilder.ToString();
+            var guildCountTotal = Math.Max(scannedRoleGuilds, scannedMemberGuilds);
+            return (statsBuilder.ToString(), guildCountTotal, allRoleDatas.Count, allMemberDatas.Count);
         }
         catch (Exception ex)
         {

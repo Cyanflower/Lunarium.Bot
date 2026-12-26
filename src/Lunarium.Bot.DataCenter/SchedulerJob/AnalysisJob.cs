@@ -1,47 +1,59 @@
 using System.Collections.Concurrent;
-using System.Text;
 using Discord;
 using Discord.WebSocket;
-using Microsoft.Extensions.DependencyInjection;
-using Polly.Retry;
+using Lunarium.Bot.DataCenter.Health;
+using Lunarium.Bot.DataCenter.Utils;
+using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Logging;
-using Lunarium.Bot.DataCenter.Utils;
+using Lunarium.Scheduler;
 using Lunarium.Scheduler.Interfaces;
+using Microsoft.Extensions.DependencyInjection;
+using Polly.Retry;
 
 namespace Lunarium.Bot.DataCenter.Scheduler;
 
 /// <summary>
-/// 一个定时任务，负责执行数据分析、生成报告并通过 Embed 消息推送到各服务器的 Dashboard 频道。
+/// 一个定时任务，负责执行数据分析、生成报告并通过 Components V2 消息推送到各服务器的 Dashboard 频道。
 /// 支持多服务器独立推送，每个服务器接收各自的数据分析报告。
 /// </summary>
 public class AnalysisAsyncJob : IAsyncJob
 {
+    internal const string JobName = "每日分析";
+
     private readonly ILogger _logger;
     private readonly DataAnalysis _dataAnalysis;
     private readonly DiscordSocketClient _client;
-    private readonly ConfigLoader _configLoader;
-
-    // 线程安全的频道缓存字典，避免重复调用 API 获取频道信息
+    private readonly DataCenterConfigLoader _configLoader;
     private readonly ConcurrentDictionary<ulong, IMessageChannel> _dashboardChannelCache = new();
-
-    // 全局限速与重试
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly AsyncRetryPolicy _httpRetryPolicy;
-
-    // Discord API 请求选项：统一使用全局配置（60s 绝对期限 + RetryMode.AlwaysFail），
-    // 重试一律交给 HttpPolicy。不要在本类里另建 AlwaysRetry 的 RequestOptions，
-    // 那会让超时后的请求在 RequestQueueBucket 里无限空转（已踩过）。
     private readonly RequestOptions _requestOptions;
+    private readonly LunariumScheduler? _scheduler;
+    private readonly IDataCenterHealthReporter _healthReporter;
 
     public AnalysisAsyncJob(
         ILogger logger,
-        ConfigLoader configLoader,
+        DataCenterConfigLoader configLoader,
         DataAnalysis dataAnalysis,
         DiscordSocketClient client,
         RateLimitedExecutor rateLimitedExecutor,
         RequestOptions requestOptions,
         [FromKeyedServices("HttpPolicy")] AsyncRetryPolicy httpRetryPolicy)
+        : this(logger, configLoader, dataAnalysis, client, rateLimitedExecutor, requestOptions, httpRetryPolicy, null, null)
+    {
+    }
+
+    internal AnalysisAsyncJob(
+        ILogger logger,
+        DataCenterConfigLoader configLoader,
+        DataAnalysis dataAnalysis,
+        DiscordSocketClient client,
+        RateLimitedExecutor rateLimitedExecutor,
+        RequestOptions requestOptions,
+        AsyncRetryPolicy httpRetryPolicy,
+        LunariumScheduler? scheduler = null,
+        IDataCenterHealthReporter? healthReporter = null)
     {
         _logger = logger.ForContext("AnalysisJob");
         _configLoader = configLoader;
@@ -50,136 +62,154 @@ public class AnalysisAsyncJob : IAsyncJob
         _rateLimitedExecutor = rateLimitedExecutor;
         _requestOptions = requestOptions;
         _httpRetryPolicy = httpRetryPolicy;
+        _scheduler = scheduler;
+        _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
     }
 
-    /// <summary>
-    /// Coravel 调度器调用的主入口方法
-    /// </summary>
     public async Task ExecuteAsync()
     {
-        _logger.Info("🚀 分析与报告推送任务开始执行...");
-
-        // 用于跟踪成功处理的频道，以便后续清理失效缓存
-        var successfullyProcessedChannels = new ConcurrentBag<ulong>();
-
-        try
-        {
-            // === 1. 数据准备阶段 ===
-            _logger.Info("📊 正在生成所有服务器的数据分析报告...");
-            var allReports = await _dataAnalysis.GenerateAllGuildReportsAsync();
-
-            if (!allReports.Any())
+        await _healthReporter.RunScheduledJobAsync(
+            _scheduler,
+            async ctx =>
             {
-                _logger.Warning("⚠️ 数据分析未生成任何报告，本次任务提前结束。");
-                return;
-            }
-
-            _logger.Info("✅ 数据分析完成，共为 {Count} 个服务器生成报告", allReports.Count);
-
-            // === 2. 并发推送阶段 ===
-            _logger.Info("📤 开始并发推送报告到各服务器的 Dashboard 频道...");
-
-            var pushTasks = allReports.Select(async kvp =>
-            {
-                var guildId = kvp.Key;
-                var reports = kvp.Value;
-                var taskLogger = _logger.ForContext($"Task: Guild-{guildId}");
+                _logger.Info("🚀 分析与报告推送任务开始执行...");
+                var successfullyProcessedChannels = new ConcurrentBag<ulong>();
 
                 try
                 {
-                    // 获取该服务器的配置
-                    if (!_configLoader.Config.DeployConfig.GuildAnalysisConfigs.TryGetValue(guildId, out var guildConfig))
+                    _logger.Info("📊 正在生成所有服务器的数据分析报告...");
+                    var allReports = await _dataAnalysis.GenerateAllGuildReportsAsync();
+
+                    if (!allReports.Any())
                     {
-                        taskLogger.Warning("⚠️ 服务器 {GuildId} 缺少 GuildAnalysisConfig 配置，跳过推送", guildId);
+                        _logger.Warning("⚠️ 数据分析未生成任何报告，本次任务提前结束。");
+                        ctx.SetSummary("无分析数据");
+                        ctx.MarkFailed("数据分析未生成任何报告", important: false);
                         return;
                     }
 
-                    var dashboardChannelId = guildConfig.DashboardChannelId;
-                    taskLogger.Info("🎯 目标 Dashboard 频道: {ChannelId}", dashboardChannelId);
+                    _logger.Info("✅ 数据分析完成，共为 {Count} 个服务器生成报告", allReports.Count);
+                    _logger.Info("📤 开始并发推送报告到各服务器的 Dashboard 频道...");
 
-                    // 获取 Dashboard 频道（优先从缓存）
-                    var dashboardChannel = await GetOrCacheDashboardChannelAsync(dashboardChannelId, taskLogger);
-                    if (dashboardChannel is null)
+                    int succeededGuilds = 0;
+                    int skippedGuilds = 0;
+                    int failedGuilds = 0;
+                    var failureMessages = new ConcurrentQueue<string>();
+
+                    var pushTasks = allReports.Select(async kvp =>
                     {
-                        taskLogger.Warning("⚠️ 无法获取 Dashboard 频道 {ChannelId}，跳过推送", dashboardChannelId);
-                        return;
-                    }
+                        var guildId = kvp.Key;
+                        var reports = kvp.Value;
+                        var taskLogger = _logger.ForContext($"Task: Guild-{guildId}");
 
-                    // 转换为 Discord Embed
-                    taskLogger.Info("🔄 正在将报告转换为 Discord Embed 格式...");
-                    var embedDict = DisplayEmbedBuilder.ForumInfoToEmbed(reports);
+                        try
+                        {
+                            if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var guildEntry) || guildEntry.Analysis is not { } guildConfig)
+                            {
+                                taskLogger.Warning("⚠️ 服务器 {GuildId} 缺少 Analysis 配置，跳过推送", guildId);
+                                Interlocked.Increment(ref skippedGuilds);
+                                return;
+                            }
 
-                    // 按配置的 ChannelOrder 排序
-                    var sortedEmbeds = SortEmbedsByOrder(embedDict, guildId);
+                            var dashboardChannelId = guildConfig.DashboardChannelId;
+                            taskLogger.Info("🎯 目标 Dashboard 频道: {ChannelId}", dashboardChannelId);
 
-                    if (!sortedEmbeds.Any())
+                            var dashboardChannel = await GetOrCacheDashboardChannelAsync(dashboardChannelId, taskLogger);
+                            if (dashboardChannel is null)
+                            {
+                                taskLogger.Warning("⚠️ 无法获取 Dashboard 频道 {ChannelId}，跳过推送", dashboardChannelId);
+                                Interlocked.Increment(ref failedGuilds);
+                                failureMessages.Enqueue($"{guildId}: 无法获取 Dashboard 频道 {dashboardChannelId}");
+                                return;
+                            }
+
+                            taskLogger.Info("🔄 正在将报告转换为 Components V2 格式...");
+                            var reportDict = DisplayReportBuilder.BuildForumReports(reports);
+                            var sortedReports = SortReportsByOrder(reportDict);
+
+                            if (sortedReports.Count == 0)
+                            {
+                                taskLogger.Warning("⚠️ 未生成任何报告卡片，跳过推送");
+                                Interlocked.Increment(ref skippedGuilds);
+                                return;
+                            }
+
+                            taskLogger.Info("📝 已生成 {Count} 张报告卡片，开始发送...", sortedReports.Count);
+
+                            var sentMessages = new List<(string Category, string JumpUrl)>();
+                            foreach (var (categoryName, component) in sortedReports)
+                            {
+                                var sentMessage = await _httpRetryPolicy.ExecuteAsync(
+                                    token => _rateLimitedExecutor.WriteAndWaitAsync(
+                                        async _ => await dashboardChannel.SendMessageAsync(
+                                            components: component,
+                                            allowedMentions: AllowedMentions.None,
+                                            options: _requestOptions),
+                                        token),
+                                    CancellationToken.None);
+                                sentMessages.Add((categoryName, sentMessage.GetJumpUrl()));
+                            }
+
+                            taskLogger.Info("✅ 成功发送 {Count} 条报告卡片", sentMessages.Count);
+
+                            await SendSummaryMessageAsync(dashboardChannel, sentMessages, taskLogger);
+
+                            successfullyProcessedChannels.Add(dashboardChannelId);
+                            Interlocked.Increment(ref succeededGuilds);
+                            taskLogger.Info("🎉 服务器 {GuildId} 的报告推送完成！", guildId);
+                        }
+                        catch (Exception ex)
+                        {
+                            Interlocked.Increment(ref failedGuilds);
+                            failureMessages.Enqueue($"{guildId}: {ex.GetType().Name}: {ex.Message}");
+                            taskLogger.Error(ex, "❌ 向服务器 {GuildId} 推送报告时发生严重错误", guildId);
+                        }
+                    });
+
+                    await Task.WhenAll(pushTasks);
+                    _logger.Info("✅ 所有服务器的推送任务均已执行完毕");
+
+                    if (failedGuilds > 0)
                     {
-                        taskLogger.Warning("⚠️ 未生成任何 Embed，跳过推送");
-                        return;
+                        failureMessages.TryPeek(out var firstError);
+                        ctx.SetSummary($"成功 {succeededGuilds}/{allReports.Count} 服 · 失败 {failedGuilds}");
+                        ctx.MarkFailed($"有 {failedGuilds}/{allReports.Count} 个服务器报告推送失败: {firstError}", important: true);
                     }
-
-                    taskLogger.Info("📝 已生成 {Count} 个 Embed，开始发送...", sortedEmbeds.Count);
-
-                    // 串行发送所有 Embed（保证消息顺序）
-                    var sentMessages = new List<(string category, IUserMessage message)>();
-                    foreach (var embed in sortedEmbeds)
+                    else
                     {
-                        var categoryName = embed.Title ?? "未知分类";
-                        // 限速在重试内部：每次重试尝试都会重新排队取令牌
-                        var sentMessage = await _httpRetryPolicy.ExecuteAsync(
-                            token => _rateLimitedExecutor.WriteAndWaitAsync(
-                                async _ => await dashboardChannel.SendMessageAsync(embed: embed, options: _requestOptions),
-                                token),
-                            CancellationToken.None);
-                        sentMessages.Add((categoryName, sentMessage));
+                        ctx.SetSummary($"成功 {succeededGuilds}/{allReports.Count} 服" + (skippedGuilds > 0 ? $" · 跳过 {skippedGuilds}" : ""));
                     }
-
-                    taskLogger.Info("✅ 成功发送 {Count} 条 Embed 报告", sentMessages.Count);
-
-                    // 构建并发送摘要/索引消息
-                    await SendSummaryMessageAsync(dashboardChannel, sentMessages, taskLogger);
-
-                    // 标记该频道为成功处理
-                    successfullyProcessedChannels.Add(dashboardChannelId);
-                    taskLogger.Info("🎉 服务器 {GuildId} 的报告推送完成！", guildId);
                 }
                 catch (Exception ex)
                 {
-                    taskLogger.Error(ex, "❌ 向服务器 {GuildId} 推送报告时发生严重错误", guildId);
+                    _logger.Critical(ex, "💥 AnalysisJob 在主执行流程中发生严重异常，任务可能未完成");
+                    throw;
                 }
-            });
-
-            // 等待所有推送任务完成
-            await Task.WhenAll(pushTasks);
-            _logger.Info("✅ 所有服务器的推送任务均已执行完毕");
-        }
-        catch (Exception ex)
-        {
-            _logger.Critical(ex, "💥 AnalysisJob 在主执行流程中发生严重异常，任务可能未完成");
-        }
-        finally
-        {
-            // === 3. 缓存清理阶段 ===
-            CleanupFailedChannelsFromCache(successfullyProcessedChannels);
-            _logger.Info("🏁 分析与报告推送任务执行结束");
-        }
+                finally
+                {
+                    CleanupFailedChannelsFromCache(successfullyProcessedChannels);
+                    _logger.Info("🏁 分析与报告推送任务执行结束");
+                }
+            },
+            new HealthJobOptions
+            {
+                DisplayName = JobName,
+                Timeout = TimeSpan.FromMinutes(20),
+                GracePeriod = TimeSpan.FromMinutes(5),
+                ImportantOnFailure = true,
+            },
+            fallbackJobId: JobName);
     }
 
-    /// <summary>
-    /// 获取或缓存 Dashboard 频道
-    /// </summary>
     private async Task<IMessageChannel?> GetOrCacheDashboardChannelAsync(ulong channelId, ILogger logger)
     {
-        // 尝试从缓存获取
         if (_dashboardChannelCache.TryGetValue(channelId, out var cachedChannel))
         {
             logger.Debug("✅ 从缓存中获取频道 {ChannelId}", channelId);
             return cachedChannel;
         }
 
-        // 缓存未命中，通过 API 获取
         logger.Debug("🔍 频道 {ChannelId} 不在缓存中，尝试通过 API 获取...", channelId);
-        // 限速在重试内部：每次重试尝试都会重新排队取令牌
         var channel = await _httpRetryPolicy.ExecuteAsync(
             token => _rateLimitedExecutor.WriteAndWaitAsync(
                 async _ => await _client.GetChannelAsync(channelId),
@@ -188,7 +218,6 @@ public class AnalysisAsyncJob : IAsyncJob
 
         if (channel is IMessageChannel messageChannel)
         {
-            // 添加到缓存
             if (_dashboardChannelCache.TryAdd(channelId, messageChannel))
             {
                 logger.Info("✅ 成功获取频道 {ChannelId} 并已添加到缓存", channelId);
@@ -200,51 +229,35 @@ public class AnalysisAsyncJob : IAsyncJob
         return null;
     }
 
-    /// <summary>
-    /// 按配置的 ChannelOrder 对 Embed 排序
-    /// </summary>
-    private List<Embed> SortEmbedsByOrder(Dictionary<string, Embed> embedDict, ulong guildId)
+    private List<(string Category, MessageComponent Component)> SortReportsByOrder(Dictionary<string, MessageComponent> reportDict)
     {
-        var sortedKeys = embedDict.Keys
-            .OrderBy(key => key == "总概览" ? -1 : _configLoader.Config.ChannelOrder.GetValueOrDefault(key, int.MaxValue))
+        return reportDict.Keys
+            .OrderBy(key => key == "总概览" ? -1 : _configLoader.Value.ChannelOrder.GetValueOrDefault(key, int.MaxValue))
+            .Select(key => (key, reportDict[key]))
             .ToList();
-
-        return sortedKeys.Select(key => embedDict[key]).ToList();
     }
 
-    /// <summary>
-    /// 发送摘要/索引消息
-    /// </summary>
     private async Task SendSummaryMessageAsync(
         IMessageChannel channel,
-        List<(string category, IUserMessage message)> sentMessages,
+        List<(string Category, string JumpUrl)> sentMessages,
         ILogger logger)
     {
         logger.Info("📋 正在构建并发送摘要信息...");
 
-        var summaryBuilder = new StringBuilder();
-        var currentTime = DateTimeOffset.UtcNow.AddHours(8); // UTC+8 时间
-        summaryBuilder.AppendLine($"## 📊 [{currentTime:yyyy-MM-dd}] 信息索引");
+        var currentTime = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8));
+        var summaryComponent = DisplayReportBuilder.BuildSummaryIndex(currentTime, sentMessages);
 
-        foreach (var (category, message) in sentMessages)
-        {
-            summaryBuilder.AppendLine($"> - **{category}**: [点击跳转]({message.GetJumpUrl()})");
-        }
-
-        summaryBuilder.AppendLine("-# 每天定时更新，报告记录保存在本频道内，可通过搜索 [时间] 进行查找。");
-
-        // 限速在重试内部：每次重试尝试都会重新排队取令牌
         await _httpRetryPolicy.ExecuteAsync(
             token => _rateLimitedExecutor.WriteAndWaitAsync(
-                async _ => await channel.SendMessageAsync(summaryBuilder.ToString()),
+                async _ => await channel.SendMessageAsync(
+                    components: summaryComponent,
+                    allowedMentions: AllowedMentions.None,
+                    options: _requestOptions),
                 token),
             CancellationToken.None);
         logger.Info("✅ 摘要信息发送成功！");
     }
 
-    /// <summary>
-    /// 清理失效的频道缓存
-    /// </summary>
     private void CleanupFailedChannelsFromCache(ConcurrentBag<ulong> successfulChannels)
     {
         _logger.Info("🧹 开始清理无效的 Dashboard 频道缓存...");

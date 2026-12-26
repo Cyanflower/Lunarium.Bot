@@ -229,11 +229,13 @@ public partial class DataProcessService
 
             });
             _logger.Debug("✅ 成功记录消息: 消息ID {MessageId}, 回复数: {MessageCount}", message.Id, restThread.MessageCount);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理论坛帖子消息失败: [{GuildName}.{ChannelName}.{ThreadName}] 消息ID: {MessageId}",
                 parentChannel.Guild.Name, parentChannel.Name, socketThreadChannel.Name, message.Id);
+            RecordProcessFailure(nameof(ThreadMessageProcessAsync), ex);
         }
     }
 
@@ -399,10 +401,13 @@ public partial class DataProcessService
                     }
 
                 });
+                RecordProcessSuccess();
             }
             catch (Exception ex)
             {
                 _logger.Error(ex);
+                RecordProcessFailure(nameof(ThreadMessageProcessAsync), ex);
+                return;
             }
             _logger.Debug("✅ 成功记录文字频道子区消息: 消息ID {MessageId}", message.Id);
         }
@@ -410,6 +415,7 @@ public partial class DataProcessService
         {
             _logger.Error(ex, "❌ 处理文字频道子区消息失败: [{GuildName}.{ChannelName}.{ThreadName}] 消息ID: {MessageId}",
                 parentChannel.Guild.Name, parentChannel.Name, socketThreadChannel.Name, message.Id);
+            RecordProcessFailure(nameof(ThreadMessageProcessAsync), ex);
         }
     }
 
@@ -511,11 +517,13 @@ public partial class DataProcessService
 
             });
             _logger.Debug("✅ 成功记录文字频道消息: 消息ID {MessageId}", message.Id);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理文字频道消息失败: [{GuildName}.{ChannelName}] 消息ID: {MessageId}",
                 parentChannel.Guild.Name, parentChannel.Name, message.Id);
+            RecordProcessFailure(nameof(TextChannelMessageProcess), ex);
         }
     }
 
@@ -595,11 +603,13 @@ public partial class DataProcessService
 
             });
             _logger.Debug("✅ 成功更新帖子首楼消息: 消息ID {MessageId}", message.Id);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理更新帖子首楼消息失败: 消息ID: {MessageId}, 链接: {MessageJumpUrl}",
                 message.Id, message.GetJumpUrl());
+            RecordProcessFailure(nameof(ThreadFirstMessageUpdateProcess), ex);
         }
     }
 
@@ -633,10 +643,12 @@ public partial class DataProcessService
             });
 
             _logger.Info("✅ 成功处理消息删除: 数量 {Count}", deletedMessage.Count);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理批量消息删除失败: 数量 {Count}", deletedMessage.Count);
+            RecordProcessFailure(nameof(MessagesDeleteProcess), ex);
         }
     }
 

@@ -1,18 +1,14 @@
-﻿// NuGet 包依赖
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
-
-// 解决方案内引用项目
-using Lunarium.Common;
+﻿using Lunarium.Bot.Framework;
 using Lunarium.Common.Net;
 using Lunarium.Logging;
 using Lunarium.Logging.Extensions;
-using Lunarium.Bot.Framework;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace Lunarium.Bot.DataCenter;
 
 /// <summary>
-/// 进程入口。职责只有四段：配置日志 → 环境准备 → 构建 Host → RunAsync。
+/// 进程入口。职责只有四段：配置日志 → 环境准备 → 构建 Host → 全局异常兜底并运行。
 /// 业务逻辑一律放进 <see cref="DataCenterBotService"/> 的私有 DI 容器。
 /// </summary>
 public class Program
@@ -25,19 +21,15 @@ public class Program
         {
             // === 1. 配置日志 ===
             rootLogger = LogConfigurator.Initialize();
-            ILogger mainLogger = rootLogger.ForContext("Main");
+            ILogger mainLogger = rootLogger.ForContext("Program");
 
-            // === 2. 环境准备（代理 / Token）===
+            // === 2. 环境准备（代理；Bot Token 在 BotService 内按 BotTokenFile > DATACENTER_BOT_TOKEN 解析） ===
             var proxyUrl = ProxyUrl.FromEnvironment();
-
-            // 环境变量名约定：<项目>_BOT_TOKEN，由 systemd 的 EnvironmentFile 提供
-            var token = EnvVar.GetRequired("DATACENTER_BOT_TOKEN");
 
             // === 3. 构建 Host ===
             var host = Host.CreateDefaultBuilder(args)
-                .ConfigureLogging((context, logging) =>
+                .ConfigureLogging((_, logging) =>
                 {
-                    // 用 Lunarium.Logging 替换 Host 默认日志系统
                     logging.AddLunariumLogger(rootLogger);
                 })
                 .ConfigureServices(services =>
@@ -49,7 +41,7 @@ public class Program
                             opts.ShutdownTimeout = TimeSpan.FromSeconds(120);
                         })
                         .AddHostedService<DataCenterBotService>(_ =>
-                            new DataCenterBotService(token, rootLogger, proxyUrl));
+                            new DataCenterBotService(rootLogger, proxyUrl));
                 })
                 .Build();
 
@@ -57,26 +49,29 @@ public class Program
             mainLogger.Info("🚀 服务启动中...");
             mainLogger.Info("🔗 代理: {ProxyUrl}", proxyUrl?.ToString() ?? "未启用");
 
-            // 全局未捕获异常
-            AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
+            // === 4. 全局未捕获异常兜底并运行 ===
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             {
-                mainLogger.Error(e.ExceptionObject as Exception, "💥 发生未捕获的致命异常");
+                if (e.ExceptionObject is Exception ex)
+                {
+                    mainLogger.Error(ex, "💥 发生未捕获的致命异常");
+                }
+                else
+                {
+                    mainLogger.Error("💥 发生未捕获的非 Exception 致命异常: {ExceptionObject}", e.ExceptionObject);
+                }
             };
-            TaskScheduler.UnobservedTaskException += (sender, e) =>
+            TaskScheduler.UnobservedTaskException += (_, e) =>
             {
                 mainLogger.Error(e.Exception, "⚠️ 检测到未观察的任务异常");
                 e.SetObserved();
             };
 
-            // === 4. 运行 ===
             await host.RunAsync();
-
             Environment.ExitCode = 0;
         }
         catch (Exception ex)
         {
-            // 如果日志系统初始化成功，就用它来记录启动失败的错误
-            // 否则，退回到用 Console.Write
             if (rootLogger is not null)
             {
                 rootLogger.ForContext("Program").Critical(ex, "💥 服务启动失败");
@@ -85,16 +80,15 @@ public class Program
             {
                 Console.Write($"💥 服务启动失败: {ex}");
             }
+
             Environment.ExitCode = 1;
         }
         finally
         {
-            // 在 finally 块里调用关闭方法
-            if (rootLogger is not null)
+            if (rootLogger is IAsyncDisposable disposableLogger)
             {
-                // 在程序退出时确保日志被完全写入文件
                 Console.WriteLine("⏳ 正在关闭日志系统...");
-                await rootLogger.DisposeAsync();
+                await disposableLogger.DisposeAsync();
                 Console.WriteLine("✅ 日志系统已关闭。");
             }
         }

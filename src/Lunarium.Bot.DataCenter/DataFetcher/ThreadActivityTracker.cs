@@ -1,5 +1,7 @@
 using System.Text.Json.Serialization;
 
+using Lunarium.Bot.DataCenter.Health;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Storage;
 using Lunarium.Logging;
 
@@ -19,19 +21,39 @@ namespace Lunarium.Bot.DataCenter.DataFetcher;
 public sealed class ThreadActivityTracker : IAsyncDisposable
 {
     private readonly ILogger _logger;
+    private readonly IDataCenterHealthReporter _healthReporter;
     private readonly DocumentStore<DirtyThreadDocument> _store;
     private readonly HashSet<ulong> _threadIds = [];
     private readonly object _gate = new();
     private bool _dirty;
 
     public ThreadActivityTracker(ILogger logger)
+        : this(logger, healthReporter: null, storageDirectory: null)
+    {
+    }
+
+    internal ThreadActivityTracker(
+        ILogger logger,
+        IDataCenterHealthReporter? healthReporter = null,
+        string? storageDirectory = null)
     {
         _logger = logger.ForContext("ThreadActivityTracker");
+        _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
         _store = new DocumentStore<DirtyThreadDocument>(
             documentName: "DirtyThreads",
             typeInfo: DirtyThreadDocumentJsonContext.Default.DirtyThreadDocument,
-            logError: ex => _logger.Error(ex, "❌ 脏帖子集合持久化失败"),
-            allowCorruptRebuild: true);
+            logError: ex =>
+            {
+                _logger.Error(ex, "❌ 脏帖子集合持久化失败");
+                _healthReporter.ReportIncident(
+                    "Storage",
+                    IncidentSeverity.Error,
+                    "脏帖子集合持久化失败",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    "dirty-threads-store");
+            },
+            allowCorruptRebuild: true,
+            storageDirectory: storageDirectory);
 
         foreach (var threadId in _store.Read().ThreadIds)
         {
@@ -136,6 +158,10 @@ public sealed class ThreadActivityTracker : IAsyncDisposable
 
         _store.Set(document);
         await _store.FlushAsync();
+        _healthReporter.ResolveIncidentIfActive(
+            "Storage",
+            "dirty-threads-store",
+            "脏帖子集合持久化已恢复正常");
     }
 
     public async ValueTask DisposeAsync()

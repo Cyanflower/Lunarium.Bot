@@ -103,11 +103,16 @@ public partial class DataProcessService
 
             _logger.Info("✅ 同步处理完成: 频道 {ChannelCount}, 标签 {TagCount}, 帖子 {ThreadCount}",
                 allForumsData.Count, allTagsData.Count, allThreadsData.Count);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ SyncProcessorAsync: 同步处理失败，涉及 {ChannelCount} 个频道，{TagCount} 个标签，{ThreadCount} 个帖子",
                 allForumsData.Count, allTagsData.Count, allThreadsData.Count);
+            if (IsDatabaseException(ex))
+            {
+                RecordProcessFailure(nameof(SyncAllThreadAsync), ex);
+            }
             throw;
         }
     }
@@ -140,10 +145,15 @@ public partial class DataProcessService
             });
 
             _logger.Info("✅ 已更新 {Count} 条帖子的元数据", threads.Count);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ UpdateThreadsMetadataAsync: 更新帖子元数据失败，涉及 {Count} 条", threads.Count);
+            if (IsDatabaseException(ex))
+            {
+                RecordProcessFailure(nameof(UpdateThreadsMetadataAsync), ex);
+            }
             throw;
         }
     }
@@ -216,10 +226,16 @@ public partial class DataProcessService
                     throw;
                 }
             });
+
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex);
+            if (IsDatabaseException(ex))
+            {
+                RecordProcessFailure(nameof(SyncMembersAndRolesAsync), ex);
+            }
             throw;
         }
     }

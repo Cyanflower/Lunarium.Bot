@@ -25,9 +25,19 @@ using Lunarium.Bot.DataCenter.Database;
 using Lunarium.Bot.DataCenter.Models;
 using Lunarium.Bot.DataCenter.Utils;
 using Lunarium.Bot.DataCenter.AppInteractionService;
+using Lunarium.Bot.DataCenter.Health;
+using Lunarium.Bot.Proto.Health;
 using Lunarium.Scheduler;
 
 namespace Lunarium.Bot.DataCenter.DataFetcher;
+
+internal sealed record ThreadScanOutcome(
+    bool Success,
+    string Report,
+    string Summary,
+    string? ErrorMessage,
+    int ListingFailedChannels,
+    Exception? Exception = null);
 
 /// <summary>
 /// Discord 论坛频道扫描器, 负责扫描和收集论坛频道中的帖子数据
@@ -39,13 +49,14 @@ public class ThreadScanner
 {
     private readonly ILogger _logger;
     private readonly ILogger _loggerForScan;
-    private readonly ConfigLoader _configLoader;
+    private readonly DataCenterConfigLoader _configLoader;
     private readonly DiscordSocketClient _discordSocketClient;
     private readonly LunariumScheduler _scheduler;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly DataProcessService _dataProcessService;
     private readonly DatabaseService _databaseService;
     private readonly ThreadActivityTracker _activityTracker;
+    private readonly IDataCenterHealthReporter _healthReporter;
 
     /// <summary>
     /// HTTP 请求重试策略, 用于处理网络异常和临时性错误
@@ -70,7 +81,7 @@ public class ThreadScanner
     /// <summary>
     /// 需要部署的服务器ID集合, 从配置文件中读取
     /// </summary>
-    private HashSet<ulong> DeployGuildIds => _configLoader.Config.DeployConfig.ScanConfigs.Keys.ToHashSet();
+    private IReadOnlySet<ulong> DeployGuildIds => _configLoader.ScanGuildIds;
 
     /// <summary>
     /// 本次列举失败的频道（任一频道列举失败就把它排除在孤儿清理范围之外，避免误删）。
@@ -92,7 +103,7 @@ public class ThreadScanner
     /// <param name="httpRetryPolicy">HTTP 请求重试策略</param>
     public ThreadScanner(
         ILogger logger,
-        ConfigLoader configLoader,
+        DataCenterConfigLoader configLoader,
         DiscordSocketClient discordSocketClient,
         LunariumScheduler scheduler,
         DataProcessService dataProcessService,
@@ -101,6 +112,33 @@ public class ThreadScanner
         RateLimitedExecutor rateLimitedExecutor,
         RequestOptions requestOptions,
         [FromKeyedServices("HttpPolicy")] AsyncRetryPolicy httpRetryPolicy
+    ) : this(
+        logger,
+        configLoader,
+        discordSocketClient,
+        scheduler,
+        dataProcessService,
+        databaseService,
+        activityTracker,
+        rateLimitedExecutor,
+        requestOptions,
+        httpRetryPolicy,
+        healthReporter: null)
+    {
+    }
+
+    internal ThreadScanner(
+        ILogger logger,
+        DataCenterConfigLoader configLoader,
+        DiscordSocketClient discordSocketClient,
+        LunariumScheduler scheduler,
+        DataProcessService dataProcessService,
+        DatabaseService databaseService,
+        ThreadActivityTracker activityTracker,
+        RateLimitedExecutor rateLimitedExecutor,
+        RequestOptions requestOptions,
+        AsyncRetryPolicy httpRetryPolicy,
+        IDataCenterHealthReporter? healthReporter = null
     )
     {
         _logger = logger.ForContext("Scanner");
@@ -114,13 +152,25 @@ public class ThreadScanner
         _activityTracker = activityTracker;
         _requestOptions = requestOptions;
         _httpRetryPolicy = httpRetryPolicy;
+        _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
     }
 
     /// <summary>
     /// 执行同步扫描, 收集所有论坛频道、标签和帖子数据
     /// </summary>
-    /// <returns>异步任务</returns>
+    /// <returns>统计报告文本</returns>
     public async Task<string> SyncScanAsync(ScanMode mode = ScanMode.Incremental, ScanProgressReporter? reporter = null)
+    {
+        var outcome = await SyncScanWithOutcomeAsync(mode, reporter);
+        if (!outcome.Success)
+        {
+            throw outcome.Exception ?? new InvalidOperationException(outcome.ErrorMessage ?? "同步扫描任务失败");
+        }
+
+        return outcome.Report;
+    }
+
+    internal async Task<ThreadScanOutcome> SyncScanWithOutcomeAsync(ScanMode mode = ScanMode.Incremental, ScanProgressReporter? reporter = null)
     {
         _logger.Info("🚀 开始执行同步扫描任务...");
         _listingFailedChannels.Clear();
@@ -394,34 +444,46 @@ public class ThreadScanner
             string formattedSchedulerInfo = schedulerInfo.TrimEnd('\n', '\r').Replace("\n", "\n> ");
             statsBuilder.AppendLine($"> {formattedSchedulerInfo}");
 
-            return statsBuilder.ToString();
+            var listingFailedCount = _listingFailedChannels.Count;
+            if (listingFailedCount > 0)
+            {
+                _healthReporter.ReportIncident(
+                    "Scan",
+                    IncidentSeverity.Warning,
+                    "同步扫描存在频道列举失败",
+                    $"模式 {mode} 中有 {listingFailedCount} 个频道列举失败（已跳过这些频道的孤儿清理）",
+                    "scan-channel-listing-partial");
+            }
+            else
+            {
+                _healthReporter.ResolveIncidentIfActive(
+                    "Scan",
+                    "scan-channel-listing-partial",
+                    "同步扫描频道列举已恢复完整");
+            }
+
+            var summary = $"模式 {mode} · 帖子 {allThreadsData.Count} · 论坛失败 {forumFailed} · 列举失败频道 {listingFailedCount}";
+            return new ThreadScanOutcome(
+                Success: true,
+                Report: statsBuilder.ToString(),
+                Summary: summary,
+                ErrorMessage: null,
+                ListingFailedChannels: listingFailedCount);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 同步扫描任务失败");
 
             var errorStats = $"❌ 同步扫描任务失败\n时间: <t:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}:f>\n原因: {ex.Message}";
+            var errorMessage = $"{ex.GetType().Name}: {ex.Message}";
 
-            try
-            {
-                var logChannel = (IMessageChannel)_discordSocketClient.GetChannel(_configLoader.Config.AuthConfig.LogChannel);
-                var embed = new EmbedBuilder()
-                    .WithColor(Color.Red)
-                    .WithTitle("❌ 同步扫描任务失败")
-                    .WithDescription($"时间:<t:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}:f><t:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}:R>\n原因:\n```\n{ex.Message.Slice(3000, "...")}\n```")
-                    .Build();
-
-                await _rateLimitedExecutor.WriteAndWaitAsync(
-                    async _ => await logChannel.SendMessageAsync(embed: embed),
-                    CancellationToken.None);
-            }
-            catch (Exception notifyEx)
-            {
-                // 放弃通知, 只记录
-                _logger.Critical(notifyEx, "❌ 发送错误信息通知失败");
-            }
-
-            return errorStats;
+            return new ThreadScanOutcome(
+                Success: false,
+                Report: errorStats,
+                Summary: $"模式 {mode} · 执行失败",
+                ErrorMessage: errorMessage,
+                ListingFailedChannels: _listingFailedChannels.Count,
+                Exception: ex);
         }
     }
 
@@ -440,9 +502,9 @@ public class ThreadScanner
 
             _loggerForScan.Info("========== 开始扫描所有频道 ==========");
             _loggerForScan.Info("📊 配置的服务器数量: {Count}", DeployGuildIds.Count);
-            _loggerForScan.Info("🚫 排除的服务器数量: {Count}", _configLoader.Config.DeployConfig.ExcludeGuildIds.Count);
-            _loggerForScan.Info("🚫 排除的频道数量: {Count}", _configLoader.Config.DeployConfig.ExcludeChannelIds.Count);
-            _loggerForScan.Info("🚫 排除的分类数量: {Count}", _configLoader.Config.DeployConfig.ExcludeCategoryIds.Count);
+            _loggerForScan.Info("🚫 排除的服务器数量: {Count}", _configLoader.Value.ScanFilters.ExcludeGuildIds.Count);
+            _loggerForScan.Info("🚫 排除的频道数量: {Count}", _configLoader.Value.ScanFilters.ExcludeChannelIds.Count);
+            _loggerForScan.Info("🚫 排除的分类数量: {Count}", _configLoader.Value.ScanFilters.ExcludeCategoryIds.Count);
 
             int totalForumChannels = 0;
             int totalTextChannels = 0;
@@ -452,7 +514,7 @@ public class ThreadScanner
             // 遍历配置的所有服务器
             foreach (var guildId in DeployGuildIds)
             {
-                if (_configLoader.Config.DeployConfig.ExcludeGuildIds.Contains(guildId))
+                if (_configLoader.Value.ScanFilters.ExcludeGuildIds.Contains(guildId))
                 {
                     _loggerForScan.Info("⏭️  无效排除的服务器 ID: {GuildId}", guildId);
                     continue;
@@ -484,7 +546,7 @@ public class ThreadScanner
                             i + 1, guild.Channels.Count, channel.Name, channel.Id, channelTypeName);
 
                         // 检查是否在排除列表
-                        if (_configLoader.Config.DeployConfig.ExcludeChannelIds.Contains(channel.Id))
+                        if (_configLoader.Value.ScanFilters.ExcludeChannelIds.Contains(channel.Id))
                         {
                             _loggerForScan.Info("    ⏭️  频道已被排除");
                             guildExcludedCount++;
@@ -504,7 +566,7 @@ public class ThreadScanner
                                 continue;
                             }
 
-                            if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(forumChannel.CategoryId.Value))
+                            if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(forumChannel.CategoryId.Value))
                             {
                                 _loggerForScan.Info("    ⏭️  论坛频道所属分类已被排除");
                                 guildExcludedCount++;
@@ -532,7 +594,7 @@ public class ThreadScanner
                                 continue;
                             }
 
-                            if (_configLoader.Config.DeployConfig.ExcludeCategoryIds.Contains(textChannel.CategoryId.Value))
+                            if (_configLoader.Value.ScanFilters.ExcludeCategoryIds.Contains(textChannel.CategoryId.Value))
                             {
                                 _loggerForScan.Info("    ⏭️  文字频道所属分类已被排除");
                                 guildExcludedCount++;

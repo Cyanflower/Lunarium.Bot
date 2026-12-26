@@ -77,11 +77,13 @@ public partial class DataProcessService
 
             _logger.Info("✅ 成功处理论坛频道: [{GuildName}.{ChannelName}] (ID: {ChannelId}), 标签数: {TagCount}",
                 socketForumChannel.Guild.Name, socketForumChannel.Name, socketForumChannel.Id, tagDatas.Count);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 处理论坛频道创建/更新失败: [{GuildName}.{ChannelName}] (ID: {ChannelId})",
                 socketForumChannel.Guild.Name, socketForumChannel.Name, socketForumChannel.Id);
+            RecordProcessFailure(nameof(CreateOrUpdateChannelProcessAsync), ex);
         }
     }
 
@@ -132,11 +134,13 @@ public partial class DataProcessService
             }
             _logger.Info("✅ 成功删除论坛频道: [{GuildName}.{ChannelName}] (ID: {ChannelId}), 已清理 {TagCount} 个标签",
                 socketForumChannel.Guild.Name, socketForumChannel.Name, socketForumChannel.Id, TagIds.Count);
+            RecordProcessSuccess();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ 删除论坛频道失败: [{GuildName}.{ChannelName}] (ID: {ChannelId})",
                 socketForumChannel.Guild.Name, socketForumChannel.Name, socketForumChannel.Id);
+            RecordProcessFailure(nameof(DeleteChannelProcessAsync), ex);
         }
     }
 }
