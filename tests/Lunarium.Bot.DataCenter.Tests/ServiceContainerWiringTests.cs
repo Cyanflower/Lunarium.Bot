@@ -7,6 +7,7 @@ using Lunarium.Bot.DataCenter.DataFetcher;
 using Lunarium.Bot.DataCenter.DataProcess;
 using Lunarium.Bot.DataCenter.Health;
 using Lunarium.Bot.DataCenter.Models;
+using Lunarium.Bot.DataCenter.Rpc;
 using Lunarium.Bot.DataCenter.Scheduler;
 using Lunarium.Bot.DataCenter.UrlSignedInfoCache;
 using Lunarium.Bot.DataCenter.Utils;
@@ -100,6 +101,10 @@ public sealed class ServiceContainerWiringTests
             Assert.NotNull(sp.GetRequiredService<MembersScanner>());
             Assert.NotNull(sp.GetRequiredService<Listener>());
             Assert.NotNull(sp.GetRequiredService<DataAnalysis>());
+
+            // 内部 HTTP RPC
+            Assert.NotNull(sp.GetRequiredService<IWorkUpdateService>());
+            Assert.NotNull(sp.GetRequiredService<DataCenterRpcServer>());
 
             // 7 个定时任务与调度器
             Assert.NotNull(sp.GetRequiredService<AnalysisAsyncJob>());

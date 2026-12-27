@@ -10,6 +10,7 @@ using Lunarium.Bot.DataCenter.DataFetcher;
 using Lunarium.Bot.DataCenter.DataProcess;
 using Lunarium.Bot.DataCenter.Health;
 using Lunarium.Bot.DataCenter.Models;
+using Lunarium.Bot.DataCenter.Rpc;
 using Lunarium.Bot.DataCenter.Scheduler;
 using Lunarium.Bot.DataCenter.UrlSignedInfoCache;
 using Lunarium.Bot.DataCenter.Utils;
@@ -43,6 +44,7 @@ public class DataCenterBotService : IHostedService
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly HealthMonitor _healthMonitoring;
     private readonly IDataCenterHealthReporter _healthReporter;
+    private readonly DataCenterRpcServer _rpcServer;
     private readonly Listener _listener;
     private readonly LunariumScheduler _scheduler;
     private readonly UrlSignedInfoCacheSyncAsyncJob _urlSignedInfoCacheSyncAsyncJob;
@@ -69,6 +71,7 @@ public class DataCenterBotService : IHostedService
             _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
             _healthMonitoring = _privateServices.GetRequiredService<HealthMonitor>();
             _healthReporter = _privateServices.GetRequiredService<IDataCenterHealthReporter>();
+            _rpcServer = _privateServices.GetRequiredService<DataCenterRpcServer>();
             _listener = _privateServices.GetRequiredService<Listener>();
             _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
             _urlSignedInfoCacheSyncAsyncJob = _privateServices.GetRequiredService<UrlSignedInfoCacheSyncAsyncJob>();
@@ -167,6 +170,18 @@ public class DataCenterBotService : IHostedService
                 provider.GetRequiredKeyedService<AsyncRetryPolicy>("HttpPolicy"),
                 provider.GetRequiredService<IDataCenterHealthReporter>()))
             .AddSingleton<DataAnalysis>()
+            // ==================== 内部 HTTP RPC ====================
+            .AddSingleton<IWorkUpdateService>(provider => new WorkUpdateService(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<DatabaseService>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredKeyedService<AsyncRetryPolicy>("DbPolicy"),
+                provider.GetRequiredService<IDataCenterHealthReporter>()))
+            .AddSingleton(provider => new DataCenterRpcServer(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<ConfigLoader<DataCenterConfig>>(),
+                provider.GetRequiredService<IWorkUpdateService>(),
+                provider.GetRequiredService<IDataCenterHealthReporter>()))
             // ==================== 定时任务与调度器 ====================
             .AddSingleton(provider => new AnalysisAsyncJob(
                 provider.GetRequiredService<ILogger>(),
@@ -343,6 +358,9 @@ public class DataCenterBotService : IHostedService
         // 先向 HealthMonitor 优雅停机报备，避免停机排空期间误报 BotOffline
         await _healthMonitoring.StopReportingAsync("GracefulShutdown", CancellationToken.None);
 
+        // 停止内部 RPC 监听并排空在途请求
+        await _rpcServer.StopAsync(CancellationToken.None);
+
         // 先停调度器阻止新任务向即将释放的限速器/容器提交 REST 请求
         _scheduler.Stop();
 
@@ -401,6 +419,25 @@ public class DataCenterBotService : IHostedService
                 _healthReporter.RegisterScheduledJobs(_scheduler, TimeSpan.FromMinutes(5));
                 _listener.AddEventHandlers();
                 _healthMonitoring.AddConnectEventHandler();
+                try
+                {
+                    _rpcServer.Start();
+                    _healthReporter.ResolveIncidentIfActive(
+                        "Rpc",
+                        "rpc-server-start",
+                        "DataCenter 内部 RPC 服务端启动已恢复正常");
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "DataCenter 内部 RPC 服务端启动失败");
+                    _healthReporter.ReportIncident(
+                        "Rpc",
+                        IncidentSeverity.Critical,
+                        "DataCenter 内部 RPC 服务端启动失败",
+                        $"{ex.GetType().Name}: {ex.Message}",
+                        "rpc-server-start");
+                }
+
                 _isFirstTime = false;
 
                 var guildIds = _configLoader.DeployGuildIds.ToList();

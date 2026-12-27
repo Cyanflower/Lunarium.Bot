@@ -578,6 +578,130 @@ public partial class DatabaseService
     }
 
     /// <summary>
+    /// 作品更新 RPC 读取并锁定目标帖子的最小快照。
+    /// </summary>
+    internal sealed record PostWorkUpdateTarget(
+        ulong ThreadId,
+        ulong AuthorId,
+        ulong ChannelId,
+        ulong GuildId,
+        string JumpUrl,
+        DateTimeOffset? UpdatedAt,
+        string? UpdatedJumpUrl,
+        int UpdateCount,
+        bool IsDeleted);
+
+    /// <summary>
+    /// 在事务内以 <c>FOR UPDATE</c> 行锁读取指定帖子的作品更新目标信息。
+    /// </summary>
+    internal async Task<PostWorkUpdateTarget?> GetPostForWorkUpdateAsync(NpgsqlTransaction transaction, ulong threadId)
+    {
+        const string SqlCommand = """
+            SELECT
+                thread_id AS ThreadId,
+                author_id AS AuthorId,
+                channel_id AS ChannelId,
+                guild_id AS GuildId,
+                jump_url AS JumpUrl,
+                updated_at AS UpdatedAt,
+                updated_jump_url AS UpdatedJumpUrl,
+                update_count AS UpdateCount,
+                is_deleted AS IsDeleted
+            FROM posts_main
+            WHERE thread_id = @ThreadId
+            FOR UPDATE;
+            """;
+
+        try
+        {
+            if (transaction.Connection is null) throw new InvalidOperationException("事务连接为 null");
+            var row = await transaction.Connection.QuerySingleOrDefaultAsync<PostWorkUpdateTargetRow>(
+                SqlCommand,
+                new { ThreadId = threadId.ToDbId() },
+                transaction);
+
+            if (row is null)
+            {
+                return null;
+            }
+
+            return new PostWorkUpdateTarget(
+                row.ThreadId.ToDiscordId(),
+                row.AuthorId.ToDiscordId(),
+                row.ChannelId.ToDiscordId(),
+                row.GuildId.ToDiscordId(),
+                row.JumpUrl,
+                row.UpdatedAt,
+                row.UpdatedJumpUrl,
+                row.UpdateCount,
+                row.IsDeleted);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "❌ GetPostForWorkUpdateAsync: 读取并锁定帖子 {ThreadId} 失败！", threadId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 在事务内记录一次作品更新并返回自增后的 <c>update_count</c>（帖子不存在或已软删除时返回 <c>null</c>）。
+    /// 保留 <c>author_id</c> 不变，通过更新 <c>updated_at</c> 触发 PG 触发器 T.5 与 T.6。
+    /// </summary>
+    internal async Task<int?> RecordPostWorkUpdateAsync(
+        NpgsqlTransaction transaction,
+        ulong threadId,
+        string updatedJumpUrl,
+        DateTimeOffset updatedAt)
+    {
+        const string SqlCommand = """
+            UPDATE posts_main
+            SET
+                updated_at = @UpdatedAt,
+                updated_jump_url = @UpdatedJumpUrl,
+                update_count = update_count + 1
+            WHERE
+                thread_id = @ThreadId
+                AND is_deleted = FALSE
+            RETURNING update_count;
+            """;
+
+        var parameters = new
+        {
+            UpdatedAt = updatedAt.ToUniversalTime(),
+            UpdatedJumpUrl = updatedJumpUrl,
+            ThreadId = threadId.ToDbId()
+        };
+
+        try
+        {
+            if (transaction.Connection is null) throw new InvalidOperationException("事务连接为 null");
+            return await transaction.Connection.QuerySingleOrDefaultAsync<int?>(
+                SqlCommand,
+                parameters,
+                transaction);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "❌ RecordPostWorkUpdateAsync: 为帖子 {ThreadId} 记录作品更新失败！", threadId);
+            throw;
+        }
+    }
+
+    /// <summary>Dapper 映射行（BIGINT -> long，避免无符号整型映射差异）。</summary>
+    private sealed class PostWorkUpdateTargetRow
+    {
+        public long ThreadId { get; set; }
+        public long AuthorId { get; set; }
+        public long ChannelId { get; set; }
+        public long GuildId { get; set; }
+        public string JumpUrl { get; set; } = string.Empty;
+        public DateTimeOffset? UpdatedAt { get; set; }
+        public string? UpdatedJumpUrl { get; set; }
+        public int UpdateCount { get; set; }
+        public bool IsDeleted { get; set; }
+    }
+
+    /// <summary>
     /// 软删除一个帖子。
     /// 这将通过更新 is_deleted 标志来触发数据库中的 handle_post_soft_delete 触发器，
     /// 该触发器会处理所有相关的级联软删除和清理操作。

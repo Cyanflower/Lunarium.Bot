@@ -72,4 +72,32 @@ public partial class DatabaseService
             throw;
         }
     }
+
+    /// <summary>
+    /// 尝试将指定消息标记为作品更新（消息尚未入库或已是更新消息时返回 0，不抛错）。
+    /// </summary>
+    public async Task<int> MarkMessageAsWorkUpdateAsync(NpgsqlTransaction transaction, ulong messageId)
+    {
+        const string SqlCommand = """
+            UPDATE message_main
+            SET
+                is_update = TRUE
+            WHERE
+                message_id = @MessageId
+                AND is_update = FALSE;
+            """;
+        try
+        {
+            if (transaction.Connection is null) throw new InvalidOperationException("事务连接为 null");
+            return await transaction.Connection.ExecuteAsync(
+                SqlCommand,
+                new { MessageId = messageId.ToDbId() },
+                transaction);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "❌ MarkMessageAsWorkUpdateAsync: 标记消息 {MessageId} 为作品更新时数据库操作失败！", messageId);
+            throw;
+        }
+    }
 }

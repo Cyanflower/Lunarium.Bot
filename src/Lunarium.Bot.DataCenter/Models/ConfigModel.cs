@@ -11,6 +11,8 @@ namespace Lunarium.Bot.DataCenter.Models;
 public sealed class DataCenterConfig : BotConfig<DataCenterGuildConfig>
 {
     public const string DefaultBotTokenEnvVar = "DATACENTER_BOT_TOKEN";
+    public const int DefaultRpcPort = 52003;
+    public const string DefaultRpcAuthTokenEnvVar = "DATACENTER_RPC_TOKEN";
 
     public DataCenterConfig()
     {
