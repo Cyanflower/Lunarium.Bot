@@ -129,6 +129,7 @@ public class DataCenterBotService : IHostedService
             .AddKeyedSingleton("HttpPolicy", CreateHttpRetryPolicy(logger))
             .AddKeyedSingleton("DbPolicy", CreateDbRetryPolicy(logger))
             // ==================== 核心数据与业务服务 ====================
+            .AddSingleton<PendingWorkUpdateMessageTracker>()
             .AddSingleton<DatabaseService>()
             .AddSingleton(provider => new DataProcessService(
                 provider.GetRequiredService<ILogger>(),
@@ -140,7 +141,8 @@ public class DataCenterBotService : IHostedService
                 provider.GetRequiredService<RequestOptions>(),
                 provider.GetRequiredKeyedService<AsyncRetryPolicy>("HttpPolicy"),
                 provider.GetRequiredKeyedService<AsyncRetryPolicy>("DbPolicy"),
-                provider.GetRequiredService<IDataCenterHealthReporter>()))
+                provider.GetRequiredService<IDataCenterHealthReporter>(),
+                provider.GetRequiredService<PendingWorkUpdateMessageTracker>()))
             .AddSingleton(provider => new UrlSignedInfoCacheService(
                 provider.GetRequiredService<ILogger>(),
                 provider.GetRequiredService<IDataCenterHealthReporter>()))
@@ -176,7 +178,8 @@ public class DataCenterBotService : IHostedService
                 provider.GetRequiredService<DatabaseService>(),
                 provider.GetRequiredService<DiscordSocketClient>(),
                 provider.GetRequiredKeyedService<AsyncRetryPolicy>("DbPolicy"),
-                provider.GetRequiredService<IDataCenterHealthReporter>()))
+                provider.GetRequiredService<IDataCenterHealthReporter>(),
+                provider.GetRequiredService<PendingWorkUpdateMessageTracker>()))
             .AddSingleton(provider => new DataCenterRpcServer(
                 provider.GetRequiredService<ILogger>(),
                 provider.GetRequiredService<ConfigLoader<DataCenterConfig>>(),

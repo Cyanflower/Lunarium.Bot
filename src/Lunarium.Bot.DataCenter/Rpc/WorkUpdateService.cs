@@ -44,13 +44,15 @@ internal sealed class WorkUpdateService : IWorkUpdateService
     private readonly DiscordSocketClient _discordSocketClient;
     private readonly AsyncRetryPolicy _dbRetryPolicy;
     private readonly IDataCenterHealthReporter _healthReporter;
+    private readonly PendingWorkUpdateMessageTracker _pendingWorkUpdateMessages;
 
     public WorkUpdateService(
         ILogger logger,
         DatabaseService databaseService,
         DiscordSocketClient discordSocketClient,
         [FromKeyedServices("DbPolicy")] AsyncRetryPolicy dbRetryPolicy,
-        IDataCenterHealthReporter? healthReporter = null)
+        IDataCenterHealthReporter? healthReporter = null,
+        PendingWorkUpdateMessageTracker? pendingWorkUpdateMessages = null)
     {
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(databaseService);
@@ -63,6 +65,7 @@ internal sealed class WorkUpdateService : IWorkUpdateService
         _discordSocketClient = discordSocketClient;
         _dbRetryPolicy = dbRetryPolicy;
         _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
+        _pendingWorkUpdateMessages = pendingWorkUpdateMessages ?? new PendingWorkUpdateMessageTracker();
     }
 
     /// <summary>
@@ -107,6 +110,9 @@ internal sealed class WorkUpdateService : IWorkUpdateService
         string normalizedSequenceId,
         CancellationToken cancellationToken)
     {
+        var pendingMessageId = request.MessageId is > 0 ? request.MessageId.Value : 0;
+        var registeredPending = false;
+
         try
         {
             var result = await _dbRetryPolicy.ExecuteAsync(async () =>
@@ -178,14 +184,23 @@ internal sealed class WorkUpdateService : IWorkUpdateService
                 await _databaseService.UpsertUserStatusDataAsync(transaction, userData);
 
                 var markedMessage = 0;
-                if (request.MessageId is > 0)
+                if (pendingMessageId > 0)
                 {
+                    // 先登记待标记再执行 UPDATE，消除与 Discord Gateway 消息入库的竞态窗口。
+                    _pendingWorkUpdateMessages.MarkPending(pendingMessageId);
+                    registeredPending = true;
                     markedMessage = await _databaseService.MarkMessageAsWorkUpdateAsync(
                         transaction,
-                        request.MessageId.Value);
+                        pendingMessageId);
                 }
 
                 await transaction.CommitAsync(cancellationToken);
+
+                if (pendingMessageId > 0 && markedMessage > 0)
+                {
+                    _pendingWorkUpdateMessages.Complete(pendingMessageId);
+                    registeredPending = false;
+                }
 
                 return (
                     Found: true,
@@ -205,6 +220,11 @@ internal sealed class WorkUpdateService : IWorkUpdateService
 
             if (!result.Found)
             {
+                if (registeredPending && pendingMessageId > 0)
+                {
+                    _pendingWorkUpdateMessages.Complete(pendingMessageId);
+                }
+
                 return new WorkUpdateOutcome(
                     HttpStatusCode.NotFound,
                     new WorkUpdatedResponse { Message = $"未找到帖子 {request.ThreadId}" });
@@ -212,6 +232,11 @@ internal sealed class WorkUpdateService : IWorkUpdateService
 
             if (result.Deleted || result.Post is null)
             {
+                if (registeredPending && pendingMessageId > 0)
+                {
+                    _pendingWorkUpdateMessages.Complete(pendingMessageId);
+                }
+
                 return new WorkUpdateOutcome(
                     HttpStatusCode.NotFound,
                     new WorkUpdatedResponse { Message = $"帖子 {request.ThreadId} 已删除" });
@@ -253,14 +278,23 @@ internal sealed class WorkUpdateService : IWorkUpdateService
                     UpdatedJumpUrl = result.EffectiveJumpUrl,
                 });
         }
-        catch (Exception ex) when (DataProcessService.IsDatabaseException(ex))
+        catch (Exception ex)
         {
-            _healthReporter.ReportIncident(
-                "Database",
-                IncidentSeverity.Error,
-                "DataCenter 外部作品更新写入数据库失败",
-                $"{ex.GetType().Name}: {ex.Message}",
-                DbIncidentKey);
+            if (registeredPending && pendingMessageId > 0)
+            {
+                _pendingWorkUpdateMessages.Complete(pendingMessageId);
+            }
+
+            if (DataProcessService.IsDatabaseException(ex))
+            {
+                _healthReporter.ReportIncident(
+                    "Database",
+                    IncidentSeverity.Error,
+                    "DataCenter 外部作品更新写入数据库失败",
+                    $"{ex.GetType().Name}: {ex.Message}",
+                    DbIncidentKey);
+            }
+
             throw;
         }
     }

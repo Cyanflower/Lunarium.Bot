@@ -179,8 +179,13 @@ public partial class DataProcessService
                 userData.UserCreditLv3Delta = Credit.ForMessage(CreditLevel.Level3, parentChannel.Id);
             }
 
+            var markedByPending = false;
             await _dbRetryPolicy.ExecuteAsync(async () =>
             {
+                // 仅提升 messageData.IsUpdate，绝不改动 isUpdate 局部变量，避免重复触发 UpdatePostWorkAsync 或计入作品 Bot 账号。
+                markedByPending = !isUpdate && _pendingWorkUpdateMessages.IsPending(message.Id);
+                messageData.IsUpdate = isUpdate || markedByPending;
+
                 await using var connection = _databaseService.GetConnection();
                 await connection.OpenAsync();
                 await using var transaction = (Npgsql.NpgsqlTransaction)await connection.BeginTransactionAsync();
@@ -228,6 +233,33 @@ public partial class DataProcessService
                 }
 
             });
+
+            if (markedByPending)
+            {
+                _pendingWorkUpdateMessages.Complete(message.Id);
+                _logger.Debug("已根据 RPC 待标记表置 message_main.is_update = TRUE: MessageId={MessageId}", message.Id);
+            }
+            else if (!isUpdate && _pendingWorkUpdateMessages.IsPending(message.Id))
+            {
+                // 封死主事务 Insert 与提交之间的子毫秒级竞态窗口（位于主重试外，避免二次插入撞主键）。
+                try
+                {
+                    await _dbRetryPolicy.ExecuteAsync(async () =>
+                    {
+                        await using var fixConn = _databaseService.GetConnection();
+                        await fixConn.OpenAsync();
+                        await using var fixTx = (Npgsql.NpgsqlTransaction)await fixConn.BeginTransactionAsync();
+                        await _databaseService.MarkMessageAsWorkUpdateAsync(fixTx, message.Id);
+                        await fixTx.CommitAsync();
+                    });
+                    _pendingWorkUpdateMessages.Complete(message.Id);
+                    _logger.Debug("已在消息提交后复查补偿 message_main.is_update = TRUE: MessageId={MessageId}", message.Id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warning(ex, "消息提交后复查补偿 message_main.is_update 失败: MessageId={MessageId}", message.Id);
+                }
+            }
             _logger.Debug("✅ 成功记录消息: 消息ID {MessageId}, 回复数: {MessageCount}", message.Id, restThread.MessageCount);
             RecordProcessSuccess();
         }

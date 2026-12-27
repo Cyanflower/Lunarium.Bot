@@ -3,6 +3,7 @@ using Discord;
 using Discord.WebSocket;
 using Lunarium.Bot.DataCenter.Database;
 using Lunarium.Bot.DataCenter.Health;
+using Lunarium.Bot.DataCenter.Rpc;
 using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Bot.Proto.Health;
 using Lunarium.Common.Net;
@@ -27,6 +28,7 @@ public partial class DataProcessService
     private readonly AsyncRetryPolicy _httpRetryPolicy;
     private readonly AsyncRetryPolicy _dbRetryPolicy;
     private readonly IDataCenterHealthReporter _healthReporter;
+    private readonly PendingWorkUpdateMessageTracker _pendingWorkUpdateMessages;
     private int _consecutiveFailures;
 
     public DataProcessService(
@@ -53,7 +55,8 @@ public partial class DataProcessService
         RequestOptions requestOptions,
         AsyncRetryPolicy httpRetryPolicy,
         AsyncRetryPolicy dbRetryPolicy,
-        IDataCenterHealthReporter? healthReporter = null)
+        IDataCenterHealthReporter? healthReporter = null,
+        PendingWorkUpdateMessageTracker? pendingWorkUpdateMessages = null)
     {
         _logger = logger.ForContext("DataProcessService");
         _configLoader = configLoader;
@@ -66,6 +69,7 @@ public partial class DataProcessService
         _httpRetryPolicy = httpRetryPolicy;
         _dbRetryPolicy = dbRetryPolicy;
         _healthReporter = healthReporter ?? NullDataCenterHealthReporter.Instance;
+        _pendingWorkUpdateMessages = pendingWorkUpdateMessages ?? new PendingWorkUpdateMessageTracker();
 
         _logger.Info("✅ 数据处理服务已初始化。");
     }

@@ -103,6 +103,9 @@ public sealed class ServiceContainerWiringTests
             Assert.NotNull(sp.GetRequiredService<DataAnalysis>());
 
             // 内部 HTTP RPC
+            Assert.Same(
+                sp.GetRequiredService<PendingWorkUpdateMessageTracker>(),
+                sp.GetRequiredService<PendingWorkUpdateMessageTracker>());
             Assert.NotNull(sp.GetRequiredService<IWorkUpdateService>());
             Assert.NotNull(sp.GetRequiredService<DataCenterRpcServer>());
 

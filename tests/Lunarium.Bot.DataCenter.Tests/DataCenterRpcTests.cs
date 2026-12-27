@@ -327,6 +327,49 @@ public sealed class DataCenterRpcTests
         Assert.Equal(TimeSpan.Zero, result.EffectiveUpdatedAt.Offset);
     }
 
+    [Fact]
+    public void PendingWorkUpdateMessageTracker_RetainsUntilComplete_IgnoresZero_ExpiresAndEvictsOldest()
+    {
+        var now = new DateTimeOffset(2026, 12, 27, 12, 0, 0, TimeSpan.Zero);
+        var tracker = new PendingWorkUpdateMessageTracker(
+            ttl: TimeSpan.FromMinutes(5),
+            maxEntries: 2,
+            utcNow: () => now);
+
+        // 0 ID 忽略
+        tracker.MarkPending(0);
+        Assert.False(tracker.IsPending(0));
+        tracker.Complete(0);
+        Assert.Equal(0, tracker.Count);
+
+        // 登记后多次 IsPending 均返回 true（DB 重试安全），直至 Complete 移除
+        tracker.MarkPending(101);
+        Assert.True(tracker.IsPending(101));
+        Assert.True(tracker.IsPending(101));
+        tracker.Complete(101);
+        Assert.False(tracker.IsPending(101));
+        Assert.Equal(0, tracker.Count);
+
+        // 超 maxEntries 时按最早过期淘汰
+        tracker.MarkPending(1);
+        now = now.AddMinutes(1);
+        tracker.MarkPending(2);
+        now = now.AddMinutes(1);
+        tracker.MarkPending(3);
+        Assert.Equal(2, tracker.Count);
+        Assert.False(tracker.IsPending(1));
+        Assert.True(tracker.IsPending(2));
+        Assert.True(tracker.IsPending(3));
+
+        // TTL 过期自动清理（2 在 t=6 过期，3 在 t=7 过期）
+        now = now.AddMinutes(4);
+        Assert.False(tracker.IsPending(2));
+        Assert.True(tracker.IsPending(3));
+        now = now.AddMinutes(1);
+        Assert.False(tracker.IsPending(3));
+        Assert.Equal(0, tracker.Count);
+    }
+
     private static void AssertMessageOnly(string json)
     {
         using var doc = JsonDocument.Parse(json);
