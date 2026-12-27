@@ -616,9 +616,12 @@ public sealed class LocalHttpServer : IAsyncDisposable
         HttpStatusCode statusCode,
         string message)
     {
+        var typeInfo = _options.UseCamelCaseErrorBody
+            ? LocalHttpErrorJson.CamelCaseContext.LocalHttpErrorBody
+            : LocalHttpErrorJson.Context.LocalHttpErrorBody;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(
             new LocalHttpErrorBody(message),
-            LocalHttpErrorJson.Context.LocalHttpErrorBody);
+            typeInfo);
 
         await WriteJsonAsync(context, statusCode, bytes);
     }

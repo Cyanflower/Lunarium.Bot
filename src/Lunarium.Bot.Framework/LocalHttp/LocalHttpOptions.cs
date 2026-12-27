@@ -35,6 +35,9 @@ public sealed class LocalHttpServerOptions
 
     /// <summary>响应体上限（字节），必须大于 0；序列化后超限返回 500。</summary>
     public int MaxResponseBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>是否将框架内置错误响应体（如 400/401/404/503）的字段名输出为 camelCase（<c>{"message":"..."}</c>）；默认 <see langword="false"/>（<c>{"Message":"..."}</c>）以兼容既有内部协议。</summary>
+    public bool UseCamelCaseErrorBody { get; init; }
 }
 
 /// <summary>
