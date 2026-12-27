@@ -3,6 +3,7 @@ using Dapper;
 
 using Lunarium.Bot.DataCenter.Models;
 using Lunarium.Bot.DataCenter.Models.Database;
+using Lunarium.Bot.DataCenter.Utils;
 using Lunarium.Bot.Framework;
 using Npgsql;
 
@@ -16,12 +17,12 @@ public partial class DatabaseService
             INSERT INTO message_main (
                 message_id, author_id, created_at, guild_id, 
                 channel_id, thread_id,
-                message_jump_url, is_create_thread, is_update, is_deleted
+                message_jump_url, content, is_create_thread, is_update, is_deleted
             )
             VALUES (
                 @MessageId, @AuthorId, @CreatedAt, @GuildId, 
                 @ChannelId, @ThreadId,
-                @MessageJumpUrl, @IsCreateThread, @IsUpdate, FALSE
+                @MessageJumpUrl, @Content, @IsCreateThread, @IsUpdate, FALSE
             );
             """;
 
@@ -36,6 +37,7 @@ public partial class DatabaseService
             messageDataDb.ChannelId,
             messageDataDb.ThreadId,
             messageDataDb.MessageJumpUrl,
+            messageDataDb.Content,
             messageDataDb.IsCreateThread,
             messageDataDb.IsUpdate,
         };
@@ -97,6 +99,40 @@ public partial class DatabaseService
         catch (Exception ex)
         {
             _logger.Error(ex, "❌ MarkMessageAsWorkUpdateAsync: 标记消息 {MessageId} 为作品更新时数据库操作失败！", messageId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 同步更新非首楼消息编辑后的正文内容（仅在内容实际变化且消息未删除时写入）。
+    /// </summary>
+    public async Task<int> UpdateMessageContentAsync(NpgsqlTransaction transaction, ulong messageId, string? content)
+    {
+        const string SqlCommand = """
+            UPDATE message_main
+            SET
+                content = @Content
+            WHERE
+                message_id = @MessageId
+                AND is_create_thread = FALSE
+                AND is_deleted = FALSE
+                AND content IS DISTINCT FROM @Content;
+            """;
+        try
+        {
+            if (transaction.Connection is null) throw new InvalidOperationException("事务连接为 null");
+            return await transaction.Connection.ExecuteAsync(
+                SqlCommand,
+                new
+                {
+                    MessageId = messageId.ToDbId(),
+                    Content = PgText.Sanitize(content),
+                },
+                transaction);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "❌ UpdateMessageContentAsync: 更新消息 {MessageId} 内容时数据库操作失败！", messageId);
             throw;
         }
     }

@@ -18,6 +18,7 @@ using Lunarium.Bot.DataCenter.Database;
 using Lunarium.Bot.DataCenter.Health;
 using Lunarium.Bot.DataCenter.Models;
 using Lunarium.Bot.DataCenter.DataProcess;
+using Lunarium.Bot.DataCenter.Utils;
 using Lunarium.Bot.Proto.Health;
 using Discord.Rest;
 
@@ -433,6 +434,21 @@ public class Listener
                 await _dataProcessService.ThreadFirstMessageUpdateProcess(socketMessage, socketMessageChannel);
                 RecordListenerSuccess();
             }
+            else if (IsMonitoredMessageChannel(socketMessageChannel))
+            {
+                var updatedContent = MessageContentFormatter.Format(socketMessage, isCreateThread: false);
+                if (cacheableMessage.HasValue
+                    && string.Equals(
+                        MessageContentFormatter.Format(cacheableMessage.Value, isCreateThread: false),
+                        updatedContent,
+                        StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                await _dataProcessService.MessageContentUpdateProcessAsync(socketMessage);
+                RecordListenerSuccess();
+            }
         }
         catch (Exception ex)
         {
@@ -441,6 +457,18 @@ public class Listener
             RecordListenerFailure(nameof(MessageUpdatedAsync), ex);
         }
     }
+
+    private static bool IsMonitoredMessageChannel(ISocketMessageChannel channel) => channel switch
+    {
+        SocketThreadChannel threadChannel => threadChannel.ParentChannel switch
+        {
+            SocketForumChannel => true,
+            SocketTextChannel parentTextChannel when parentTextChannel.GetType() == typeof(SocketTextChannel) => true,
+            _ => false,
+        },
+        SocketTextChannel textChannel when textChannel.GetType() == typeof(SocketTextChannel) => true,
+        _ => false,
+    };
 
     /// <summary>
     /// 处理单条消息删除事件

@@ -92,6 +92,7 @@ public partial class DataProcessService
             }
 
             // 准备更新消息数据
+            var isCreateThread = message.Id == socketThreadChannel.Id;
             var messageData = new MessageData()
             {
                 MessageId = message.Id,
@@ -101,7 +102,8 @@ public partial class DataProcessService
                 ChannelId = parentChannel.Id,
                 ThreadId = socketThreadChannel.Id,
                 MessageJumpUrl = message.GetJumpUrl(),
-                IsCreateThread = message.Id == socketThreadChannel.Id,
+                Content = MessageContentFormatter.Format(refreshMessage ?? message, isCreateThread),
+                IsCreateThread = isCreateThread,
                 IsUpdate = isUpdate
             };
 
@@ -310,6 +312,7 @@ public partial class DataProcessService
             }
             _logger.Debug("空值检查处理: {OwnerId}", OwnerId);
             // 准备更新消息数据
+            var isCreateThread = message.Id == socketThreadChannel.Id;
             var messageData = new MessageData()
             {
                 MessageId = message.Id,
@@ -319,7 +322,8 @@ public partial class DataProcessService
                 ChannelId = parentChannel.Id,
                 ThreadId = socketThreadChannel.Id,
                 MessageJumpUrl = message.GetJumpUrl(),
-                IsCreateThread = message.Id == socketThreadChannel.Id,
+                Content = MessageContentFormatter.Format(message, isCreateThread),
+                IsCreateThread = isCreateThread,
                 IsUpdate = false
             };
 
@@ -473,6 +477,7 @@ public partial class DataProcessService
                 ChannelId = parentChannel.Id,
                 ThreadId = null,
                 MessageJumpUrl = message.GetJumpUrl(),
+                Content = MessageContentFormatter.Format(message, isCreateThread: false),
                 IsCreateThread = false,
                 IsUpdate = false
             };
@@ -642,6 +647,44 @@ public partial class DataProcessService
             _logger.Error(ex, "❌ 处理更新帖子首楼消息失败: 消息ID: {MessageId}, 链接: {MessageJumpUrl}",
                 message.Id, message.GetJumpUrl());
             RecordProcessFailure(nameof(ThreadFirstMessageUpdateProcess), ex);
+        }
+    }
+
+    /// <summary>
+    /// 同步更新非首楼消息编辑后的正文与媒体占位符。
+    /// </summary>
+    public async Task MessageContentUpdateProcessAsync(SocketMessage message)
+    {
+        try
+        {
+            var newContent = MessageContentFormatter.Format(message, isCreateThread: false);
+
+            await _dbRetryPolicy.ExecuteAsync(async () =>
+            {
+                await using var connection = _databaseService.GetConnection();
+                await connection.OpenAsync();
+                await using var transaction = (Npgsql.NpgsqlTransaction)await connection.BeginTransactionAsync();
+
+                try
+                {
+                    await _databaseService.UpdateMessageContentAsync(transaction, message.Id, newContent);
+                    await transaction.CommitAsync();
+                }
+                catch
+                {
+                    await transaction.RollbackAsync();
+                    throw;
+                }
+            });
+
+            _logger.Debug("✅ 成功同步消息编辑内容: 消息ID {MessageId}", message.Id);
+            RecordProcessSuccess();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "❌ 同步消息编辑内容失败: 消息ID: {MessageId}, 链接: {MessageJumpUrl}",
+                message.Id, message.GetJumpUrl());
+            RecordProcessFailure(nameof(MessageContentUpdateProcessAsync), ex);
         }
     }
 

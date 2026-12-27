@@ -165,6 +165,7 @@ internal class MessageDataDb
     public long ChannelId { get; set; }
     public long? ThreadId { get; set; } = null;
     public string MessageJumpUrl { get; set; } = "";
+    public string? Content { get; set; }
     public bool IsCreateThread { get; set; }
     public bool IsUpdate { get; set; }
 
@@ -177,6 +178,7 @@ internal class MessageDataDb
         ChannelId = domain.ChannelId.ToDbId(),
         ThreadId = domain.ThreadId?.ToDbId(),
         MessageJumpUrl = PgText.SanitizeOrEmpty(domain.MessageJumpUrl),
+        Content = PgText.Sanitize(domain.Content),
         IsCreateThread = domain.IsCreateThread,
         IsUpdate = domain.IsUpdate
     };
@@ -190,6 +192,7 @@ internal class MessageDataDb
         ChannelId = ChannelId.ToDiscordId(),
         ThreadId = ThreadId?.ToDiscordId(),
         MessageJumpUrl = MessageJumpUrl,
+        Content = Content,
         IsCreateThread = IsCreateThread,
         IsUpdate = IsUpdate
     };

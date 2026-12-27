@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS message_main (
     channel_id BIGINT NOT NULL,
     thread_id BIGINT,
     message_jump_url TEXT NOT NULL,
+    content TEXT,
     is_create_thread BOOLEAN NOT NULL,
     is_update BOOLEAN NOT NULL,
     is_deleted BOOLEAN NOT NULL

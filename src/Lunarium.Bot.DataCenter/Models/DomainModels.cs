@@ -77,6 +77,7 @@ public class MessageData
     public ulong ChannelId { get; set; }
     public ulong? ThreadId { get; set; } = null;
     public string MessageJumpUrl { get; set; } = "";
+    public string? Content { get; set; }
     public bool IsCreateThread { get; set; }
     public bool IsUpdate { get; set; }
 }
