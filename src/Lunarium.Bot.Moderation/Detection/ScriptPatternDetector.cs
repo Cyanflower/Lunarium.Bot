@@ -1,3 +1,4 @@
+using System.Globalization;
 using Lunarium.Bot.Moderation.Model;
 using Lunarium.Bot.Moderation.Triage;
 
@@ -22,15 +23,18 @@ internal sealed record PeriodicIntervalMatch(
     IReadOnlyList<ulong> EvidenceMessageIds,
     ulong EndsWithMessageId);
 
-/// <summary>固定延时短删命中结果（规则引擎与 AI 工具共用）。</summary>
+/// <summary>固定延时短删命中结果（规则引擎与 AI 工具共用；毫秒精度）。</summary>
 internal sealed record FixedDelayDeleteMatch(
     string Kind,
     string Strength,
+    bool IsUltraFast,
     int TotalShortDeletes,
     int InBandCount,
-    int BandMinSeconds,
-    int BandMaxSeconds,
-    IReadOnlyList<int> SampleLives,
+    int BandMinMs,
+    int BandMaxMs,
+    int SpreadMs,
+    double StdevMs,
+    IReadOnlyList<int> SampleLivesMs,
     IReadOnlyList<ulong> InvolvedThreadIds,
     IReadOnlyList<ulong> EvidenceMessageIds);
 
@@ -51,6 +55,15 @@ internal sealed record FixedOrderCycleMatch(
 internal static class ScriptPatternDetector
 {
     public const int ShortDeleteMaxSeconds = 10;
+    public const int ShortDeleteMaxMilliseconds = ShortDeleteMaxSeconds * 1000;
+    public const int UltraFastDeleteMaxMilliseconds = 800;
+    public const int UltraFastMinCount = 5;
+    public const int FixedDelayHighMinCount = 6;
+    public const int FixedDelayHighMaxSpreadMs = 350;
+    public const double FixedDelayHighMaxStdevMs = 120.0;
+    public const int FixedDelayMediumMinCount = 4;
+    public const int FixedDelayMediumMaxSpreadMs = 450;
+    public const double FixedDelayMediumMaxStdevMs = 150.0;
 
     /// <summary>按同帖首条锚定 <paramref name="burstMergeMinutes"/> 合并连续低信息量事件。</summary>
     public static List<LowInfoBurst> GroupIntoBursts(
@@ -136,14 +149,15 @@ internal static class ScriptPatternDetector
     }
 
     /// <summary>
-    /// 扫描 24h 内 ≤ 10s 的短删分布：仅 <see cref="DeleteActorKind.Self"/> 且达 5 次集中可判 High；
-    /// <see cref="DeleteActorKind.Unknown"/> 最高 Medium；<see cref="DeleteActorKind.Moderator"/> 完全排除。
+    /// 扫描 24h 内 ≤ 10s 的短删毫秒分布（双轨：≤ 800ms 超人类极速秒删 / 固定毫秒延时紧密簇）：
+    /// 仅 <see cref="DeleteActorKind.Self"/> 可达 High；<see cref="DeleteActorKind.Unknown"/> 最高 Medium；<see cref="DeleteActorKind.Moderator"/> 完全排除。
+    /// 本信号仅作卷宗辅助佐证，不单独触发立案。
     /// </summary>
     public static IReadOnlyList<FixedDelayDeleteMatch> ComputeFixedDelayDeleteMatches(
         IReadOnlyList<CachedForumMessage> messages)
     {
-        var selfDeletes = new List<(CachedForumMessage Msg, int LifeSeconds)>();
-        var unknownDeletes = new List<(CachedForumMessage Msg, int LifeSeconds)>();
+        var selfDeletes = new List<(CachedForumMessage Msg, int LifeMs)>();
+        var unknownDeletes = new List<(CachedForumMessage Msg, int LifeMs)>();
 
         foreach (var msg in messages.Where(IsCandidateLowInfo).OrderBy(m => m.CreatedAt))
         {
@@ -152,8 +166,8 @@ internal static class ScriptPatternDetector
                 continue;
             }
 
-            var life = Math.Max(0, (int)Math.Round((delAt - msg.CreatedAt).TotalSeconds));
-            if (life > ShortDeleteMaxSeconds)
+            var lifeMs = (int)Math.Round((delAt - msg.CreatedAt).TotalMilliseconds);
+            if (lifeMs < 0 || lifeMs > ShortDeleteMaxMilliseconds)
             {
                 continue;
             }
@@ -161,10 +175,10 @@ internal static class ScriptPatternDetector
             switch (msg.DeleteActorKind)
             {
                 case DeleteActorKind.Self:
-                    selfDeletes.Add((msg, life));
+                    selfDeletes.Add((msg, lifeMs));
                     break;
                 case DeleteActorKind.Unknown:
-                    unknownDeletes.Add((msg, life));
+                    unknownDeletes.Add((msg, lifeMs));
                     break;
                 case DeleteActorKind.Moderator:
                     break;
@@ -187,7 +201,7 @@ internal static class ScriptPatternDetector
     }
 
     /// <summary>
-    /// 扫描固定顺序多帖连续循环（2 帖 ≥ 4 轮，3~4 帖 ≥ 3 轮；轮次起始时间规律才判 High）。
+    /// 扫描固定顺序多帖连续循环（2 帖 ≥ 5 轮，3~4 帖 ≥ 3 轮；轮次起始时间严规律才判 High）。
     /// </summary>
     public static IReadOnlyList<FixedOrderCycleMatch> ComputeFixedOrderCycleMatches(
         IReadOnlyList<CachedForumMessage> messages,
@@ -199,7 +213,7 @@ internal static class ScriptPatternDetector
             .ThenBy(m => m.MessageId)
             .ToList();
         var bursts = GroupIntoBursts(ordered, burstMergeMinutes);
-        if (bursts.Count < 8)
+        if (bursts.Count < 9)
         {
             return [];
         }
@@ -209,7 +223,7 @@ internal static class ScriptPatternDetector
 
         foreach (var cycleLen in new[] { 4, 3, 2 })
         {
-            var minRounds = cycleLen == 2 ? 4 : 3;
+            var minRounds = cycleLen == 2 ? 5 : 3;
             if (found || bursts.Count < cycleLen * minRounds)
             {
                 continue;
@@ -317,25 +331,41 @@ internal static class ScriptPatternDetector
 
         foreach (var del in deleteMatches)
         {
-            var sample = string.Join(", ", del.SampleLives.Select(s => $"{s}s"));
-            if (del.Kind == "FixedDelaySelfDelete")
+            var sample = string.Join(", ", del.SampleLivesMs.Select(FormatSecondsFromMs));
+            var minText = FormatSecondsFromMs(del.BandMinMs);
+            var maxText = FormatSecondsFromMs(del.BandMaxMs);
+            var stdevText = del.StdevMs.ToString("0.0", CultureInfo.InvariantCulture);
+
+            if (del.IsUltraFast)
+            {
+                signals.Add(del.Kind == "FixedDelaySelfDelete"
+                    ? new ToolScriptSignal(
+                        Kind: del.Kind,
+                        Strength: del.Strength,
+                        Hint: $"疑似 ≤ 0.80s 超人类极速自删（辅助佐证）：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次落在 {minText}~{maxText}（极差 {del.SpreadMs}ms，标准差 {stdevText}ms，样本 [{sample}]）；短删仅作辅助佐证，请结合发言节奏与上下文判断。")
+                    : new ToolScriptSignal(
+                        Kind: del.Kind,
+                        Strength: "Medium",
+                        Hint: $"疑似 ≤ 0.80s 极速删消息（删除者来源不明，无法确认是否管理员删消息）：近 24h 内 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次落在 {minText}~{maxText}（极差 {del.SpreadMs}ms，标准差 {stdevText}ms，样本 [{sample}]），请结合上下文谨慎判断，勿直接定性为自删脚本。"));
+            }
+            else if (del.Kind == "FixedDelaySelfDelete")
             {
                 signals.Add(del.Strength == "High"
                     ? new ToolScriptSignal(
                         Kind: del.Kind,
                         Strength: "High",
-                        Hint: $"强疑似自动秒删脚本或高度机械化操作：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次高度集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内删除（样本 [{sample}]），请结合上下文核实并在反规避中注明。")
+                        Hint: $"强紧密毫秒级固定延时自删簇（辅助佐证）：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次集中于 {minText}~{maxText}（簇宽 {del.SpreadMs}ms，标准差 {stdevText}ms，样本 [{sample}]）；短删仅作辅助佐证，须结合发言节奏与上下文判断，勿仅凭 2~4s 人类常见手速区间定性脚本。")
                     : new ToolScriptSignal(
                         Kind: del.Kind,
                         Strength: "Medium",
-                        Hint: $"疑似固定延时自动删消息：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内（样本 [{sample}]），请结合内容与频次判断是否为自动脚本或人工整理版面。"));
+                        Hint: $"疑似固定毫秒延时自删簇（辅助佐证）：近 24h 内已确认自删的 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次集中于 {minText}~{maxText}（簇宽 {del.SpreadMs}ms，标准差 {stdevText}ms，样本 [{sample}]）；短删仅作辅助佐证，须结合发言节奏与上下文判断，勿仅凭 2~4s 人类常见手速区间定性脚本。"));
             }
             else
             {
                 signals.Add(new ToolScriptSignal(
                     Kind: del.Kind,
                     Strength: "Medium",
-                    Hint: $"疑似快速删消息（删除者来源不明，无法确认是否管理员删消息）：近 24h 内 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次集中在 {del.BandMinSeconds}~{del.BandMaxSeconds}s 内（样本 [{sample}]），请结合上下文谨慎判断，勿直接定性为自删脚本。"));
+                    Hint: $"疑似固定毫秒延时删消息（删除者来源不明，无法确认是否管理员删消息）：近 24h 内 {del.TotalShortDeletes} 次低信息量短删中有 {del.InBandCount} 次集中于 {minText}~{maxText}（簇宽 {del.SpreadMs}ms，标准差 {stdevText}ms，样本 [{sample}]）；短删仅作辅助佐证，须结合发言节奏与上下文判断，勿仅凭 2~4s 人类常见手速区间定性脚本。"));
             }
         }
 
@@ -485,59 +515,203 @@ internal static class ScriptPatternDetector
 
     private static bool TryBuildDeleteMatch(
         string kind,
-        IReadOnlyList<(CachedForumMessage Msg, int LifeSeconds)> items,
+        IReadOnlyList<(CachedForumMessage Msg, int LifeMs)> items,
         bool allowHigh,
         out FixedDelayDeleteMatch match)
     {
         match = null!;
-        if (items.Count < 3)
+        if (items.Count == 0)
         {
             return false;
         }
 
-        var lives = items.Select(x => x.LifeSeconds).ToList();
-        if (!TryFindConcentratedDeleteBand(lives, out var inBand, out var bandMin, out var bandMax))
+        // 轨道 1：≤ 800ms 超人类极速秒删
+        var ultraFast = items.Where(x => x.LifeMs <= UltraFastDeleteMaxMilliseconds).ToList();
+        if (ultraFast.Count >= UltraFastMinCount)
+        {
+            var (minMs, maxMs, stdevMs) = ComputeRangeAndStdev(ultraFast);
+            match = new FixedDelayDeleteMatch(
+                Kind: kind,
+                Strength: allowHigh ? "High" : "Medium",
+                IsUltraFast: true,
+                TotalShortDeletes: items.Count,
+                InBandCount: ultraFast.Count,
+                BandMinMs: minMs,
+                BandMaxMs: maxMs,
+                SpreadMs: maxMs - minMs,
+                StdevMs: stdevMs,
+                SampleLivesMs: ultraFast.Select(x => x.LifeMs).Take(10).ToList(),
+                InvolvedThreadIds: ultraFast.Select(x => x.Msg.ThreadId).Distinct().ToList(),
+                EvidenceMessageIds: ultraFast.Select(x => x.Msg.MessageId).ToList());
+            return true;
+        }
+
+        // 轨道 2：固定毫秒延时紧密簇
+        if (allowHigh
+            && TryFindTightDeleteCluster(
+                items,
+                FixedDelayHighMinCount,
+                FixedDelayHighMaxSpreadMs,
+                FixedDelayHighMaxStdevMs,
+                out var highCluster))
+        {
+            match = BuildClusterMatch(kind, "High", items.Count, highCluster);
+            return true;
+        }
+
+        if (TryFindTightDeleteCluster(
+                items,
+                FixedDelayMediumMinCount,
+                FixedDelayMediumMaxSpreadMs,
+                FixedDelayMediumMaxStdevMs,
+                out var mediumCluster))
+        {
+            match = BuildClusterMatch(kind, "Medium", items.Count, mediumCluster);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static FixedDelayDeleteMatch BuildClusterMatch(
+        string kind,
+        string strength,
+        int totalShortDeletes,
+        (IReadOnlyList<(CachedForumMessage Msg, int LifeMs)> Items, int MinMs, int MaxMs, double StdevMs) cluster) => new(
+        Kind: kind,
+        Strength: strength,
+        IsUltraFast: false,
+        TotalShortDeletes: totalShortDeletes,
+        InBandCount: cluster.Items.Count,
+        BandMinMs: cluster.MinMs,
+        BandMaxMs: cluster.MaxMs,
+        SpreadMs: cluster.MaxMs - cluster.MinMs,
+        StdevMs: cluster.StdevMs,
+        SampleLivesMs: cluster.Items.Select(x => x.LifeMs).Take(10).ToList(),
+        InvolvedThreadIds: cluster.Items.Select(x => x.Msg.ThreadId).Distinct().ToList(),
+        EvidenceMessageIds: cluster.Items.Select(x => x.Msg.MessageId).ToList());
+
+    private static bool TryFindTightDeleteCluster(
+        IReadOnlyList<(CachedForumMessage Msg, int LifeMs)> items,
+        int minCount,
+        int maxSpreadMs,
+        double maxStdevMs,
+        out (IReadOnlyList<(CachedForumMessage Msg, int LifeMs)> Items, int MinMs, int MaxMs, double StdevMs) bestCluster)
+    {
+        bestCluster = default;
+        var total = items.Count;
+        if (total < minCount)
         {
             return false;
         }
 
-        var strength = allowHigh && inBand >= 5 ? "High" : "Medium";
-        match = new FixedDelayDeleteMatch(
-            Kind: kind,
-            Strength: strength,
-            TotalShortDeletes: items.Count,
-            InBandCount: inBand,
-            BandMinSeconds: bandMin,
-            BandMaxSeconds: bandMax,
-            SampleLives: lives.Take(10).ToList(),
-            InvolvedThreadIds: items.Select(x => x.Msg.ThreadId).Distinct().ToList(),
-            EvidenceMessageIds: items.Select(x => x.Msg.MessageId).ToList());
+        var sorted = items.OrderBy(x => x.LifeMs).ToList();
+        var found = false;
+        var bestCount = 0;
+        var bestSpread = int.MaxValue;
+        var bestStdev = double.MaxValue;
+        var bestLeft = 0;
+        var bestRight = 0;
+
+        for (var left = 0; left <= total - minCount; left++)
+        {
+            for (var right = left + minCount - 1; right < total; right++)
+            {
+                var spread = sorted[right].LifeMs - sorted[left].LifeMs;
+                if (spread > maxSpreadMs)
+                {
+                    break;
+                }
+
+                var count = right - left + 1;
+                if (count * 5 < total * 4)
+                {
+                    continue;
+                }
+
+                var stdev = ComputePopulationStdev(sorted, left, right);
+                if (stdev > maxStdevMs)
+                {
+                    continue;
+                }
+
+                var isBetter = !found
+                               || count > bestCount
+                               || (count == bestCount && spread < bestSpread)
+                               || (count == bestCount && spread == bestSpread && stdev < bestStdev);
+                if (isBetter)
+                {
+                    found = true;
+                    bestCount = count;
+                    bestSpread = spread;
+                    bestStdev = stdev;
+                    bestLeft = left;
+                    bestRight = right;
+                }
+            }
+        }
+
+        if (!found)
+        {
+            return false;
+        }
+
+        var clusterItems = sorted.GetRange(bestLeft, bestCount);
+        bestCluster = (clusterItems, sorted[bestLeft].LifeMs, sorted[bestRight].LifeMs, bestStdev);
         return true;
     }
 
-    private static bool TryFindConcentratedDeleteBand(
-        IReadOnlyList<int> lives,
-        out int inBandCount,
-        out int bandMin,
-        out int bandMax)
+    private static (int MinMs, int MaxMs, double StdevMs) ComputeRangeAndStdev(
+        IReadOnlyList<(CachedForumMessage Msg, int LifeMs)> items)
     {
-        inBandCount = 0;
-        bandMin = 0;
-        bandMax = 0;
-        if (lives.Count < 3)
+        var minMs = int.MaxValue;
+        var maxMs = int.MinValue;
+        foreach (var item in items)
         {
-            return false;
+            if (item.LifeMs < minMs)
+            {
+                minMs = item.LifeMs;
+            }
+
+            if (item.LifeMs > maxMs)
+            {
+                maxMs = item.LifeMs;
+            }
         }
 
-        var sorted = lives.OrderBy(x => x).ToList();
-        var median = sorted[sorted.Count / 2];
-        var lower = Math.Max(0, median - 1);
-        var upper = median + 1;
-        bandMin = lower;
-        bandMax = upper;
-        inBandCount = lives.Count(s => s >= lower && s <= upper);
-        return inBandCount >= 3 && inBandCount * 5 >= lives.Count * 4;
+        return (minMs, maxMs, ComputePopulationStdev(items, 0, items.Count - 1));
     }
+
+    private static double ComputePopulationStdev(
+        IReadOnlyList<(CachedForumMessage Msg, int LifeMs)> items,
+        int left,
+        int right)
+    {
+        var count = right - left + 1;
+        if (count <= 1)
+        {
+            return 0;
+        }
+
+        double sum = 0;
+        for (var i = left; i <= right; i++)
+        {
+            sum += items[i].LifeMs;
+        }
+
+        var mean = sum / count;
+        double sumSq = 0;
+        for (var i = left; i <= right; i++)
+        {
+            var diff = items[i].LifeMs - mean;
+            sumSq += diff * diff;
+        }
+
+        return Math.Sqrt(sumSq / count);
+    }
+
+    private static string FormatSecondsFromMs(int ms) =>
+        (ms / 1000.0).ToString("F2", CultureInfo.InvariantCulture) + "s";
 
     private static bool AreRoundIntervalsRegular(IReadOnlyList<DateTimeOffset> roundStartTimes)
     {
@@ -562,6 +736,6 @@ internal static class ScriptPatternDetector
         var max = intervals.Max();
         var avg = intervals.Average();
         var spread = max - min;
-        return spread <= Math.Max(30, avg * 0.10);
+        return min >= 60 && spread <= Math.Min(Math.Max(15.0, avg * 0.015), 60.0);
     }
 }

@@ -585,7 +585,7 @@ public sealed class TriageLedgerAndEnforcementTests
 
             var fixedDelSignal = Assert.Single(botParsed.ScriptSuspectSignals, s => s.Kind == "FixedDelaySelfDelete");
             Assert.Equal("High", fixedDelSignal.Strength);
-            Assert.Contains("4s", fixedDelSignal.Hint);
+            Assert.Contains("4.00s", fixedDelSignal.Hint);
 
             var cycleSignal = Assert.Single(botParsed.ScriptSuspectSignals, s => s.Kind == "FixedOrderThreadCycle");
             Assert.Equal("High", cycleSignal.Strength);
@@ -708,9 +708,9 @@ public sealed class TriageLedgerAndEnforcementTests
                 cache.MarkDeleted(GuildId, mid, at.AddSeconds(4), DeleteActorKind.Unknown);
             }
 
-            // 5. 2 帖交替 4 轮但轮次间隔不规律 -> 仅 Medium 而非 High
+            // 5. 2 帖交替 5 轮但轮次间隔不规律 -> 仅 Medium 而非 High
             const ulong cycleUser = 1105;
-            var roundStarts = new[] { 0, 3600, 10800, 14400 };
+            var roundStarts = new[] { 0, 3600, 7200, 14400, 18000 };
             for (var round = 0; round < roundStarts.Length; round++)
             {
                 for (var idx = 0; idx < 2; idx++)

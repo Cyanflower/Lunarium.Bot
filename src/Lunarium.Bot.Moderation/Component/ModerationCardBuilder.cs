@@ -59,7 +59,10 @@ public static class ModerationCardBuilder
             if (modCase.Triage is not null)
             {
                 container.WithSeparator();
-                container.WithTextDisplay(BuildTriageBlock(modCase.Triage, modCase.IsScriptCase()));
+                container.WithTextDisplay(BuildTriageBlock(
+                    modCase.Triage,
+                    modCase.IsScriptCase(),
+                    modCase.TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected)));
             }
 
             if (modCase.Execution is not null)
@@ -657,7 +660,7 @@ public static class ModerationCardBuilder
         return sb.ToString();
     }
 
-    private static string BuildTriageBlock(TriageSnapshot triage, bool isScriptCase)
+    private static string BuildTriageBlock(TriageSnapshot triage, bool isScriptCase, bool hasScriptRuleTrigger)
     {
         if (triage.AiFallback)
         {
@@ -671,7 +674,11 @@ public static class ModerationCardBuilder
         var badge = triage.EscalatedDueToLowConfidence
             ? "⚠️ 低置信度强制转审"
             : triage.Decision == TriageDecision.Dismiss
-                ? (isScriptCase ? "⚠️ 疑似脚本强制转审" : $"原 AI 判定放行 · 置信度 {triage.Confidence}")
+                ? (isScriptCase
+                    ? "⚠️ 疑似脚本强制转审"
+                    : hasScriptRuleTrigger
+                        ? "⚠️ 规则疑脚本强制复核（AI 未认定脚本）"
+                        : $"原 AI 判定放行 · 置信度 {triage.Confidence}")
                 : $"置信度 {triage.Confidence}";
         var summary = TriageTextSanitizer.NormalizeSummary(triage.Summary);
 
@@ -962,7 +969,7 @@ public static class ModerationCardBuilder
 
     private static string FormatDeleteInfo(EvidenceSnapshot ev)
     {
-        if (ev.DeletedAt is null)
+        if (ev.DeletedAt is not { } delAt)
         {
             return string.Empty;
         }
@@ -973,7 +980,20 @@ public static class ModerationCardBuilder
             DeleteActorKind.Moderator => "管理删",
             _ => "来源不明",
         };
-        return $" · 🗑️发后{ev.LifeSeconds ?? 0}s删/{actor}";
+        string lifeText;
+        if (ev.CreatedAt > DateTimeOffset.MinValue)
+        {
+            var lifeSec = Math.Max(0, (delAt - ev.CreatedAt).TotalSeconds);
+            lifeText = lifeSec < 60
+                ? $"{lifeSec.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}s"
+                : $"{(int)Math.Round(lifeSec)}s";
+        }
+        else
+        {
+            lifeText = $"{ev.LifeSeconds ?? 0}s";
+        }
+
+        return $" · 🗑️发后{lifeText}删/{actor}";
     }
 
     private static List<OperationLogGroup> GroupOperationLogs(IReadOnlyList<CaseOperationLog> logs)

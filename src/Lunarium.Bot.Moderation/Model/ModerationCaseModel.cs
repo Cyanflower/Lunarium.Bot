@@ -376,10 +376,13 @@ public sealed class ModerationCase
     public CaseExecutionState? Execution { get; set; }
     public List<CaseOperationLog> OperationLogs { get; set; } = [];
 
-    /// <summary>是否为疑似脚本案件（规则命中 <see cref="ModerationRuleKind.ScriptPatternSuspected"/> 或 AI 标 <c>ScriptSuspected=true</c>）。</summary>
-    public bool IsScriptCase() =>
-        TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected)
-        || Triage is { ScriptSuspected: true };
+    /// <summary>
+    /// 是否为疑似脚本案件：AI 成功完成研判时以 <see cref="TriageSnapshot.ScriptSuspected"/> 为准；
+    /// 尚未研判或 AI 降级时回落到是否命中 <see cref="ModerationRuleKind.ScriptPatternSuspected"/>。
+    /// </summary>
+    public bool IsScriptCase() => Triage is { AiFallback: false }
+        ? Triage.ScriptSuspected
+        : TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected);
 
     public static string FormatId(int caseId) => $"Mod-{caseId:D5}";
 

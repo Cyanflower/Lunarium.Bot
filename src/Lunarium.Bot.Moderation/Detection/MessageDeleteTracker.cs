@@ -141,13 +141,12 @@ public sealed class DiscordAuditLogDeleteAuditor : IMessageDeleteAuditor
 
 /// <summary>
 /// 消息删除追踪器：保留已删除消息在 24h 滑窗内的完整记录（删消息不影响频率/冷却/刷楼统计）；
-/// 仅对存活 ≤ 10s 的低信息量非 Reply 删除补查 Audit Log，用于在高频固定延时自删时触发疑似脚本预审。
+/// 仅对存活 ≤ 10s 的低信息量非 Reply 删除补查 Audit Log，将删除来源与毫秒级时间写入缓存作后续卷宗佐证（路线 B：短删永不单独立案）。
 /// </summary>
 public sealed class MessageDeleteTracker
 {
     private readonly ILogger _logger;
     private readonly ForumMessageCache _cache;
-    private readonly RuleDetectionEngine _ruleEngine;
     private readonly IMessageDeleteAuditor _auditor;
 
     public MessageDeleteTracker(
@@ -156,13 +155,13 @@ public sealed class MessageDeleteTracker
         RuleDetectionEngine ruleEngine,
         IMessageDeleteAuditor auditor)
     {
+        _ = ruleEngine;
         _logger = logger.ForContext("Detection.MessageDeleteTracker");
         _cache = cache;
-        _ruleEngine = ruleEngine;
         _auditor = auditor;
     }
 
-    /// <summary>处理一条监控论坛帖内的消息删除事件；仅当命中固定延时高频自删脚本时返回触发。</summary>
+    /// <summary>处理一条监控论坛帖内的消息删除事件；仅留痕与补查短删来源，永不单独触发立案。</summary>
     public async Task<DetectionTrigger?> HandleMessageDeletedAsync(
         ulong guildId,
         ulong messageId,
@@ -170,6 +169,7 @@ public sealed class MessageDeleteTracker
         RuleThresholds thresholds,
         CancellationToken cancellationToken)
     {
+        _ = thresholds;
         var cached = _cache.GetMessage(guildId, messageId);
         if (cached is null)
         {
@@ -198,19 +198,19 @@ public sealed class MessageDeleteTracker
             cancellationToken);
 
         var updated = _cache.MarkDeleted(guildId, messageId, deletedAt, actorKind);
-        if (updated is null || actorKind != DeleteActorKind.Self)
+        if (updated is not null)
         {
-            return null;
+            _logger.Debug(
+                "已记录短删来源供卷宗佐证: GuildId={GuildId}, UserId={UserId}, ThreadId={ThreadId}, MessageId={MessageId}, Actor={Actor}, LifeMs={LifeMs}",
+                guildId,
+                updated.AuthorId,
+                updated.ThreadId,
+                updated.MessageId,
+                actorKind,
+                (int)Math.Round(Math.Max(0, (deletedAt - updated.CreatedAt).TotalMilliseconds)));
         }
 
-        var trigger = _ruleEngine.EvaluateScriptOnShortSelfDelete(updated, thresholds);
-        if (trigger is not null)
-        {
-            _logger.Info(
-                "短删事件命中疑似固定延时自删脚本: GuildId={GuildId}, UserId={UserId}, ThreadId={ThreadId}, MessageId={MessageId}",
-                guildId, updated.AuthorId, updated.ThreadId, updated.MessageId);
-        }
-
-        return trigger;
+        // 路线 B：短删特征仅在已触发其他规则时作为卷宗佐证，绝不单独立案。
+        return null;
     }
 }

@@ -27,7 +27,7 @@ public sealed record DetectionTrigger
 /// 3) OP 30 天内新帖单帖超频（1h &gt; 2 或 24h &gt; 12）；
 /// 4) OP 超过 30 天老帖单帖冷却（&lt; 60m 单次立即触发；60~110m 24h 累计 ≥ 2 次）；
 /// 5) OP 超过 30 天老帖同大分区多作品双滑窗 A/B 节奏（均不满足 110m≤5 与 345m≤15）；
-/// 6) 全员疑似自动化脚本顶帖（高度等间隔周期 / 高频固定延时自删 / 规律多帖轮巡）。
+/// 6) 全员疑似自动化脚本顶帖（高度等间隔周期 / 规律多帖轮巡；短删仅作为案件卷宗辅助佐证，不再单独触发立案）。
 /// </para>
 /// </summary>
 public sealed class RuleDetectionEngine
@@ -103,56 +103,6 @@ public sealed class RuleDetectionEngine
             TriggerMessageId = current.MessageId,
             DetectedAt = current.CreatedAt,
             Summary = string.Join("；", summaries),
-        };
-    }
-
-    /// <summary>在一条 ≤ 10s 的低信息量自删消息落库后，评估固定延时高频秒删脚本规则。</summary>
-    public DetectionTrigger? EvaluateScriptOnShortSelfDelete(
-        CachedForumMessage deletedMessage,
-        RuleThresholds thresholds)
-    {
-        if (deletedMessage.MessageId == deletedMessage.ThreadId
-            || deletedMessage.IsExemptAuthor
-            || deletedMessage.IsReplyToOther
-            || !deletedMessage.IsEffectiveLowInfo
-            || deletedMessage.DeleteActorKind != DeleteActorKind.Self
-            || deletedMessage.DeletedAt is not { } deletedAt)
-        {
-            return null;
-        }
-
-        var life = (deletedAt - deletedMessage.CreatedAt).TotalSeconds;
-        if (life < 0 || life > ScriptPatternDetector.ShortDeleteMaxSeconds)
-        {
-            return null;
-        }
-
-        var cutoff = deletedAt - TimeSpan.FromHours(24);
-        var recentUserMsgs = _cache.GetUserRecentMessages(
-            deletedMessage.GuildId, deletedMessage.AuthorId, cutoff, limit: UserWindowLimit, until: deletedAt);
-        var matches = ScriptPatternDetector.ComputeFixedDelayDeleteMatches(recentUserMsgs);
-        var highSelf = matches.FirstOrDefault(m => m.Kind == "FixedDelaySelfDelete" && m.Strength == "High");
-        if (highSelf is null || !highSelf.EvidenceMessageIds.Contains(deletedMessage.MessageId))
-        {
-            return null;
-        }
-
-        var involvedThreads = highSelf.InvolvedThreadIds;
-        var isOpViolation = AreAllThreadsOwnedBy(deletedMessage.GuildId, deletedMessage.AuthorId, involvedThreads);
-
-        return new DetectionTrigger
-        {
-            GuildId = deletedMessage.GuildId,
-            UserId = deletedMessage.AuthorId,
-            UserDisplayName = deletedMessage.AuthorDisplayName,
-            IsOpViolation = isOpViolation,
-            MatchedRules = [ModerationRuleKind.ScriptPatternSuspected],
-            InvolvedThreadIds = involvedThreads,
-            EvidenceMessageIds = highSelf.EvidenceMessageIds,
-            TriggerThreadId = deletedMessage.ThreadId,
-            TriggerMessageId = deletedMessage.MessageId,
-            DetectedAt = deletedAt,
-            Summary = $"疑似自动秒删脚本：24 小时内已确认自删 {highSelf.TotalShortDeletes} 次低信息量短删，其中 {highSelf.InBandCount} 次集中在 {highSelf.BandMinSeconds}~{highSelf.BandMaxSeconds}s 内删除",
         };
     }
 

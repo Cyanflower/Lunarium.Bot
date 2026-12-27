@@ -706,20 +706,16 @@ public sealed class WorkflowStateMachineTests
             Assert.Null(await h.Workflow.HandleMessageDeletedForTestAsync(999999, 7001, t0.AddSeconds(5), CancellationToken.None));
             Assert.Null(await h.Workflow.HandleMessageDeletedForTestAsync(8999, 7999, t0.AddSeconds(5), CancellationToken.None));
 
-            // 脱离 SocketThreadChannel 缓存，连续 5 次 5s 自删触发 ScriptPatternSuspected
-            DetectionTrigger? trigger = null;
+            // 脱离 SocketThreadChannel 缓存，连续 5 次 5s 自删仍会记录 DeleteActorKind.Self 供卷宗佐证，但按路线 B 不再单独立案
             for (var i = 0; i < 5; i++)
             {
                 var at = t0.AddMinutes(i * 10);
                 var mid = (ulong)(8001 + i);
                 SeedCachedMessage(h.Cache, threadId: 7001, msgId: mid, userId: 55, ownerId: 55, content: ".", at);
-                trigger = await h.Workflow.HandleMessageDeletedForTestAsync(mid, 7001, at.AddSeconds(5), CancellationToken.None);
+                var trigger = await h.Workflow.HandleMessageDeletedForTestAsync(mid, 7001, at.AddSeconds(5), CancellationToken.None);
+                Assert.Null(trigger);
+                Assert.Equal(DeleteActorKind.Self, h.Cache.GetMessage(GuildId, mid)?.DeleteActorKind);
             }
-
-            Assert.NotNull(trigger);
-            Assert.True(trigger.IsOpViolation);
-            Assert.Contains(ModerationRuleKind.ScriptPatternSuspected, trigger.MatchedRules);
-            Assert.Equal(5, trigger.EvidenceMessageIds.Count);
         }
         finally
         {

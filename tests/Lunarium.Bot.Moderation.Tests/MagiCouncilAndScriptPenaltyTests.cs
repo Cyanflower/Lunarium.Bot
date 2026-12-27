@@ -581,7 +581,7 @@ public sealed class MagiCouncilAndScriptPenaltyTests
 
             var workflow = env.CreateWorkflow(aiClient);
 
-            // 1) 规则命中 ScriptPatternSuspected，即使模型返回 Dismiss + High 仍强制转审
+            // 1) 规则命中 ScriptPatternSuspected，即使模型返回 Dismiss + High + script_suspected=false 仍强制转审，但不强推脚本跳级
             var ruleScriptTrigger = baseTrigger with
             {
                 MatchedRules = [ModerationRuleKind.ScriptPatternSuspected],
@@ -592,15 +592,16 @@ public sealed class MagiCouncilAndScriptPenaltyTests
             var case1 = env.CaseStore.FindPendingCase(GuildId, SuspectId);
             Assert.NotNull(case1);
             Assert.Equal(ModerationCaseStatus.PendingReview, case1.Status);
-            Assert.True(case1.IsScriptCase());
+            Assert.False(case1.IsScriptCase());
 
             var reviewCard1 = env.Gateway.SentCards.First(s => s.ChannelId == ReviewChannelId).Component;
-            Assert.Contains("疑似脚本强制转审", CollectAllTextDisplays(reviewCard1));
-            Assert.Contains(CollectButtons(reviewCard1), b => b.Label == "按建议执行（脚本第 3 档）");
+            Assert.Contains("规则疑脚本强制复核（AI 未认定脚本）", CollectAllTextDisplays(reviewCard1));
+            Assert.DoesNotContain(CollectButtons(reviewCard1), b => b.Label == "按建议执行（脚本第 3 档）");
+            Assert.Contains(CollectButtons(reviewCard1), b => b.Label == "按建议执行（第 1 档）");
 
             await workflow.DismissByStaffAsync(case1.CaseId, StaffActorId, CancellationToken.None);
 
-            // 2) 非脚本规则触发，但模型标 script_suspected=true 同时返回 Dismiss + High，同样强制转审
+            // 2) 非脚本规则触发，但模型标 script_suspected=true 同时返回 Dismiss + High，同样强制转审且走脚本第 3 档
             modelScriptFlag = true;
             var modelFlagTrigger = baseTrigger with
             {
@@ -619,6 +620,60 @@ public sealed class MagiCouncilAndScriptPenaltyTests
             var reviewCard2 = env.Gateway.SentCards.First(s => s.ChannelId == ReviewChannelId).Component;
             Assert.Contains("疑似脚本强制转审", CollectAllTextDisplays(reviewCard2));
             Assert.Contains(CollectButtons(reviewCard2), b => b.Label == "按建议执行（脚本第 3 档）");
+        }
+        finally
+        {
+            await env.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task IsScriptCase_FollowsAiVerdictWhenSucceeded_AndFallsBackToRuleOnAiFallback()
+    {
+        var env = await CreateTestEnvAsync();
+        try
+        {
+            var baseTrigger = SeedConversationAndTrigger(env.Cache, env.Now);
+            var trigger = baseTrigger with
+            {
+                MatchedRules = [ModerationRuleKind.OpNewThreadFreq, ModerationRuleKind.ScriptPatternSuspected],
+                Summary = "OP 新帖超频；规则疑脚本",
+            };
+
+            // 1) AI 成功研判 Escalate + script_suspected=false：不跳级、不记永久脚本档案
+            var nonScriptAi = new StubAiClient((req, _) =>
+            {
+                var stage = DetectStage(req.Input);
+                return Task.FromResult(stage == "SOLOMON-0 Final"
+                    ? MakeCompletion("""{"decision":"Escalate","confidence":"High","anti_evasion_suspected":false,"script_suspected":false,"anti_evasion_note":null,"summary":"**【新帖单帖超频】**\n- 非脚本，仅人类手速删消息","minority_response":"一致立案"}""", 100, 80)
+                    : MakeCompletion("""{"vote":"Escalate","confidence":"High","anti_evasion_suspected":false,"script_suspected":false,"one_liner":"常规超频","statement":"非脚本","challenge":"","evidence_requests":[]}""", 80, 70));
+            });
+
+            var workflow = env.CreateWorkflow(nonScriptAi);
+            Assert.True(await workflow.ProcessTriggerForTestAsync(trigger, CancellationToken.None));
+            var modCase = env.CaseStore.FindPendingCase(GuildId, SuspectId)!;
+            Assert.False(modCase.IsScriptCase());
+
+            var (ok, err, executed) = await workflow.ApproveRecommendedAsync(modCase.CaseId, StaffActorId, CancellationToken.None);
+            Assert.True(ok, err);
+            Assert.Equal(1, executed!.Execution!.AppliedTier);
+            Assert.Null(executed.Execution.ScriptPenaltyRecordId);
+            Assert.Equal(0, env.ScriptPenalties.GetUserStatus(GuildId, SuspectId).ActiveRecordCount);
+
+            // 2) AI 降级（AiFallback=true）+ 规则命中 ScriptPatternSuspected：IsScriptCase() 回落为 true
+            var fallbackCase = new ModerationCase
+            {
+                CaseId = 999,
+                GuildId = GuildId,
+                TargetUserId = SuspectId,
+                TriggeredRules = [ModerationRuleKind.ScriptPatternSuspected],
+                Triage = new TriageSnapshot
+                {
+                    AiFallback = true,
+                    ScriptSuspected = false,
+                },
+            };
+            Assert.True(fallbackCase.IsScriptCase());
         }
         finally
         {

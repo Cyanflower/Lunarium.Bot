@@ -568,31 +568,24 @@ public sealed class DetectionAndCacheTests
             Assert.Contains(ModerationRuleKind.ScriptPatternSuspected, periodicTrigger.MatchedRules);
             Assert.Contains("疑似定时脚本", periodicTrigger.Summary);
 
-            // 2. 普通删旧顶帖（存活 300s）不调 Audit Log；≤10s 自删前 4 次不触发，第 5 次触发脚本；Moderator/Unknown 不触发
+            // 2. 路线 B：普通删旧顶帖（存活 300s）不调 Audit Log；≤10s 短删仍补查 Audit Log 留证，但永不单独立案
             var deleteMeta = MakeMeta(1602, ownerId: 72, createdAt: t0.AddDays(-5));
             RecordAndEvaluate(harness, deleteMeta, thresholds, 16100, 72, "整理旧顶帖", t0);
             Assert.Null(await harness.DeleteTracker.HandleMessageDeletedAsync(GuildId, 16100, t0.AddSeconds(300), thresholds, CancellationToken.None));
             Assert.Equal(0, auditor.CallCount);
 
             auditor.NextResult = DeleteActorKind.Self;
-            DetectionTrigger? selfDelTrigger = null;
-            for (var i = 0; i < 5; i++)
+            for (var i = 0; i < 6; i++)
             {
                 var at = t0.AddMinutes(10 + i * 30);
                 var msgId = (ulong)(16200 + i);
                 RecordAndEvaluate(harness, deleteMeta, thresholds, msgId, 72, ".", at);
-                selfDelTrigger = await harness.DeleteTracker.HandleMessageDeletedAsync(
-                    GuildId, msgId, at.AddSeconds(5), thresholds, CancellationToken.None);
-                if (i < 4)
-                {
-                    Assert.Null(selfDelTrigger);
-                }
+                Assert.Null(await harness.DeleteTracker.HandleMessageDeletedAsync(
+                    GuildId, msgId, at.AddMilliseconds(3100), thresholds, CancellationToken.None));
+                Assert.Equal(DeleteActorKind.Self, harness.Cache.GetMessage(GuildId, msgId)?.DeleteActorKind);
             }
 
-            Assert.Equal(5, auditor.CallCount);
-            Assert.NotNull(selfDelTrigger);
-            Assert.Contains(ModerationRuleKind.ScriptPatternSuspected, selfDelTrigger.MatchedRules);
-            Assert.Contains("疑似自动秒删脚本", selfDelTrigger.Summary);
+            Assert.Equal(6, auditor.CallCount);
 
             // Moderator 删除 5 次不触发
             auditor.NextResult = DeleteActorKind.Moderator;
@@ -637,6 +630,102 @@ public sealed class DetectionAndCacheTests
         {
             TryDeleteDir(dir);
         }
+    }
+
+    [Fact]
+    public void ScriptPatternDetector_MillisecondDeleteBacktest_AndTightenedCycleRules()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 27, 0, 0, 0, TimeSpan.Zero);
+
+        static List<CachedForumMessage> BuildDeleted(ulong userId, DateTimeOffset start, int[] lifeMs, DeleteActorKind actor)
+        {
+            var list = new List<CachedForumMessage>(lifeMs.Length);
+            for (var i = 0; i < lifeMs.Length; i++)
+            {
+                var at = start.AddMinutes(i * 15);
+                var msg = MessageAnalyzer.Analyze(new RawMessageInput
+                {
+                    MessageId = userId * 1000 + (ulong)i,
+                    GuildId = GuildId,
+                    ForumChannelId = ForumId,
+                    ThreadId = 9901,
+                    AuthorId = userId,
+                    AuthorDisplayName = $"U{userId}",
+                    CreatedAt = at,
+                    Content = "dd",
+                });
+                msg.DeletedAt = at.AddMilliseconds(lifeMs[i]);
+                msg.DeleteActorKind = actor;
+                list.Add(msg);
+            }
+
+            return list;
+        }
+
+        // 1) 线上真实误报回测：mod-00004 / mod-00005 人类手速抖动均不得命中
+        var case4Msgs = BuildDeleted(1, t0, [5236, 3050, 3590, 3140, 3037, 3790], DeleteActorKind.Self);
+        var case5Msgs = BuildDeleted(2, t0, [3100, 3550, 2880, 2810, 2514], DeleteActorKind.Self);
+        Assert.Empty(ScriptPatternDetector.ComputeFixedDelayDeleteMatches(case4Msgs));
+        Assert.Empty(ScriptPatternDetector.ComputeFixedDelayDeleteMatches(case5Msgs));
+
+        // 2) 超人类极速秒删：5 次 <= 800ms 命中 High + IsUltraFast
+        var ultraFastMsgs = BuildDeleted(3, t0, [350, 420, 510, 620, 740], DeleteActorKind.Self);
+        var ultraMatch = Assert.Single(ScriptPatternDetector.ComputeFixedDelayDeleteMatches(ultraFastMsgs));
+        Assert.Equal("FixedDelaySelfDelete", ultraMatch.Kind);
+        Assert.Equal("High", ultraMatch.Strength);
+        Assert.True(ultraMatch.IsUltraFast);
+        Assert.Equal(5, ultraMatch.InBandCount);
+
+        // 3) 固定毫秒延时机械脚本：6 次集中 170ms 内 (sd≈56.8ms) 命中 High 且非 IsUltraFast
+        var tightScriptMsgs = BuildDeleted(4, t0, [3080, 3120, 3150, 3190, 3210, 3250], DeleteActorKind.Self);
+        var tightMatch = Assert.Single(ScriptPatternDetector.ComputeFixedDelayDeleteMatches(tightScriptMsgs));
+        Assert.Equal("FixedDelaySelfDelete", tightMatch.Kind);
+        Assert.Equal("High", tightMatch.Strength);
+        Assert.False(tightMatch.IsUltraFast);
+        Assert.Equal(170, tightMatch.SpreadMs);
+        Assert.True(tightMatch.StdevMs <= ScriptPatternDetector.FixedDelayHighMaxStdevMs);
+
+        // 4) FixedOrderCycle 收紧验证
+        static List<CachedForumMessage> BuildCycle(ulong userId, DateTimeOffset start, ulong[] threadIds, int[] roundOffsetsSeconds)
+        {
+            var list = new List<CachedForumMessage>();
+            ulong seq = userId * 10000;
+            foreach (var offset in roundOffsetsSeconds)
+            {
+                for (var i = 0; i < threadIds.Length; i++)
+                {
+                    list.Add(MessageAnalyzer.Analyze(new RawMessageInput
+                    {
+                        MessageId = seq++,
+                        GuildId = GuildId,
+                        ForumChannelId = ForumId,
+                        ThreadId = threadIds[i],
+                        AuthorId = userId,
+                        AuthorDisplayName = $"U{userId}",
+                        CreatedAt = start.AddSeconds(offset + i * 10),
+                        Content = "up",
+                    }));
+                }
+            }
+
+            return list;
+        }
+
+        // 2 帖 4 轮不再命中
+        var twoThreads4 = BuildCycle(10, t0, [101, 102], [0, 7200, 14400, 21600]);
+        Assert.Empty(ScriptPatternDetector.ComputeFixedOrderCycleMatches(twoThreads4));
+
+        // 2 帖 5 轮每 2 小时误差 ±5 分钟（极差 600s > 60s）仅 Medium
+        var twoThreads5Jitter = BuildCycle(11, t0, [101, 102], [0, 6900, 14400, 21300, 28800]);
+        var jitterMatch = Assert.Single(ScriptPatternDetector.ComputeFixedOrderCycleMatches(twoThreads5Jitter));
+        Assert.Equal("Medium", jitterMatch.Strength);
+        Assert.False(jitterMatch.RegularTiming);
+
+        // 3 帖 3 轮精准间隔命中 High
+        var threeThreads3Exact = BuildCycle(12, t0, [201, 202, 203], [0, 7200, 14400]);
+        var exactMatch = Assert.Single(ScriptPatternDetector.ComputeFixedOrderCycleMatches(threeThreads3Exact));
+        Assert.Equal("High", exactMatch.Strength);
+        Assert.True(exactMatch.RegularTiming);
     }
 
     [Fact]

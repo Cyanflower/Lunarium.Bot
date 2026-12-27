@@ -49,7 +49,7 @@ internal static class ModerationTriagePrompts
            - 轻微踩线且明显属于偶发误操作、无霸屏动机、无脚本/互顶特征；
            - 单次顶帖连发边界溢出或手滑换发（约 2~5 分钟内补发第二条短消息或换表情，尤其伴随删掉前一条旧消息且 24h 内无其他反复超频/互顶/脚本特征）。
         3. **应当判 `Escalate` 的典型场景与反规避识别**：
-           - **【疑似定时脚本】**（`Escalate / High`，`AntiEvasionSuspected=true`，`ScriptSuspected=true`）：`ScriptSuspectSignals` 出现 `Strength=High`（等间隔定时周期、已确认自删的高频固定延时秒删、规律多帖循环）或触发规则包含 `ScriptPatternSuspected` 时，核实并在 `AntiEvasionNote` 中引用具体数值（间隔/极差/秒删中位区间）；若仅为 `Strength=Medium`（含 `FixedDelayUnknownDelete` 来源不明删除），须结合内容谨慎判断，不盲目定罪。**仅自动化脚本/固定秒删/规律轮巡才把 `ScriptSuspected` 设为 `true`**；
+           - **【疑似定时脚本】**（`Escalate / High`，`AntiEvasionSuspected=true`，`ScriptSuspected=true`）：`ScriptSuspectSignals` 出现 `Strength=High`（等间隔定时周期、精密多帖轮巡）或触发规则包含 `ScriptPatternSuspected` 时，核实并在 `AntiEvasionNote` 中引用具体数值（间隔/极差/标准差）。短删永不单独立案、仅作为辅助佐证；人类手动顺手删消息存活时间天然落在 `1.5~4.5s`（极差常 `> 0.5s`、标准差 `> 0.2s`），**严禁仅因删消息落在 2~4s 就将 `ScriptSuspected` 设为 `true`**。仅当具备 `≤ 0.8s` 超人类极速秒删、或毫秒级极窄机械簇（簇宽 `≤ 0.35s` 且标准差 `≤ 0.12s`）并结合其他异常、或高度等距定时/精密多帖轮巡等硬证据时，才标 `ScriptSuspected=true`。若仅为 `Strength=Medium`（含 `FixedDelayUnknownDelete` 来源不明删除），须结合内容谨慎判断，不盲目定罪。**仅自动化脚本/固定秒删/规律轮巡才把 `ScriptSuspected` 设为 `true`**；
            - **【双向互顶】/【定向集中帮顶】**（`Escalate / High`，`AntiEvasionSuspected=true`，`ScriptSuspected=false`）：仅当 `MutualBumpSignals` 存在 `Strength=High`、或非 OP 将大量纯水发言定向集中于单一 OP 名下多帖且明显替其规避冷却时标注反规避（非脚本案件务必保持 `ScriptSuspected=false`）；若仅为粉丝自发安利/守候冷门帖或非活跃（退坑）作者作品、无双向互顶且无替活跃 OP 协同规避冷却证据，不要标 `AntiEvasionSuspected=true`，仅按常规频率与互动语境独立判断；
            - **【新帖单帖超频】/【老帖单帖超频】/【老帖多作品超限】**（`Escalate / High`）：确认属无实质内容纯自顶且确已超过对应帖龄/双滑窗节奏上限；
            - **【非OP单帖超频】/【高速扫版】**：同一帖子 1 小时内纯顶帖 > 2 次或 24 小时内 > 12 次（按 2 分钟连发合并），或 10 分钟内无差别狂扫 ≥ 16 贴。无互顶/脚本迹象的轻度扫版可标 `Medium` 交管理温和提醒；

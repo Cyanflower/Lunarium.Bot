@@ -205,6 +205,7 @@ public sealed class CardSanitizationAndModalTests
                 Confidence = TriageConfidence.High,
                 Summary = "OP 连续秒删短字符顶帖",
                 AntiEvasionSuspected = true,
+                ScriptSuspected = true,
                 AntiEvasionNote = "刻意发句号后 4 秒内删除",
                 TurnsUsed = 2,
                 ToolTraceSummary = "T1:get_thread_context(ok) → T1:get_user_recent_messages(ok)",

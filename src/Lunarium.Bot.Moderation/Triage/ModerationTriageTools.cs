@@ -200,8 +200,8 @@ internal static class ModerationTriageTools
         var otherLowNonReply = 0;
         var otherDel = 0;
         var replyExempt = 0;
-        var ownLifeSec = new List<int>();
-        var otherLifeSec = new List<int>();
+        var ownLifeSec = new List<double>();
+        var otherLifeSec = new List<double>();
 
         foreach (var msg in messages)
         {
@@ -219,8 +219,8 @@ internal static class ModerationTriageTools
             }
 
             var isLowNonReply = msg.IsEffectiveLowInfo && !msg.IsReplyToOther && !msg.IsExemptAuthor;
-            int? lifeSec = msg.DeletedAt is { } delAt
-                ? Math.Max(0, (int)Math.Round((delAt - msg.CreatedAt).TotalSeconds))
+            double? lifeSec = msg.DeletedAt is { } delAt
+                ? Math.Round(Math.Max(0, (delAt - msg.CreatedAt).TotalSeconds), 2)
                 : null;
 
             if (isOwn)
@@ -471,8 +471,8 @@ internal static class ModerationTriageTools
         }
 
         var roleTag = tags.Count == 0 ? "他人" : string.Join('/', tags);
-        int? lifeSec = msg.DeletedAt is { } delAt
-            ? Math.Max(0, (int)Math.Round((delAt - msg.CreatedAt).TotalSeconds))
+        double? lifeSec = msg.DeletedAt is { } delAt
+            ? Math.Round(Math.Max(0, (delAt - msg.CreatedAt).TotalSeconds), 2)
             : null;
 
         return new ToolMessageItem(

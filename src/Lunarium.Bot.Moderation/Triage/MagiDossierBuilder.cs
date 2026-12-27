@@ -118,12 +118,12 @@ internal static class MagiDossierBuilder
         sb.AppendLine($"- 低信息已删数: {deletedLowCount}/{lows.Count} 条");
         if (activity.OwnDeleteLifeSeconds.Count > 0)
         {
-            sb.AppendLine($"- 自帖删除存活秒数样本: [{string.Join(", ", activity.OwnDeleteLifeSeconds)}]");
+            sb.AppendLine($"- 自帖删除存活秒数样本: [{string.Join(", ", activity.OwnDeleteLifeSeconds.Select(FormatSampleSeconds))}]");
         }
 
         if (activity.OtherDeleteLifeSeconds.Count > 0)
         {
-            sb.AppendLine($"- 他人帖删除存活秒数样本: [{string.Join(", ", activity.OtherDeleteLifeSeconds)}]");
+            sb.AppendLine($"- 他人帖删除存活秒数样本: [{string.Join(", ", activity.OtherDeleteLifeSeconds.Select(FormatSampleSeconds))}]");
         }
 
         sb.AppendLine();
@@ -509,18 +509,26 @@ internal static class MagiDossierBuilder
 
         if (msg.DeletedAt is { } delAt)
         {
-            var lifeSec = Math.Max(0, (int)Math.Round((delAt - msg.CreatedAt).TotalSeconds));
+            var lifeSec = Math.Max(0, (delAt - msg.CreatedAt).TotalSeconds);
+            var lifeText = lifeSec < 60
+                ? $"{lifeSec.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}s"
+                : $"{(int)Math.Round(lifeSec)}s";
             var actor = msg.DeleteActorKind switch
             {
                 DeleteActorKind.Self => "自删",
                 DeleteActorKind.Moderator => "管理删",
                 _ => "来源不明",
             };
-            parts.Add($"已删{lifeSec}s/{actor}");
+            parts.Add($"已删{lifeText}/{actor}");
         }
 
         return string.Join('/', parts);
     }
+
+    private static string FormatSampleSeconds(double seconds) =>
+        seconds < 60
+            ? $"{seconds.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}s"
+            : $"{(int)Math.Round(seconds)}s";
 
     private static string FormatShanghai(DateTimeOffset timestamp) =>
         TimeZoneInfo.ConvertTime(timestamp, DisplayTimeZone).ToString("MM-dd HH:mm:ss");

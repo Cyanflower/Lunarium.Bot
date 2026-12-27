@@ -296,8 +296,9 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             }
 
             var thresholds = guildConfig.Thresholds;
+            var deletedAt = DateTimeOffset.UtcNow;
             var token = _runCts?.Token ?? CancellationToken.None;
-            // 不阻塞 Gateway：后台异步执行短删 Audit Log 校验。
+            // 不阻塞 Gateway：进入 Task.Run 前先采样 deletedAt，后台异步补查短删 Audit Log 留证。
             _ = Task.Run(async () =>
             {
                 try
@@ -305,7 +306,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                     var trigger = await _deleteTracker.HandleMessageDeletedAsync(
                         guildId,
                         cachedMessage.Id,
-                        DateTimeOffset.UtcNow,
+                        deletedAt,
                         thresholds,
                         token);
                     if (trigger is not null)

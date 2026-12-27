@@ -31,7 +31,7 @@ internal static class MagiCouncilPrompts
         - **严禁自相矛盾**：绝对不要出现“投 `Dismiss` 但建议维持第 1 档温和提醒”的说法！想提醒/立案就投 `Escalate`，想彻底放行不打扰用户就投 `Dismiss`。
 
         ## 反规避与疑似脚本的严格区分
-        - **`script_suspected`（仅限自动化脚本）**：仅当卷宗显示明确脚本/机械特征（固定延时高频自删、高度等间隔定时周期、规律多帖循环或触发 `ScriptPatternSuspected`）时设为 `true`。疑似脚本会走独立永久档案与专属跳级（3→4→6→8），严禁将非脚本案件误标为 `script_suspected=true`！
+        - **`script_suspected`（仅限自动化脚本）**：短删永不单独立案、仅作为辅助佐证；人类手动顺手删消息存活时间天然落在 `1.5~4.5s`（极差常 `> 0.5s`、标准差 `> 0.2s`），**严禁仅因删消息落在 2~4s 就将 `script_suspected` 设为 `true`**。仅当卷宗具备 `≤ 0.8s` 超人类极速秒删、或毫秒级极窄机械簇（簇宽 `≤ 0.35s` 且标准差 `≤ 0.12s`）并结合其他异常、或高度等距定时周期/精密多帖轮巡等硬证据时，才设为 `true`。疑似脚本会走独立永久档案与专属跳级（3→4→6→8），严禁将非脚本或规则误报案件标为 `script_suspected=true`！
         - **`anti_evasion_suspected`（广义反规避）**：双向互顶规避冷却、亲友团定向集中帮顶、刻意卡阈值凑废话，以及自动化脚本均设为 `true`（即 `script_suspected=true` 时通常也应 `anti_evasion_suspected=true`，但单纯双向互顶应 `anti_evasion_suspected=true` 且 `script_suspected=false`）。单纯非 OP 粉丝自发安利/守候冷门帖或长期不活跃（退坑）作者的作品，只要无双向互顶且无替活跃 OP 协同规避冷却的证据，不得仅因集中顶同一位作者就标 `anti_evasion_suspected=true`（仅按频率是否影响版面及是否真诚互动独立判断）。
 
         ## 声明式补证机制（仅 R1 可用）

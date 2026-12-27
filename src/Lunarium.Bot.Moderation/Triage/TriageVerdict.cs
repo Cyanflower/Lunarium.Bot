@@ -159,7 +159,7 @@ public sealed record ToolMessageItem(
     bool IsReplyToOther,
     bool IsEffectiveLowInfo,
     bool IsDeleted,
-    int? LifeSeconds,
+    double? LifeSeconds,
     string? DeleteActor);
 
 /// <summary>基于缓存的确定性活动计数汇总（供 AI 直接引用，避免手算偏差）。</summary>
@@ -171,8 +171,8 @@ public sealed record ToolActivitySummary(
     int OtherThreadLowInfoNonReply,
     int OtherThreadDeleted,
     int ReplyExemptMessages,
-    IReadOnlyList<int> OwnDeleteLifeSeconds,
-    IReadOnlyList<int> OtherDeleteLifeSeconds);
+    IReadOnlyList<double> OwnDeleteLifeSeconds,
+    IReadOnlyList<double> OtherDeleteLifeSeconds);
 
 /// <summary>按目标帖子 OP 聚合的贴主集中度条目（识别定向批量帮顶单一作者）。</summary>
 public sealed record ToolOwnerConcentrationItem(
