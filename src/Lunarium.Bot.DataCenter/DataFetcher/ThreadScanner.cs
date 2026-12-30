@@ -1353,17 +1353,8 @@ public class ThreadScanner
             // 验证首楼消息是否有效
             if (firstMessage is not null)
             {
-                // 提取首楼消息中的图片附件
-                imageAttachment = firstMessage.Attachments
-                    .Where(a => IsImageAttachment(a))
-                    .Select(a => a.Url)
-                    .ToList();
-                // 外链图片以embed形式存在
-                imageAttachment.AddRange(firstMessage.Embeds
-                    .Where(embed => embed.Thumbnail is not null && embed.Type == EmbedType.Image || embed.Type == EmbedType.Gifv)
-                    .Select(embed => embed.Thumbnail!.Value.Url)
-                    .ToList()
-                );
+                // 提取首楼消息中的图片附件与外链图片 Embed
+                imageAttachment = MessageAttachmentExtractor.ExtractImageUrls(firstMessage);
                 // 获取首楼消息的反应总数
                 reactionCount = firstMessage.Reactions.Values
                     .Select(r => r.ReactionCount)
@@ -1547,18 +1538,6 @@ public class ThreadScanner
                 Status = ProcessingStatus.Failed,
             };
         }
-    }
-
-    /// <summary>
-    /// 判断附件是否为图片类型
-    /// </summary>
-    /// <param name="attachment">Discord 消息附件</param>
-    /// <returns>如果是图片类型返回 true, 否则返回 false</returns>
-    private bool IsImageAttachment(IAttachment attachment)
-    {
-        var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".gif", ".gifv", ".webp", ".bmp" };
-        return imageExtensions.Any(ext =>
-            attachment.Filename.ToLowerInvariant().EndsWith(ext));
     }
 
     /// <summary>

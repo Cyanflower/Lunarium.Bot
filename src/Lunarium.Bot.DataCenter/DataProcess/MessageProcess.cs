@@ -595,21 +595,9 @@ public partial class DataProcessService
             {
                 _logger.Error(ex, "❌ 刷新消息对象时发生错误: 消息ID {MessageId}", message.Id);
             }
-            
-            List<string>? attachmentUrls = null;
-            if (refreshMessage is not null)
-            {
-                attachmentUrls = refreshMessage.Attachments
-                    .Where(a => IsImageAttachment(a))
-                    .Select(a => a.Url)
-                    .ToList();
-                // 外链图片以embed形式存在
-                attachmentUrls.AddRange(refreshMessage.Embeds
-                    .Where(embed => embed.Thumbnail is not null && embed.Type == EmbedType.Image || embed.Type == EmbedType.Gifv)
-                    .Select(embed => embed.Thumbnail!.Value.Url)
-                    .ToList()
-                );
-            }
+
+            refreshMessage ??= message;
+            List<string> attachmentUrls = MessageAttachmentExtractor.ExtractImageUrls(refreshMessage);
 
             // 准备消息数据
             var threadData = new ThreadData()

@@ -505,4 +505,35 @@ public sealed class DataCenterHealthIntegrationTests
             }
         }
     }
+
+    [Fact]
+    public async Task ConfigureSchedulerJobs_DisablingUrlRefreshJob_RegistersOnlyFiveJobs()
+    {
+        var logger = CreateLogger();
+        using var sp = new ServiceCollection().BuildServiceProvider();
+        await using var scheduler = new LunariumScheduler(sp, logger.ToMicrosoftLogger("Scheduler"));
+
+        try
+        {
+            DataCenterBotService.ConfigureSchedulerJobs(scheduler, enableUrlRefreshJob: false);
+            var jobNames = scheduler.GetJobs().Select(j => j.Name).ToHashSet(StringComparer.Ordinal);
+
+            Assert.Equal(5, jobNames.Count);
+            Assert.Contains(FullSyncAsyncJob.JobName, jobNames);
+            Assert.Contains(FullDeepSyncAsyncJob.JobName, jobNames);
+            Assert.Contains(AnalysisAsyncJob.JobName, jobNames);
+            Assert.Contains(SyncMembersAndRolesJob.JobName, jobNames);
+            Assert.Contains(ActiveThreadPollJob.JobName, jobNames);
+            Assert.DoesNotContain(UrlSignedInfoCacheSyncAsyncJob.JobName, jobNames);
+            Assert.DoesNotContain(UrlSignedInfoCacheCheckAsyncJob.JobName, jobNames);
+        }
+        finally
+        {
+            scheduler.Stop();
+            if (logger is IAsyncDisposable ad)
+            {
+                await ad.DisposeAsync();
+            }
+        }
+    }
 }

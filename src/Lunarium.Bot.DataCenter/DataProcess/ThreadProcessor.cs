@@ -102,16 +102,7 @@ public partial class DataProcessService
         List<string>? attachmentUrls = null;
         if (firstMessage is not null)
         {
-            attachmentUrls = firstMessage.Attachments
-                .Where(a => IsImageAttachment(a))
-                .Select(a => a.Url)
-                .ToList();
-            // 外链图片以embed形式存在
-            attachmentUrls.AddRange(firstMessage.Embeds
-                .Where(embed => embed.Thumbnail is not null && embed.Type == EmbedType.Image || embed.Type == EmbedType.Gifv)
-                .Select(embed => embed.Thumbnail!.Value.Url)
-                .ToList()
-            );
+            attachmentUrls = MessageAttachmentExtractor.ExtractImageUrls(firstMessage);
         }
         // else
         // {
@@ -696,20 +687,5 @@ public partial class DataProcessService
         }
     }
     
-    #endregion
-
-    #region 辅助方法
-    /// <summary>
-    /// 判断 Discord 消息附件是否为图片类型。
-    /// 支持的图片格式包括: jpg, jpeg, png, gif, webp, bmp。
-    /// </summary>
-    /// <param name="attachment">Discord 消息附件对象。</param>
-    /// <returns>如果是图片类型返回 true，否则返回 false。</returns>
-    private bool IsImageAttachment(IAttachment attachment)
-    {
-        var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".gif", ".gifv", ".webp", ".bmp" };
-        return imageExtensions.Any(ext =>
-            attachment.Filename.ToLowerInvariant().EndsWith(ext));
-    }
     #endregion
 }

@@ -28,6 +28,12 @@ public sealed class DataCenterConfig : BotConfig<DataCenterGuildConfig>
     /// <summary>可选：定时任务报告线程频道 ID（为 <c>0</c> 时回落 <c>DeployerConfig.LogChannelId</c>）。</summary>
     public ulong LogThreadId { get; set; }
 
+    /// <summary>
+    /// 是否启用 24 小时 Discord 附件签名 URL 定时刷新任务（<c>UrlSignedInfoCacheSyncAsyncJob</c> 与 <c>UrlSignedInfoCacheCheckAsyncJob</c>）。
+    /// 当 StarHopping R2 全量迁移完成且旧消费端下线后，可设为 <see langword="false"/> 以卸载每日 Discord REST 续签请求。
+    /// </summary>
+    public bool EnableUrlRefreshJob { get; set; } = true;
+
     /// <summary>积分计算参数配置。</summary>
     public CreditConfig CreditConfig { get; set; } = new();
 

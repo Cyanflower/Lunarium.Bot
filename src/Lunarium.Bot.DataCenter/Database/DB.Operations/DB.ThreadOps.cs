@@ -203,11 +203,12 @@ public partial class DatabaseService
     {
         const string SQLCommand = """
             -- 更新帖子主数据
-            -- 只更新特定字段：first_message_content
+            -- 同步首楼正文、分词与附件列表
             UPDATE posts_main 
             SET 
                 first_message_content = @FirstMessageContent,
-                content_tokenized = @ContentTokenized
+                content_tokenized = @ContentTokenized,
+                attachment_urls = @AttachmentUrls::jsonb
             WHERE 
                 thread_id = @ThreadId;
             """;
@@ -218,7 +219,8 @@ public partial class DatabaseService
         {
             threadDataDb.ThreadId,
             threadDataDb.FirstMessageContent,
-            threadDataDb.ContentTokenized
+            threadDataDb.ContentTokenized,
+            threadDataDb.AttachmentUrls
         };
 
         try

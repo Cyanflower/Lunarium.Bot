@@ -6,6 +6,7 @@ using Lunarium.Bot.DataCenter.Database;
 using Lunarium.Bot.DataCenter.Health;
 using Lunarium.Bot.DataCenter.Models;
 using Lunarium.Bot.DataCenter.UrlSignedInfoCache;
+using Lunarium.Bot.DataCenter.Utils;
 using Lunarium.Bot.Framework.Health;
 using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Bot.Proto.Health;
@@ -117,30 +118,7 @@ public class UrlSignedInfoCacheCheckAsyncJob : IAsyncJob
                                     return;
                                 }
 
-                                List<string> imageAttachment = new();
-
-                                if (message is SocketMessage socketMessage)
-                                {
-                                    imageAttachment = socketMessage.Attachments
-                                        .Where(a => IsImageAttachment(a))
-                                        .Select(a => a.Url)
-                                        .ToList();
-                                    imageAttachment.AddRange(socketMessage.Embeds
-                                        .Where(embed => embed.Thumbnail is not null && (embed.Type == EmbedType.Image || embed.Type == EmbedType.Gifv))
-                                        .Select(embed => embed.Thumbnail!.Value.Url)
-                                        .ToList());
-                                }
-                                if (message is RestMessage restMessage)
-                                {
-                                    imageAttachment = restMessage.Attachments
-                                        .Where(a => IsImageAttachment(a))
-                                        .Select(a => a.Url)
-                                        .ToList();
-                                    imageAttachment.AddRange(restMessage.Embeds
-                                        .Where(embed => embed.Thumbnail is not null && (embed.Type == EmbedType.Image || embed.Type == EmbedType.Gifv))
-                                        .Select(embed => embed.Thumbnail!.Value.Url)
-                                        .ToList());
-                                }
+                                var imageAttachment = MessageAttachmentExtractor.ExtractImageUrls(message);
 
                                 if (imageAttachment.Count > 0 && !string.IsNullOrWhiteSpace(imageAttachment[0]))
                                 {
@@ -276,12 +254,5 @@ public class UrlSignedInfoCacheCheckAsyncJob : IAsyncJob
         {
             _logger.Error(ex, "检查频道缓存失败");
         }
-    }
-
-    private bool IsImageAttachment(IAttachment attachment)
-    {
-        var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".gif", ".gifv", ".webp", ".bmp" };
-        return imageExtensions.Any(ext =>
-            attachment.Filename.ToLowerInvariant().EndsWith(ext));
     }
 }

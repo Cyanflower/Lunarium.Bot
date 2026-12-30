@@ -273,17 +273,21 @@ public class DataCenterBotService : IHostedService
                     "rate-limiter");
             });
 
-    internal static void ConfigureSchedulerJobs(LunariumScheduler scheduler)
+    internal static void ConfigureSchedulerJobs(LunariumScheduler scheduler, bool enableUrlRefreshJob = true)
     {
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
         scheduler.ScheduleWeeklyAsync<FullSyncAsyncJob>(dayOfWeek: DayOfWeek.Tuesday, hour: 3, minute: 0, name: FullSyncAsyncJob.JobName, timeZone: timeZone);
         scheduler.ScheduleMonthlyAsync<FullDeepSyncAsyncJob>(day: 25, hour: 4, minute: 0, name: FullDeepSyncAsyncJob.JobName, timeZone: timeZone);
         // 06:30 与每日 06:00 R2 全库备份错峰
         scheduler.ScheduleDailyAsync<AnalysisAsyncJob>(hour: 6, minute: 30, name: AnalysisAsyncJob.JobName, timeZone: timeZone);
-        scheduler.ScheduleDailyAsync<UrlSignedInfoCacheSyncAsyncJob>(hour: 5, minute: 0, name: UrlSignedInfoCacheSyncAsyncJob.JobName, timeZone: timeZone);
         scheduler.ScheduleDailyAsync<SyncMembersAndRolesJob>(hour: 2, minute: 0, name: SyncMembersAndRolesJob.JobName, timeZone: timeZone);
-        scheduler.ScheduleHourlyAsync<UrlSignedInfoCacheCheckAsyncJob>(minute: 40, name: UrlSignedInfoCacheCheckAsyncJob.JobName, timeZone: timeZone);
         scheduler.ScheduleIntervalAsync<ActiveThreadPollJob>(10, ActiveThreadPollJob.JobName, timeZone: timeZone);
+
+        if (enableUrlRefreshJob)
+        {
+            scheduler.ScheduleDailyAsync<UrlSignedInfoCacheSyncAsyncJob>(hour: 5, minute: 0, name: UrlSignedInfoCacheSyncAsyncJob.JobName, timeZone: timeZone);
+            scheduler.ScheduleHourlyAsync<UrlSignedInfoCacheCheckAsyncJob>(minute: 40, name: UrlSignedInfoCacheCheckAsyncJob.JobName, timeZone: timeZone);
+        }
     }
 
     public static RequestOptions RequestOptionsConfig() => new()
@@ -401,8 +405,9 @@ public class DataCenterBotService : IHostedService
 
             if (_isFirstTime)
             {
-                _logger.Info("⚙️ 正在配置定时任务调度器...");
-                ConfigureSchedulerJobs(_scheduler);
+                var enableUrlRefreshJob = _configLoader.Value.EnableUrlRefreshJob;
+                _logger.Info("⚙️ 正在配置定时任务调度器（EnableUrlRefreshJob={EnableUrlRefreshJob}）...", enableUrlRefreshJob);
+                ConfigureSchedulerJobs(_scheduler, enableUrlRefreshJob);
                 _scheduler.Start();
                 _logger.Info("✅ 定时任务已配置完成。\n{Jobs}", _scheduler.GetAllJobsInfo());
 
@@ -447,23 +452,30 @@ public class DataCenterBotService : IHostedService
                 await _commandSynchronizer.SyncCommandsToDeployGuildsAsync(guildIds);
 
                 // 启动时立即重建一次桶计划，失败不阻断登录通知。
-                try
+                if (_configLoader.Value.EnableUrlRefreshJob)
                 {
-                    await _urlSignedInfoCacheSyncAsyncJob.ExecuteAsync();
-                    _healthReporter.ResolveIncidentIfActive(
-                        "Cache",
-                        "startup-url-cache-sync",
-                        "启动时 URL 签名缓存重建已恢复正常");
+                    try
+                    {
+                        await _urlSignedInfoCacheSyncAsyncJob.ExecuteAsync();
+                        _healthReporter.ResolveIncidentIfActive(
+                            "Cache",
+                            "startup-url-cache-sync",
+                            "启动时 URL 签名缓存重建已恢复正常");
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Error(ex, "启动时重建 URL 签名缓存失败，继续发送登录通知");
+                        _healthReporter.ReportIncident(
+                            "Cache",
+                            IncidentSeverity.Error,
+                            "启动时重建 URL 签名缓存失败",
+                            $"{ex.GetType().Name}: {ex.Message}",
+                            "startup-url-cache-sync");
+                    }
                 }
-                catch (Exception ex)
+                else
                 {
-                    _logger.Error(ex, "启动时重建 URL 签名缓存失败，继续发送登录通知");
-                    _healthReporter.ReportIncident(
-                        "Cache",
-                        IncidentSeverity.Error,
-                        "启动时重建 URL 签名缓存失败",
-                        $"{ex.GetType().Name}: {ex.Message}",
-                        "startup-url-cache-sync");
+                    _logger.Info("已禁用 24h Discord URL 刷新任务（EnableUrlRefreshJob=false），跳过启动时 URL 签名缓存同步");
                 }
 
                 await _notifier.SendLoginNotificationAsync(

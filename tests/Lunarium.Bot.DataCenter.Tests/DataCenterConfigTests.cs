@@ -95,6 +95,7 @@ public sealed class DataCenterConfigTests
         Assert.Equal(DataCenterConfig.DefaultBotTokenEnvVar, config.DeployerConfig.BotTokenEnvVar);
         Assert.Equal(52001, config.Database.Port);
         Assert.Equal("Require", config.Database.SslMode);
+        Assert.True(config.EnableUrlRefreshJob);
 
         // 模板里的 0 占位符必须被严格校验拦下
         var templateErrors = ConfigLoader<DataCenterConfig>.Validate(config);
@@ -102,7 +103,15 @@ public sealed class DataCenterConfigTests
         Assert.Contains(templateErrors, e => e.Contains("GuildConfigs", StringComparison.Ordinal));
 
         var valid = CreateValidConfig();
+        Assert.True(valid.EnableUrlRefreshJob);
         Assert.Empty(ConfigLoader<DataCenterConfig>.Validate(valid));
+
+        var disabledJson = JsonSerializer.Serialize(valid, JsonConfigOptions.Write)
+            .Replace("\"EnableUrlRefreshJob\": true", "\"EnableUrlRefreshJob\": false", StringComparison.Ordinal);
+        var disabled = JsonSerializer.Deserialize<DataCenterConfig>(disabledJson, JsonConfigOptions.Read);
+        Assert.NotNull(disabled);
+        Assert.False(disabled!.EnableUrlRefreshJob);
+        Assert.Empty(ConfigLoader<DataCenterConfig>.Validate(disabled));
     }
 
     [Fact]
