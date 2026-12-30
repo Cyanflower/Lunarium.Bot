@@ -7,7 +7,7 @@ using Lunarium.Scheduler.Interfaces;
 
 namespace Lunarium.Bot.Moderation.Jobs;
 
-/// <summary>周期清理超期论坛消息缓存与 AI 放行冷却记录，并在有变更时触发落盘。</summary>
+/// <summary>周期清理超期论坛消息缓存与 AI 放行冷却记录，巡检关闭超时待审单据，并在有变更时触发落盘。</summary>
 public sealed class CacheMaintenanceJob : IAsyncJob
 {
     internal const string JobName = "消息缓存维护";
@@ -40,13 +40,13 @@ public sealed class CacheMaintenanceJob : IAsyncJob
             _scheduler,
             async ctx =>
             {
-                var (prunedMessages, removedCooldowns) = await _workflow.RunCacheMaintenanceOnceAsync();
-                ctx.SetSummary($"清理消息 {prunedMessages} 条 · 过期冷却 {removedCooldowns} 条");
-                if (prunedMessages > 0 || removedCooldowns > 0)
+                var (prunedMessages, removedCooldowns, expiredCases) = await _workflow.RunCacheMaintenanceOnceAsync();
+                ctx.SetSummary($"清理消息 {prunedMessages} 条 · 过期冷却 {removedCooldowns} 条 · 超时关单 {expiredCases} 单");
+                if (prunedMessages > 0 || removedCooldowns > 0 || expiredCases > 0)
                 {
                     _logger.Info(
-                        "论坛消息缓存维护完成: PrunedMessages={PrunedMessages}, RemovedCooldowns={RemovedCooldowns}",
-                        prunedMessages, removedCooldowns);
+                        "论坛消息缓存维护完成: PrunedMessages={PrunedMessages}, RemovedCooldowns={RemovedCooldowns}, ExpiredCases={ExpiredCases}",
+                        prunedMessages, removedCooldowns, expiredCases);
                 }
             },
             new HealthJobOptions

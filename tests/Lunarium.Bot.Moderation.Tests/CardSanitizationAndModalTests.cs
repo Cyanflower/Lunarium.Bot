@@ -473,6 +473,105 @@ public sealed class CardSanitizationAndModalTests
         }));
         Assert.Contains("系统自动提醒（第 1 档）", autoExecutedText, StringComparison.Ordinal);
         Assert.Contains("/风控 撤销 V-00007", autoExecutedText, StringComparison.Ordinal);
+
+        modCase.Triage = new TriageSnapshot
+        {
+            Decision = TriageDecision.Escalate,
+            Confidence = TriageConfidence.Medium,
+            Summary = "**【非OP单帖超频】**\n- 3:0 一致提醒",
+            CompletedAt = now,
+            Council = new CouncilTranscript
+            {
+                Debated = false,
+                FinalEscalateCount = 3,
+                FinalDismissCount = 0,
+                Members =
+                [
+                    new CouncilMemberOpinion { Role = "KANT-1", Vote = TriageDecision.Escalate, Confidence = TriageConfidence.Medium, OneLiner = "K" },
+                    new CouncilMemberOpinion { Role = "MILL-2", Vote = TriageDecision.Escalate, Confidence = TriageConfidence.Medium, OneLiner = "M" },
+                    new CouncilMemberOpinion { Role = "ARISTOTLE-3", Vote = TriageDecision.Escalate, Confidence = TriageConfidence.Medium, OneLiner = "A" },
+                ],
+            },
+        };
+        var magiAutoReviewText = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(modCase, new UserViolationStatus
+        {
+            ActiveStreakCount = 1,
+            RecommendedTier = 2,
+            ActiveRecords = [],
+            RecentRecords = [],
+        }));
+        Assert.Contains("MAGI 3:0 · Medium", magiAutoReviewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("AI High 置信度", magiAutoReviewText, StringComparison.Ordinal);
+
+        var magiAutoStatusText = CollectAllTextDisplays(ModerationCardBuilder.BuildAuditStatusCard(modCase));
+        Assert.Contains("MAGI 3:0 · Medium", magiAutoStatusText, StringComparison.Ordinal);
+        Assert.DoesNotContain("AI High 置信度", magiAutoStatusText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ReviewCard_PendingTimeoutHint_AndExpiredStatus_RenderExpectedCopyAndReadOnlyButtons()
+    {
+        var start = new DateTimeOffset(2026, 12, 30, 1, 0, 0, TimeSpan.Zero);
+        var modCase = new ModerationCase
+        {
+            CaseId = 42,
+            GuildId = 10001UL,
+            TargetUserId = 20002UL,
+            TargetDisplayName = "测试用户",
+            Source = ModerationCaseSource.AutoDetected,
+            Status = ModerationCaseStatus.PendingReview,
+            CreatedAt = start,
+            LastUpdatedAt = start,
+            PendingReviewSince = start,
+            TriggeredRules = [ModerationRuleKind.OpOldThreadCooldown],
+            TriggerSummary = "老帖冷却触发",
+            InvolvedThreadIds = [30001UL],
+            Triage = new TriageSnapshot
+            {
+                Decision = TriageDecision.Escalate,
+                Confidence = TriageConfidence.Medium,
+                Summary = "待审测试",
+                CompletedAt = start,
+                Council = new CouncilTranscript
+                {
+                    Debated = false,
+                    FinalEscalateCount = 2,
+                    FinalDismissCount = 1,
+                    Members =
+                    [
+                        new CouncilMemberOpinion { Role = "KANT-1", Vote = TriageDecision.Escalate, Confidence = TriageConfidence.Medium, OneLiner = "K" },
+                        new CouncilMemberOpinion { Role = "MILL-2", Vote = TriageDecision.Dismiss, Confidence = TriageConfidence.Medium, OneLiner = "M" },
+                        new CouncilMemberOpinion { Role = "ARISTOTLE-3", Vote = TriageDecision.Escalate, Confidence = TriageConfidence.Medium, OneLiner = "A" },
+                    ],
+                },
+            },
+        };
+
+        var expectedDeadline = start.AddMinutes(240).ToUnixTimeSeconds();
+        var pendingWithTimeout = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(modCase, null, reviewTimeoutMinutes: 240));
+        Assert.Contains($"将于 <t:{expectedDeadline}:R> 超时关闭", pendingWithTimeout, StringComparison.Ordinal);
+
+        var pendingNoTimeout = CollectAllTextDisplays(ModerationCardBuilder.BuildReviewCard(modCase, null, reviewTimeoutMinutes: 0));
+        Assert.DoesNotContain("超时关闭", pendingNoTimeout, StringComparison.Ordinal);
+
+        modCase.Status = ModerationCaseStatus.Expired;
+        var expiredReview = ModerationCardBuilder.BuildReviewCard(modCase, null, reviewTimeoutMinutes: 240);
+        var expiredReviewText = CollectAllTextDisplays(expiredReview);
+        Assert.Contains("⌛ 已超时自动关闭", expiredReviewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("超时关闭 |", expiredReviewText, StringComparison.Ordinal);
+        Assert.DoesNotContain($"将于 <t:{expectedDeadline}:R>", expiredReviewText, StringComparison.Ordinal);
+
+        var buttonIds = CollectButtons(expiredReview).Select(b => b.CustomId).ToList();
+        Assert.Equal(2, buttonIds.Count);
+        Assert.Contains(buttonIds, id => id.StartsWith("mod:evidence:", StringComparison.Ordinal));
+        Assert.Contains(buttonIds, id => id.StartsWith("mod:council:", StringComparison.Ordinal));
+        Assert.DoesNotContain(buttonIds, id => id.StartsWith("mod:approve:", StringComparison.Ordinal));
+        Assert.DoesNotContain(buttonIds, id => id.StartsWith("mod:custom:", StringComparison.Ordinal));
+        Assert.DoesNotContain(buttonIds, id => id.StartsWith("mod:dismiss:", StringComparison.Ordinal));
+        Assert.DoesNotContain(buttonIds, id => id.StartsWith("mod:reopen:", StringComparison.Ordinal));
+
+        var expiredStatusText = CollectAllTextDisplays(ModerationCardBuilder.BuildAuditStatusCard(modCase));
+        Assert.Contains("⌛ 已超时自动关闭", expiredStatusText, StringComparison.Ordinal);
     }
 
     private static int CountLinesContaining(string text, string value) =>

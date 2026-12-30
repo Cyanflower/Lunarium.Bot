@@ -386,6 +386,151 @@ public sealed class MagiCouncilAndScriptPenaltyTests
     }
 
     [Fact]
+    public async Task Workflow_AutoNotify_MagiUnanimousMediumAndNonScriptAntiEvasion_ExecutesWhileLowAndSplitBlock()
+    {
+        var env = await CreateTestEnvAsync(autoNotify: true);
+        try
+        {
+            var trigger = SeedConversationAndTrigger(env.Cache, env.Now);
+            var scenario = "split-medium";
+            var aiClient = new StubAiClient((req, _) =>
+            {
+                var stage = DetectStage(req.Input);
+                if (scenario == "split-medium")
+                {
+                    return Task.FromResult(stage switch
+                    {
+                        "KANT-1 R1" => MakeCompletion("""{"vote":"Escalate","confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"one_liner":"K","statement":"超限","challenge":"","evidence_requests":[]}""", 80, 0),
+                        "MILL-2 R1" => MakeCompletion("""{"vote":"Dismiss","confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"one_liner":"M","statement":"无碍","challenge":"","evidence_requests":[]}""", 80, 70),
+                        "ARISTOTLE-3 R1" => MakeCompletion("""{"vote":"Escalate","confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"one_liner":"A","statement":"提醒","challenge":"","evidence_requests":[]}""", 80, 70),
+                        "KANT-1 R2" => MakeCompletion("""{"revised_vote":"Escalate","revised_confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"changed_mind":false,"rebuttal":"坚持","revised_one_liner":"K"}""", 100, 80),
+                        "MILL-2 R2" => MakeCompletion("""{"revised_vote":"Dismiss","revised_confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"changed_mind":false,"rebuttal":"坚持放行","revised_one_liner":"M"}""", 100, 80),
+                        "ARISTOTLE-3 R2" => MakeCompletion("""{"revised_vote":"Escalate","revised_confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"changed_mind":false,"rebuttal":"坚持提醒","revised_one_liner":"A"}""", 100, 80),
+                        _ => MakeCompletion("""{"decision":"Escalate","confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"anti_evasion_note":null,"summary":"**【老帖超频】**\n- 2:1 Medium 转人工","minority_response":"回应 MILL-2"}""", 120, 90),
+                    });
+                }
+
+                if (scenario == "unanimous-low")
+                {
+                    return Task.FromResult(stage switch
+                    {
+                        "KANT-1 R2" => MakeCompletion("""{"revised_vote":"Escalate","revised_confidence":"Low","anti_evasion_suspected":false,"script_suspected":false,"changed_mind":false,"rebuttal":"证据仍偏弱","revised_one_liner":"K"}""", 100, 80),
+                        "MILL-2 R2" => MakeCompletion("""{"revised_vote":"Escalate","revised_confidence":"Low","anti_evasion_suspected":false,"script_suspected":false,"changed_mind":false,"rebuttal":"证据仍偏弱","revised_one_liner":"M"}""", 100, 80),
+                        "ARISTOTLE-3 R2" => MakeCompletion("""{"revised_vote":"Escalate","revised_confidence":"Low","anti_evasion_suspected":false,"script_suspected":false,"changed_mind":false,"rebuttal":"建议人工","revised_one_liner":"A"}""", 100, 80),
+                        "SOLOMON-0 Final" => MakeCompletion("""{"decision":"Escalate","confidence":"Low","anti_evasion_suspected":false,"script_suspected":false,"anti_evasion_note":null,"summary":"**【老帖超频】**\n- 3:0 Low 转人工","minority_response":"全票低置信"}""", 120, 90),
+                        _ => MakeCompletion("""{"vote":"Escalate","confidence":"Low","anti_evasion_suspected":false,"script_suspected":false,"one_liner":"低置信","statement":"需复核","challenge":"","evidence_requests":[]}""", 80, 70),
+                    });
+                }
+
+                if (scenario == "unanimous-medium")
+                {
+                    return Task.FromResult(stage switch
+                    {
+                        "SOLOMON-0 Final" => MakeCompletion("""{"decision":"Escalate","confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"anti_evasion_note":null,"summary":"**【新帖超频】**\n- 3:0 Medium 自动提醒","minority_response":"全票一致"}""", 120, 90),
+                        _ => MakeCompletion("""{"vote":"Escalate","confidence":"Medium","anti_evasion_suspected":false,"script_suspected":false,"one_liner":"一致","statement":"超限","challenge":"","evidence_requests":[]}""", 80, 70),
+                    });
+                }
+
+                if (scenario == "unanimous-medium-anti-evasion")
+                {
+                    return Task.FromResult(stage switch
+                    {
+                        "SOLOMON-0 Final" => MakeCompletion("""{"decision":"Escalate","confidence":"Medium","anti_evasion_suspected":true,"script_suspected":false,"anti_evasion_note":"双向互顶","summary":"**【非OP单帖超频 · 双向互顶】**\n- 非机械秒删，建议第2档温和提醒","minority_response":"全票一致"}""", 120, 90),
+                        _ => MakeCompletion("""{"vote":"Escalate","confidence":"Medium","anti_evasion_suspected":true,"script_suspected":false,"one_liner":"双向互顶","statement":"非脚本提醒","challenge":"","evidence_requests":[]}""", 80, 70),
+                    });
+                }
+
+                // unanimous-medium-script
+                return Task.FromResult(stage switch
+                {
+                    "SOLOMON-0 Final" => MakeCompletion("""{"decision":"Escalate","confidence":"Medium","anti_evasion_suspected":true,"script_suspected":true,"anti_evasion_note":"固定 0.4s 极速秒删","summary":"**【疑似定时脚本】**\n- 强制人工复核","minority_response":"全票脚本"}""", 120, 90),
+                    _ => MakeCompletion("""{"vote":"Escalate","confidence":"Medium","anti_evasion_suspected":true,"script_suspected":true,"one_liner":"脚本铁证","statement":"极速秒删","challenge":"","evidence_requests":[]}""", 80, 70),
+                });
+            });
+
+            var workflow = env.CreateWorkflow(aiClient);
+
+            // 1) 2:1 + Medium → 拦截转人工
+            Assert.True(await workflow.ProcessTriggerForTestAsync(trigger, CancellationToken.None));
+            var splitCase = env.CaseStore.FindPendingCase(GuildId, SuspectId)!;
+            Assert.NotNull(splitCase);
+            Assert.Empty(env.Gateway.DmPayloads);
+            await workflow.DismissByStaffAsync(splitCase.CaseId, StaffActorId, CancellationToken.None);
+
+            // 2) 3:0 + Low → 拦截转人工
+            scenario = "unanimous-low";
+            var trigger2 = trigger with
+            {
+                DetectedAt = env.Now.AddMinutes(30),
+                TriggerMessageId = 1003UL,
+                EvidenceMessageIds = [1003UL],
+            };
+            Assert.True(await workflow.ProcessTriggerForTestAsync(trigger2, CancellationToken.None));
+            var lowCase = env.CaseStore.FindPendingCase(GuildId, SuspectId)!;
+            Assert.NotNull(lowCase);
+            Assert.Empty(env.Gateway.DmPayloads);
+            await workflow.DismissByStaffAsync(lowCase.CaseId, StaffActorId, CancellationToken.None);
+
+            // 3) 3:0 + Medium + 非脚本非反规避（对齐 Case 16）→ 自动执行第 1 档
+            scenario = "unanimous-medium";
+            var trigger3 = trigger with
+            {
+                DetectedAt = env.Now.AddMinutes(60),
+                TriggerMessageId = 1004UL,
+                EvidenceMessageIds = [1004UL],
+            };
+            Assert.True(await workflow.ProcessTriggerForTestAsync(trigger3, CancellationToken.None));
+            Assert.Null(env.CaseStore.FindPendingCase(GuildId, SuspectId));
+            Assert.Single(env.Gateway.DmPayloads);
+            var mediumCase = env.CaseStore.GetCase(3)!;
+            Assert.Equal(ModerationCaseStatus.Executed, mediumCase.Status);
+            Assert.True(mediumCase.Execution!.AutoExecuted);
+            Assert.Equal(1, mediumCase.Execution.AppliedTier);
+            var mediumAuditCard = env.Gateway.SentCards.Last(c => c.ChannelId == AuditLogChannelId).Component;
+            Assert.Contains("MAGI 3:0 · Medium", CollectAllTextDisplays(mediumAuditCard), StringComparison.Ordinal);
+
+            // 4) 3:0 + Medium + 非脚本双向互顶（对齐 Case 19）→ 自动执行第 2 档并保留反规避提示
+            scenario = "unanimous-medium-anti-evasion";
+            var trigger4 = trigger with
+            {
+                DetectedAt = env.Now.AddMinutes(90),
+                TriggerMessageId = 1005UL,
+                EvidenceMessageIds = [1005UL],
+            };
+            Assert.True(await workflow.ProcessTriggerForTestAsync(trigger4, CancellationToken.None));
+            Assert.Null(env.CaseStore.FindPendingCase(GuildId, SuspectId));
+            Assert.Equal(2, env.Gateway.DmPayloads.Count);
+            var antiCase = env.CaseStore.GetCase(4)!;
+            Assert.Equal(ModerationCaseStatus.Executed, antiCase.Status);
+            Assert.True(antiCase.Execution!.AutoExecuted);
+            Assert.Equal(2, antiCase.Execution.AppliedTier);
+            var antiAuditText = CollectAllTextDisplays(env.Gateway.SentCards.Last(c => c.ChannelId == AuditLogChannelId).Component);
+            Assert.Contains("MAGI 3:0 · Medium", antiAuditText, StringComparison.Ordinal);
+            var antiReviewText = CollectAllTextDisplays(env.Gateway.SentCards.Last(c => c.ChannelId == ReviewChannelId).Component);
+            Assert.Contains("MAGI 3:0 · Medium", antiReviewText, StringComparison.Ordinal);
+            Assert.Contains("疑似反规避", antiReviewText, StringComparison.Ordinal);
+
+            // 5) 3:0 + Medium + ScriptSuspected=true → 强制拦截转人工
+            scenario = "unanimous-medium-script";
+            var trigger5 = trigger with
+            {
+                DetectedAt = env.Now.AddMinutes(120),
+                TriggerMessageId = 1006UL,
+                EvidenceMessageIds = [1006UL],
+            };
+            Assert.True(await workflow.ProcessTriggerForTestAsync(trigger5, CancellationToken.None));
+            var scriptCase = env.CaseStore.FindPendingCase(GuildId, SuspectId)!;
+            Assert.NotNull(scriptCase);
+            Assert.True(scriptCase.IsScriptCase());
+            Assert.Equal(2, env.Gateway.DmPayloads.Count);
+        }
+        finally
+        {
+            await env.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task Workflow_AiDismiss_SendsShortNoticeToReviewChannel_SkipsWhenSameChannel_AndUpdatesOnReopen()
     {
         var env = await CreateTestEnvAsync();

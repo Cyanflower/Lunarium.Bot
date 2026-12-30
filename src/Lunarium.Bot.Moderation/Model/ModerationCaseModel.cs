@@ -25,6 +25,9 @@ public enum ModerationCaseStatus
 
     /// <summary>已通过 /风控 撤销 回滚（终态）。</summary>
     Revoked,
+
+    /// <summary>待人工审批超时未处理，系统自动关闭（终态，不计入违规账本）。</summary>
+    Expired,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<ModerationCaseSource>))]
@@ -352,6 +355,8 @@ public sealed class ModerationCase
     public DateTimeOffset LastUpdatedAt { get; set; }
     /// <summary>首次进入已执行 / 部分失败 / 误报忽略的时间（用于锚定 10 分钟同事件合并窗口，防止合并刷新无限续期）。</summary>
     public DateTimeOffset? ClosedAt { get; set; }
+    /// <summary>进入 PendingReview 待审态的时间（建单或人工捞回时设定，合并新证据不刷新，用于固定超时倒计时）。</summary>
+    public DateTimeOffset? PendingReviewSince { get; set; }
 
     public List<ModerationRuleKind> TriggeredRules { get; set; } = [];
     public string TriggerSummary { get; set; } = string.Empty;
@@ -384,6 +389,9 @@ public sealed class ModerationCase
         ? Triage.ScriptSuspected
         : TriggeredRules.Contains(ModerationRuleKind.ScriptPatternSuspected);
 
+    /// <summary>获取待审超时计时起点（兼容旧落盘数据：缺失时回落到 <see cref="CreatedAt"/>）。</summary>
+    public DateTimeOffset GetPendingReviewStartTime() => PendingReviewSince ?? CreatedAt;
+
     public static string FormatId(int caseId) => $"Mod-{caseId:D5}";
 
     public override string ToString() => FormatId(CaseId);
@@ -400,6 +408,7 @@ public sealed class ModerationCase
         CreatedAt = CreatedAt,
         LastUpdatedAt = LastUpdatedAt,
         ClosedAt = ClosedAt,
+        PendingReviewSince = PendingReviewSince,
         TriggeredRules = [.. TriggeredRules],
         TriggerSummary = TriggerSummary,
         TriggerSummaries = TriggerSummaries.Select(s => s.Clone()).ToList(),

@@ -120,6 +120,15 @@ public sealed class ConfigEditorTests
         Assert.Contains(crossErrors, e => e.Contains("OldThreadImmediateCooldownMinutes"));
         Assert.Contains(crossErrors, e => e.Contains("OldMultiRhythmAWindowMinutes"));
         Assert.Contains(crossErrors, e => e.Contains("OldMultiRhythmAMaxBumps"));
+
+        Assert.Empty(ConfigValidation.Validate(new GuildConfig { ReviewChannelId = 40001UL, ReviewTimeoutMinutes = 0 }));
+        Assert.Empty(ConfigValidation.Validate(new GuildConfig { ReviewChannelId = 40001UL, ReviewTimeoutMinutes = ModerationThresholdLimits.ReviewTimeoutMinutesMax }));
+        Assert.Contains(
+            ConfigValidation.Validate(new GuildConfig { ReviewChannelId = 40001UL, ReviewTimeoutMinutes = -1 }),
+            e => e.Contains("ReviewTimeoutMinutes"));
+        Assert.Contains(
+            ConfigValidation.Validate(new GuildConfig { ReviewChannelId = 40001UL, ReviewTimeoutMinutes = ModerationThresholdLimits.ReviewTimeoutMinutesMax + 1 }),
+            e => e.Contains("ReviewTimeoutMinutes"));
     }
 
     [Fact]
@@ -199,10 +208,15 @@ public sealed class ConfigEditorTests
         var updatedText = CollectAllTextDisplays(updatedRendered);
         Assert.Contains("TestGuild", updatedText);
         Assert.Contains("仅观察", updatedText);
+        Assert.Contains("已开启（需 Active + AI High + 非脚本）", updatedText);
         Assert.Contains("<@&61001>", updatedText);
         Assert.Contains("<#21001>", updatedText);
         Assert.Contains("<#41001>", updatedText);
         Assert.Contains("**8** 字", updatedText);
+
+        session.ToggleTriageMode();
+        Assert.Contains("已开启（需 Active + 3:0全票 + AI High/Medium + 非脚本）", CollectAllTextDisplays(session.Render()));
+        session.ToggleTriageMode();
 
         // 3. 恢复默认只重置阈值（保留已切换的运行模式、自动提醒、AI 模式与频道）
         session.ResetThresholdsToDefault();
@@ -351,8 +365,8 @@ public sealed class ConfigEditorTests
             Assert.Equal("编辑管理与输出频道", channelsModal.Title);
             Assert.Equal(5, channelsModal.Component.Components.Count);
 
-            var baseModal = ConfigEditorModule.BuildBaseThresholdsModal(id, cfg.Thresholds);
-            Assert.Equal(4, baseModal.Component.Components.Count);
+            var baseModal = ConfigEditorModule.BuildBaseThresholdsModal(id, cfg);
+            Assert.Equal(5, baseModal.Component.Components.Count);
 
             var nonOpModal = ConfigEditorModule.BuildNonOpThresholdsModal(id, cfg.Thresholds);
             Assert.Equal(4, nonOpModal.Component.Components.Count);
@@ -451,11 +465,41 @@ public sealed class ConfigEditorTests
                 (ConfigEditorModule.FieldMinSubstantiveChars, "10", null),
                 (ConfigEditorModule.FieldBurstMergeMinutes, "5", null),
                 (ConfigEditorModule.FieldOpReplyExempt, "0", null),
-                (ConfigEditorModule.FieldCleanResetDays, "999", null)),
+                (ConfigEditorModule.FieldCleanResetDays, "999", null),
+                (ConfigEditorModule.FieldReviewTimeoutMinutes, "240", null)),
             session,
             out var baseError));
         Assert.Contains("清零天数", baseError);
         Assert.Equal(5, session.Snapshot.Thresholds.MinSubstantiveChars);
+
+        Assert.False(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditBase,
+            MakeModalData(
+                (ConfigEditorModule.FieldMinSubstantiveChars, "10", null),
+                (ConfigEditorModule.FieldBurstMergeMinutes, "5", null),
+                (ConfigEditorModule.FieldOpReplyExempt, "0", null),
+                (ConfigEditorModule.FieldCleanResetDays, "14", null),
+                (ConfigEditorModule.FieldReviewTimeoutMinutes, "-1", null)),
+            session,
+            out var timeoutLowErr));
+        Assert.Contains("超时自动关闭", timeoutLowErr);
+        Assert.Equal(5, session.Snapshot.Thresholds.MinSubstantiveChars);
+        Assert.Equal(ModerationThresholdLimits.DefaultReviewTimeoutMinutes, session.Snapshot.ReviewTimeoutMinutes);
+
+        Assert.False(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditBase,
+            MakeModalData(
+                (ConfigEditorModule.FieldMinSubstantiveChars, "10", null),
+                (ConfigEditorModule.FieldBurstMergeMinutes, "5", null),
+                (ConfigEditorModule.FieldOpReplyExempt, "0", null),
+                (ConfigEditorModule.FieldCleanResetDays, "14", null),
+                (ConfigEditorModule.FieldReviewTimeoutMinutes, "10081", null)),
+            session,
+            out var timeoutHighErr));
+        Assert.Contains("超时自动关闭", timeoutHighErr);
+        Assert.Equal(ModerationThresholdLimits.DefaultReviewTimeoutMinutes, session.Snapshot.ReviewTimeoutMinutes);
+
+        Assert.Contains("4 小时（240 分钟，不自动续期）", CollectAllTextDisplays(session.Render()));
 
         Assert.True(ConfigEditorModule.TryApplyModalSubmission(
             ModerationConfigEditorSession.ActionEditBase,
@@ -463,13 +507,29 @@ public sealed class ConfigEditorTests
                 (ConfigEditorModule.FieldMinSubstantiveChars, " 8 ", null),
                 (ConfigEditorModule.FieldBurstMergeMinutes, "4", null),
                 (ConfigEditorModule.FieldOpReplyExempt, "0", null),
-                (ConfigEditorModule.FieldCleanResetDays, "14", null)),
+                (ConfigEditorModule.FieldCleanResetDays, "14", null),
+                (ConfigEditorModule.FieldReviewTimeoutMinutes, "180", null)),
             session,
             out _));
         Assert.Equal(8, session.Snapshot.Thresholds.MinSubstantiveChars);
         Assert.Equal(4, session.Snapshot.Thresholds.BurstMergeMinutes);
         Assert.Equal(0, session.Snapshot.Thresholds.OpOtherReplyExemptMinutes);
         Assert.Equal(14, session.Snapshot.Thresholds.CleanResetDays);
+        Assert.Equal(180, session.Snapshot.ReviewTimeoutMinutes);
+        Assert.Contains("3 小时（180 分钟，不自动续期）", CollectAllTextDisplays(session.Render()));
+
+        Assert.True(ConfigEditorModule.TryApplyModalSubmission(
+            ModerationConfigEditorSession.ActionEditBase,
+            MakeModalData(
+                (ConfigEditorModule.FieldMinSubstantiveChars, "8", null),
+                (ConfigEditorModule.FieldBurstMergeMinutes, "4", null),
+                (ConfigEditorModule.FieldOpReplyExempt, "0", null),
+                (ConfigEditorModule.FieldCleanResetDays, "14", null),
+                (ConfigEditorModule.FieldReviewTimeoutMinutes, "0", null)),
+            session,
+            out _));
+        Assert.Equal(0, session.Snapshot.ReviewTimeoutMinutes);
+        Assert.Contains("已关闭（0）", CollectAllTextDisplays(session.Render()));
 
         // 5. 非 OP 规则阈值（含跨字段校验拒绝）
         Assert.False(ConfigEditorModule.TryApplyModalSubmission(

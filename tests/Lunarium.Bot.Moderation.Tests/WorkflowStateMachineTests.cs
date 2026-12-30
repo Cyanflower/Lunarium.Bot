@@ -244,23 +244,26 @@ public sealed class WorkflowStateMachineTests
     }
 
     [Fact]
-    public async Task AutoNotify_AutomatesReminderTiers1To3_StopsAtTier4_AndBlocksScriptOrAntiEvasion()
+    public async Task AutoNotify_AutomatesReminderTiers1To3_StopsAtTier4_BlocksScriptAndSingleMedium_AllowsNonScriptAntiEvasion()
     {
         var dir = CreateTempDir();
         try
         {
             var aiCalls = 0;
+            var nextConfidence = TriageConfidence.High;
             var nextAntiEvasion = false;
+            var nextScriptSuspected = false;
             await using var h = CreateWorkflowHarness(dir, (_, _) =>
             {
                 aiCalls++;
                 return Task.FromResult(new TriageVerdict
                 {
                     Decision = TriageDecision.Escalate,
-                    Confidence = TriageConfidence.High,
+                    Confidence = nextConfidence,
                     Summary = "**【老帖单帖超频】**\n- 超过单帖保护阈值",
                     AntiEvasionSuspected = nextAntiEvasion,
-                    AntiEvasionNote = nextAntiEvasion ? "疑似反规避" : null,
+                    ScriptSuspected = nextScriptSuspected,
+                    AntiEvasionNote = nextScriptSuspected ? "疑似定时脚本" : (nextAntiEvasion ? "疑似反规避" : null),
                 });
             });
             Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].AutoNotify = true));
@@ -307,13 +310,39 @@ public sealed class WorkflowStateMachineTests
                 CancellationToken.None));
             Assert.NotNull(h.CaseStore.FindPendingCase(GuildId, 79));
 
-            // AI 标记 AntiEvasionSuspected=true 时，即使第 1 次也强制转人工
-            nextAntiEvasion = true;
+            // 单审模式 Medium 置信度（非脚本）仍强制转人工
+            nextConfidence = TriageConfidence.Medium;
+            nextAntiEvasion = false;
+            nextScriptSuspected = false;
             SeedCachedMessage(h.Cache, 5021, 6021, 80, 80, "up", t0);
             Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
                 MakeTrigger(80, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [5021], [6021], t0),
                 CancellationToken.None));
             Assert.NotNull(h.CaseStore.FindPendingCase(GuildId, 80));
+
+            // 单审模式 ScriptSuspected=true（即使 High）仍强制转人工
+            nextConfidence = TriageConfidence.High;
+            nextAntiEvasion = true;
+            nextScriptSuspected = true;
+            SeedCachedMessage(h.Cache, 5031, 6031, 81, 81, "up", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(81, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [5031], [6031], t0),
+                CancellationToken.None));
+            Assert.NotNull(h.CaseStore.FindPendingCase(GuildId, 81));
+
+            // 非脚本 AntiEvasionSuspected=true（ScriptSuspected=false, High）允许自动提醒第 1 档
+            nextConfidence = TriageConfidence.High;
+            nextAntiEvasion = true;
+            nextScriptSuspected = false;
+            SeedCachedMessage(h.Cache, 5041, 6041, 82, 82, "up", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(82, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [5041], [6041], t0),
+                CancellationToken.None));
+            Assert.Null(h.CaseStore.FindPendingCase(GuildId, 82));
+            var antiCase = h.CaseStore.GetCase(8)!;
+            Assert.Equal(ModerationCaseStatus.Executed, antiCase.Status);
+            Assert.True(antiCase.Execution!.AutoExecuted);
+            Assert.Equal(1, antiCase.Execution.AppliedTier);
 
             // 自动提醒产生的账本记录可被 /风控 撤销并联动标为 Revoked
             var revoked = await h.Workflow.RevokeRecordAsync(
@@ -325,6 +354,154 @@ public sealed class WorkflowStateMachineTests
                 CancellationToken.None);
             Assert.True(revoked.Success);
             Assert.Equal(ModerationCaseStatus.Revoked, h.CaseStore.GetCase(1)!.Status);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task PendingReviewExpiration_ClosesAfterFixedTimeout_DoesNotRenewOnMerge_ResetsOnReopen_SkipsPartialFailed_AndRespectsZeroDisable()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var nextDecision = TriageDecision.Escalate;
+            await using var h = CreateWorkflowHarness(dir, (_, _) => Task.FromResult(new TriageVerdict
+            {
+                Decision = nextDecision,
+                Confidence = TriageConfidence.High,
+                Summary = "**【待审超时测试】**\n- 超过保护阈值",
+            }));
+
+            var t0 = DateTimeOffset.UtcNow;
+
+            // 场景 1：常规待审 + 2 小时后合并证据不续期
+            SeedCachedMessage(h.Cache, 9101, 9201, 101, 101, "up", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(101, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [9101], [9201], t0),
+                CancellationToken.None));
+
+            var case1 = h.CaseStore.FindPendingCase(GuildId, 101)!;
+            Assert.NotNull(case1);
+            Assert.NotNull(case1.PendingReviewSince);
+            var start1 = case1.GetPendingReviewStartTime();
+
+            // 合并新证据：不得刷新 PendingReviewSince
+            SeedCachedMessage(h.Cache, 9102, 9202, 101, 101, "up2", start1.AddHours(2));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(101, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [9102], [9202], start1.AddHours(2)),
+                CancellationToken.None));
+            var merged1 = h.CaseStore.GetCase(case1.CaseId)!;
+            Assert.Equal(start1, merged1.PendingReviewSince);
+            Assert.Equal(2, merged1.EvidenceSnapshots.Count);
+
+            // 未满 4h 不关闭
+            var before = await h.Workflow.RunCacheMaintenanceOnceAsync(now: start1.AddMinutes(239));
+            Assert.Equal(0, before.ExpiredCases);
+            Assert.Equal(ModerationCaseStatus.PendingReview, h.CaseStore.GetCase(case1.CaseId)!.Status);
+
+            var editedBefore = h.Gateway.EditedCards.Count;
+
+            // 满 4h01m（距合并仅 2h01m）自动关闭
+            var expiredAt = start1.AddMinutes(241);
+            var after = await h.Workflow.RunCacheMaintenanceOnceAsync(now: expiredAt);
+            Assert.Equal(1, after.ExpiredCases);
+
+            var expired1 = h.CaseStore.GetCase(case1.CaseId)!;
+            Assert.Equal(ModerationCaseStatus.Expired, expired1.Status);
+            Assert.Equal(expiredAt, expired1.ClosedAt);
+            Assert.Contains(expired1.OperationLogs, l => l.Action == "超时自动关闭");
+            Assert.Null(h.CaseStore.FindPendingCase(GuildId, 101));
+            Assert.Empty(h.Ledger.GetUserStatus(GuildId, 101, 7, expiredAt).ActiveRecords);
+            Assert.Contains(h.Gateway.EditedCards.Skip(editedBefore), c => c.ChannelId == ReviewChannelId && c.MessageId == expired1.ReviewMessageId);
+            Assert.Contains(h.Gateway.EditedCards.Skip(editedBefore), c => c.ChannelId == AuditLogChannelId && c.MessageId == expired1.AuditLogMessageId);
+
+            // 超时关闭后不可再批准/忽略
+            Assert.False((await h.Workflow.ApproveRecommendedAsync(case1.CaseId, 9001, CancellationToken.None)).Accepted);
+            Assert.False((await h.Workflow.DismissByStaffAsync(case1.CaseId, 9001, CancellationToken.None)).Accepted);
+
+            // 同用户后续再次触发可正常开新单
+            SeedCachedMessage(h.Cache, 9103, 9203, 101, 101, "up3", expiredAt.AddMinutes(1));
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(101, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [9103], [9203], expiredAt.AddMinutes(1)),
+                CancellationToken.None));
+            var reopenedNewCase = h.CaseStore.FindPendingCase(GuildId, 101)!;
+            Assert.NotNull(reopenedNewCase);
+            Assert.NotEqual(case1.CaseId, reopenedNewCase.CaseId);
+            Assert.True((await h.Workflow.DismissByStaffAsync(reopenedNewCase.CaseId, 9001, CancellationToken.None)).Accepted);
+
+            // 场景 2：脚本单同样按 4h 关闭
+            SeedCachedMessage(h.Cache, 9111, 9211, 102, 102, "up", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(102, isOp: true, ModerationRuleKind.ScriptPatternSuspected, [9111], [9211], t0),
+                CancellationToken.None));
+            var scriptCase = h.CaseStore.FindPendingCase(GuildId, 102)!;
+            Assert.Equal(1, await h.Workflow.ExpirePendingReviewCasesAsync(scriptCase.GetPendingReviewStartTime().AddMinutes(240)));
+            Assert.Equal(ModerationCaseStatus.Expired, h.CaseStore.GetCase(scriptCase.CaseId)!.Status);
+
+            // 场景 3：ObserveOnly 模式下同样关闭超期待审单
+            SeedCachedMessage(h.Cache, 9121, 9221, 103, 103, "up", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(103, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [9121], [9221], t0),
+                CancellationToken.None));
+            var observeCase = h.CaseStore.FindPendingCase(GuildId, 103)!;
+            Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].Mode = ModerationMode.ObserveOnly));
+            Assert.Equal(1, await h.Workflow.ExpirePendingReviewCasesAsync(observeCase.GetPendingReviewStartTime().AddMinutes(240)));
+            Assert.Equal(ModerationCaseStatus.Expired, h.CaseStore.GetCase(observeCase.CaseId)!.Status);
+            Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].Mode = ModerationMode.Active));
+
+            // 场景 4：PartialFailed 绝不超时关闭
+            var partialCase = await h.CaseStore.CreateCaseAsync(id => new ModerationCase
+            {
+                CaseId = id,
+                GuildId = GuildId,
+                TargetUserId = 104,
+                TargetDisplayName = "User104",
+                Source = ModerationCaseSource.AutoDetected,
+                Status = ModerationCaseStatus.PartialFailed,
+                CreatedAt = t0.AddHours(-10),
+                LastUpdatedAt = t0.AddHours(-10),
+                PendingReviewSince = t0.AddHours(-10),
+                TriggeredRules = [ModerationRuleKind.OpOldThreadCooldown],
+            });
+            Assert.Equal(0, await h.Workflow.ExpirePendingReviewCasesAsync(t0.AddHours(10)));
+            Assert.Equal(ModerationCaseStatus.PartialFailed, h.CaseStore.GetCase(partialCase.CaseId)!.Status);
+
+            // 场景 5：AI 放行灰卡人工捞回后重置 PendingReviewSince
+            nextDecision = TriageDecision.Dismiss;
+            SeedCachedMessage(h.Cache, 9131, 9231, 105, 105, "chat", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(105, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [9131], [9231], t0),
+                CancellationToken.None));
+            var aiDismissedCase = h.CaseStore.GetCase(partialCase.CaseId + 1)!;
+            Assert.Equal(ModerationCaseStatus.DismissedByAi, aiDismissedCase.Status);
+            Assert.Null(aiDismissedCase.PendingReviewSince);
+
+            var reopenRes = await h.Workflow.ReopenAiDismissedAsync(aiDismissedCase.CaseId, 9001, CancellationToken.None);
+            Assert.True(reopenRes.Accepted, reopenRes.Error);
+            var reopenedSince = h.CaseStore.GetCase(aiDismissedCase.CaseId)!.PendingReviewSince!.Value;
+            Assert.Equal(0, await h.Workflow.ExpirePendingReviewCasesAsync(reopenedSince.AddMinutes(239)));
+            Assert.Equal(ModerationCaseStatus.PendingReview, h.CaseStore.GetCase(aiDismissedCase.CaseId)!.Status);
+            Assert.Equal(1, await h.Workflow.ExpirePendingReviewCasesAsync(reopenedSince.AddMinutes(241)));
+            Assert.Equal(ModerationCaseStatus.Expired, h.CaseStore.GetCase(aiDismissedCase.CaseId)!.Status);
+
+            // 场景 6：ReviewTimeoutMinutes = 0 时关闭自动关单
+            nextDecision = TriageDecision.Escalate;
+            Assert.Empty(h.ConfigLoader.TryUpdate(c => c.GuildConfigs[GuildId].ReviewTimeoutMinutes = 0));
+            SeedCachedMessage(h.Cache, 9141, 9241, 106, 106, "up", t0);
+            Assert.True(await h.Workflow.ProcessTriggerForTestAsync(
+                MakeTrigger(106, isOp: true, ModerationRuleKind.OpOldThreadCooldown, [9141], [9241], t0),
+                CancellationToken.None));
+            var disabledTimeoutCase = h.CaseStore.FindPendingCase(GuildId, 106)!;
+            Assert.Equal(0, await h.Workflow.ExpirePendingReviewCasesAsync(t0.AddHours(12)));
+            Assert.Equal(ModerationCaseStatus.PendingReview, h.CaseStore.GetCase(disabledTimeoutCase.CaseId)!.Status);
+
+            // 场景 7：Expired 单据在 7 天保留期满后会被正常归档
+            Assert.True(await h.CaseStore.ArchiveTerminalCasesAsync(DateTimeOffset.UtcNow.AddDays(8), TimeSpan.FromDays(7)) >= 4);
+            Assert.DoesNotContain(h.CaseStore.GetActivePendingCases(), c => c.CaseId == case1.CaseId);
+            Assert.Equal(ModerationCaseStatus.Expired, h.CaseStore.GetCase(case1.CaseId)!.Status);
         }
         finally
         {

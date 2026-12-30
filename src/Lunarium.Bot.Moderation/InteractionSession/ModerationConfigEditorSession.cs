@@ -1,6 +1,7 @@
 using Discord;
 using Lunarium.Bot.Framework;
 using Lunarium.Bot.Framework.Interaction;
+using Lunarium.Bot.Moderation.Enforcement;
 using Lunarium.Bot.Moderation.Model;
 
 namespace Lunarium.Bot.Moderation.InteractionSession;
@@ -265,7 +266,8 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
         int minSubstantiveChars,
         int burstMergeMinutes,
         int opOtherReplyExemptMinutes,
-        int cleanResetDays)
+        int cleanResetDays,
+        int? reviewTimeoutMinutes = null)
     {
         lock (_sync)
         {
@@ -273,6 +275,10 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
             _guildConfig.Thresholds.BurstMergeMinutes = burstMergeMinutes;
             _guildConfig.Thresholds.OpOtherReplyExemptMinutes = opOtherReplyExemptMinutes;
             _guildConfig.Thresholds.CleanResetDays = cleanResetDays;
+            if (reviewTimeoutMinutes is { } timeout)
+            {
+                _guildConfig.ReviewTimeoutMinutes = timeout;
+            }
         }
     }
 
@@ -362,7 +368,8 @@ public sealed class ModerationConfigEditorSession : BaseInteractionsSession<Mode
                 - 服务器: {context.GuildName} (`{context.GuildId}`)
                 - 运行模式: {FormatMode(config.Mode)}
                 - AI 预审模式: {FormatTriageMode(config.TriageMode)}
-                - 自动提醒（前 3 次）: {(config.AutoNotify ? "已开启（需 Active + AI High + 非脚本/反规避" + (config.TriageMode == TriageMode.MagiCouncil ? " + 3:0全票" : string.Empty) + "）" : "已关闭")}
+                - 自动提醒（前 3 次）: {(config.AutoNotify ? (config.TriageMode == TriageMode.MagiCouncil ? "已开启（需 Active + 3:0全票 + AI High/Medium + 非脚本）" : "已开启（需 Active + AI High + 非脚本）") : "已关闭")}
+                - 待审超时自动关闭: {(config.ReviewTimeoutMinutes > 0 ? $"{PunishmentTierTable.FormatMinutes(config.ReviewTimeoutMinutes)}（{config.ReviewTimeoutMinutes} 分钟，不自动续期）" : "已关闭（0）")}
                 """);
             if (interactive)
             {

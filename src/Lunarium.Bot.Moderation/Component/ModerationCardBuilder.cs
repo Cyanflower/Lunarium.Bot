@@ -35,7 +35,8 @@ public static class ModerationCardBuilder
     public static MessageComponent BuildReviewCard(
         ModerationCase modCase,
         UserViolationStatus? currentUserStatus,
-        ScriptPenaltyStatus? scriptStatus = null)
+        ScriptPenaltyStatus? scriptStatus = null,
+        int reviewTimeoutMinutes = 0)
     {
         var activeCount = currentUserStatus?.ActiveStreakCount ?? 0;
         var effectiveUserStatus = currentUserStatus ?? new UserViolationStatus
@@ -77,8 +78,11 @@ public static class ModerationCardBuilder
                 container.WithTextDisplay(BuildOperationLogBlock(modCase.OperationLogs));
             }
 
+            var timeoutHint = modCase.Status == ModerationCaseStatus.PendingReview && reviewTimeoutMinutes > 0
+                ? $" | 将于 <t:{modCase.GetPendingReviewStartTime().AddMinutes(reviewTimeoutMinutes).ToUnixTimeSeconds()}:R> 超时关闭"
+                : string.Empty;
             container.WithSeparator();
-            container.WithTextDisplay($"-# 服务器: {modCase.GuildId} | 最后更新: <t:{modCase.LastUpdatedAt.ToUnixTimeSeconds()}:R>");
+            container.WithTextDisplay($"-# 服务器: {modCase.GuildId} | 最后更新: <t:{modCase.LastUpdatedAt.ToUnixTimeSeconds()}:R>{timeoutHint}");
 
             AppendActionButtons(container, modCase, recommendedTier);
         }).Build();
@@ -191,7 +195,7 @@ public static class ModerationCardBuilder
             - 涉事帖子: {FormatThreadMentions(modCase.InvolvedThreadIds, 3)}
             - 来源: {(modCase.Source == ModerationCaseSource.ManualCommand ? "管理手动处罚" : "自动检测 + 审单")}
             {(modCase.Execution is { } exec ? $"- 生效档位: 第 {exec.AppliedTier} 档（账本 {(exec.LedgerRecordId is { } rid ? ViolationRecord.FormatId(rid) : "未记账")}）" : string.Empty)}
-            {(modCase.Execution is { AutoExecuted: true } autoExec ? $"- 执行方式: ⚡ 系统自动提醒第 {autoExec.AppliedTier} 档（前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + AI High 置信度）" : string.Empty)}
+            {(modCase.Execution is { AutoExecuted: true } autoExec ? $"- 执行方式: ⚡ 系统自动提醒第 {autoExec.AppliedTier} 档（{FormatAutoExecuteCriteria(modCase.Triage)}）" : string.Empty)}
             {(lastLog is not null ? $"- 最新操作: {FormatActor(lastLog.ActorId)} · {lastLog.Action}（{Flatten(lastLog.Detail, 120)}）" : string.Empty)}
             """);
             container.WithSeparator();
@@ -612,7 +616,7 @@ public static class ModerationCardBuilder
 
         if (modCase.Execution is { AutoExecuted: true } autoExec)
         {
-            sb.AppendLine($"- 执行方式: ⚡ **系统自动提醒（第 {autoExec.AppliedTier} 档）**（前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + AI High 置信度）");
+            sb.AppendLine($"- 执行方式: ⚡ **系统自动提醒（第 {autoExec.AppliedTier} 档）**（{FormatAutoExecuteCriteria(modCase.Triage)}）");
             if (autoExec.LedgerRecordId is { } autoRecordId)
             {
                 sb.AppendLine($"- 复核提示: 如判定有误，可使用 `/风控 撤销 {ViolationRecord.FormatId(autoRecordId)}` 回滚账本记录");
@@ -870,6 +874,7 @@ public static class ModerationCardBuilder
             case ModerationCaseStatus.Executed:
             case ModerationCaseStatus.DismissedByStaff:
             case ModerationCaseStatus.Revoked:
+            case ModerationCaseStatus.Expired:
                 container.WithActionRow(row =>
                 {
                     row.WithButton(
@@ -899,6 +904,7 @@ public static class ModerationCardBuilder
         ModerationCaseStatus.DismissedByAi => Color.LightGrey,
         ModerationCaseStatus.DismissedByStaff => Color.DarkerGrey,
         ModerationCaseStatus.Revoked => Color.Gold,
+        ModerationCaseStatus.Expired => Color.DarkGrey,
         _ => Color.Default,
     };
 
@@ -911,6 +917,7 @@ public static class ModerationCardBuilder
         ModerationCaseStatus.DismissedByAi => "⚪ 无需人工审批（AI 已留档）",
         ModerationCaseStatus.DismissedByStaff => "⛔ 已判定误报忽略",
         ModerationCaseStatus.Revoked => "↩️ 已撤销回滚",
+        ModerationCaseStatus.Expired => "⌛ 已超时自动关闭",
         _ => status.ToString(),
     };
 
@@ -966,6 +973,11 @@ public static class ModerationCardBuilder
 
         return text;
     }
+
+    private static string FormatAutoExecuteCriteria(TriageSnapshot? triage) =>
+        triage?.Council is { IsUnanimousEscalate: true }
+            ? $"前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + MAGI 3:0 · {triage.Confidence}"
+            : $"前 {PunishmentTierTable.ReminderOnlyMaxTier} 次提醒档 + AI {triage?.Confidence ?? TriageConfidence.High} 置信度";
 
     private static string FormatDeleteInfo(EvidenceSnapshot ev)
     {

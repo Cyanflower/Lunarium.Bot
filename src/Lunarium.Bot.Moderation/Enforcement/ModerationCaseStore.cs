@@ -132,6 +132,19 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         }
     }
 
+    /// <summary>列出当前活跃内存中所有处于 <see cref="ModerationCaseStatus.PendingReview"/> 的待审单。</summary>
+    public IReadOnlyList<ModerationCase> GetActivePendingCases()
+    {
+        lock (_gate)
+        {
+            return _cases.Values
+                .Where(c => c.Status == ModerationCaseStatus.PendingReview)
+                .OrderBy(c => c.CaseId)
+                .Select(c => c.Clone())
+                .ToList();
+        }
+    }
+
     /// <summary>查找指定时间之后可合并同事件后续触发的单据（锚定首次结案/创建时间，防止合并刷新无限续期）。</summary>
     public IReadOnlyList<ModerationCase> FindRecentMergeableCases(ulong guildId, ulong userId, DateTimeOffset since)
     {
@@ -324,7 +337,8 @@ public sealed class ModerationCaseStore : IAsyncDisposable
         status is ModerationCaseStatus.Executed
             or ModerationCaseStatus.DismissedByAi
             or ModerationCaseStatus.DismissedByStaff
-            or ModerationCaseStatus.Revoked;
+            or ModerationCaseStatus.Revoked
+            or ModerationCaseStatus.Expired;
 
     private void LoadFromStore()
     {

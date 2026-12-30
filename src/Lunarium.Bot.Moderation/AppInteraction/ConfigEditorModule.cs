@@ -35,6 +35,7 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
     internal const string FieldBurstMergeMinutes = "burstMerge";
     internal const string FieldOpReplyExempt = "opReplyExempt";
     internal const string FieldCleanResetDays = "cleanReset";
+    internal const string FieldReviewTimeoutMinutes = "reviewTimeout";
 
     internal const string FieldNonOpSinglePerHour = "nonOpPerHour";
     internal const string FieldNonOpSinglePerDay = "nonOpPerDay";
@@ -176,7 +177,7 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     return;
 
                 case ModerationConfigEditorSession.ActionEditBase:
-                    await RespondWithModalAsync(BuildBaseThresholdsModal(customId, session.Snapshot.Thresholds));
+                    await RespondWithModalAsync(BuildBaseThresholdsModal(customId, session.Snapshot));
                     return;
 
                 case ModerationConfigEditorSession.ActionEditNonOp:
@@ -340,14 +341,14 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
 
         var applied = session.BuildConfig();
         track.Info(
-            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}, AppealChannel={AppealChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode, applied.TriageMode, applied.AutoNotify,
+            "风控配置已应用: GuildId={GuildId}, UserId={UserId}, IsNew={IsNew}, SessionId={SessionId}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ReviewTimeoutMinutes={ReviewTimeoutMinutes}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}, AppealChannel={AppealChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, session.SessionId, applied.Mode, applied.TriageMode, applied.AutoNotify, applied.ReviewTimeoutMinutes,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId, applied.AppealChannelId);
 
         _audit.Info(
-            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}, AppealChannel={AppealChannel}",
-            guildId, Context.User.Id, session.Context.IsNew, applied.Mode, applied.TriageMode, applied.AutoNotify,
+            "风控配置变更已落盘: GuildId={GuildId}, ActorId={ActorId}, IsNew={IsNew}, Mode={Mode}, TriageMode={TriageMode}, AutoNotify={AutoNotify}, ReviewTimeoutMinutes={ReviewTimeoutMinutes}, ForumCount={ForumCount}, StaffRoleCount={StaffRoleCount}, ExemptRoleCount={ExemptRoleCount}, ReviewChannel={ReviewChannel}, AuditLogChannel={AuditLogChannel}, PublicityChannel={PublicityChannel}, StaffCommandChannel={StaffCommandChannel}, AppealChannel={AppealChannel}",
+            guildId, Context.User.Id, session.Context.IsNew, applied.Mode, applied.TriageMode, applied.AutoNotify, applied.ReviewTimeoutMinutes,
             applied.MonitorForumChannelIds.Count, applied.StaffRoleIds.Count, applied.ExemptRoleIds.Count,
             applied.ReviewChannelId, applied.AuditLogChannelId, applied.PublicityChannelId, applied.StaffCommandChannelId, applied.AppealChannelId);
 
@@ -483,7 +484,14 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                     return false;
                 }
 
-                session.SetBaseThresholds(minChars, burstMerge, opExempt, cleanReset);
+                if (!TryParseInt(data, FieldReviewTimeoutMinutes, out var reviewTimeout)
+                    || !ModerationThresholdLimits.IsValidReviewTimeoutMinutes(reviewTimeout))
+                {
+                    error = $"审单超时自动关闭必须是 {ModerationThresholdLimits.ReviewTimeoutMinutesMin}–{ModerationThresholdLimits.ReviewTimeoutMinutesMax} 之间的整数（分钟，0 表示关闭）";
+                    return false;
+                }
+
+                session.SetBaseThresholds(minChars, burstMerge, opExempt, cleanReset, reviewTimeout);
                 return true;
             }
 
@@ -728,8 +736,10 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 description: "DM 提醒与处罚公示卡片附带异议申诉入口；留空即关闭（0）")
             .Build();
 
-    internal static Modal BuildBaseThresholdsModal(CustomId customId, RuleThresholds thresholds) =>
-        new ModalBuilder()
+    internal static Modal BuildBaseThresholdsModal(CustomId customId, GuildConfig config)
+    {
+        var thresholds = config.Thresholds;
+        return new ModalBuilder()
             .WithTitle("编辑基础与清零阈值")
             .WithCustomId(customId.ToString())
             .AddTextInput(
@@ -768,7 +778,17 @@ public sealed class ConfigEditorModule : InteractionModuleBase<SocketInteraction
                 required: true,
                 value: thresholds.CleanResetDays.ToString(CultureInfo.InvariantCulture),
                 description: $"{ModerationThresholdLimits.CleanResetDaysMin}–{ModerationThresholdLimits.CleanResetDaysMax}（默认 7），连续无新违规后清零")
+            .AddTextInput(
+                label: "审单超时自动关闭（分钟）",
+                customId: FieldReviewTimeoutMinutes,
+                style: TextInputStyle.Short,
+                minLength: 1,
+                maxLength: 5,
+                required: true,
+                value: config.ReviewTimeoutMinutes.ToString(CultureInfo.InvariantCulture),
+                description: $"{ModerationThresholdLimits.ReviewTimeoutMinutesMin}–{ModerationThresholdLimits.ReviewTimeoutMinutesMax}（默认 {ModerationThresholdLimits.DefaultReviewTimeoutMinutes}=4小时，0 关闭，不续期）")
             .Build();
+    }
 
     internal static Modal BuildNonOpThresholdsModal(CustomId customId, RuleThresholds thresholds) =>
         new ModalBuilder()

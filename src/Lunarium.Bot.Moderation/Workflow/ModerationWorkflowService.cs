@@ -591,11 +591,13 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         var updated = (await _caseStore.UpdateCaseAsync(caseId, c =>
         {
+            var now = DateTimeOffset.UtcNow;
             c.Status = ModerationCaseStatus.PendingReview;
+            c.PendingReviewSince = now;
             c.ReviewChannelId = guildConfig.ReviewChannelId;
             c.OperationLogs.Add(new CaseOperationLog
             {
-                Timestamp = DateTimeOffset.UtcNow,
+                Timestamp = now,
                 ActorId = actorId,
                 Action = "人工捞回转审",
                 Detail = "管理员将 AI 放行记录转为待人工审批单据",
@@ -605,7 +607,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         // 1. 向管理审批频道发送正式待审卡片
         var userStatus = _ledger.GetUserStatus(updated.GuildId, updated.TargetUserId, guildConfig.Thresholds.CleanResetDays, DateTimeOffset.UtcNow);
         var scriptStatus = _scriptPenalties?.GetUserStatus(updated.GuildId, updated.TargetUserId);
-        var reviewCard = ModerationCardBuilder.BuildReviewCard(updated, userStatus, scriptStatus);
+        var reviewCard = ModerationCardBuilder.BuildReviewCard(updated, userStatus, scriptStatus, guildConfig.ReviewTimeoutMinutes);
         var (reviewMsgId, sendErr) = await _discordGateway.SendCardAsync(guildConfig.ReviewChannelId, reviewCard, cancellationToken);
 
         if (reviewMsgId != 0)
@@ -750,6 +752,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             Status = ModerationCaseStatus.PendingReview,
             CreatedAt = now,
             LastUpdatedAt = now,
+            PendingReviewSince = now,
             TriggeredRules = [ModerationRuleKind.ManualAntiEvasion],
             TriggerSummary = reason.Trim(),
             TriggerSummaries =
@@ -1258,7 +1261,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 guildConfig.Thresholds.CleanResetDays,
                 now);
 
-            // 前 3 次提醒档 + AI High 置信度 Escalate + 非疑似脚本/反规避 + Active 模式 + 开关开启：自动发送提醒并记账
+            // 前 3 次提醒档 + 非脚本 + Active 模式 + 开关开启（MAGI 3:0 支持 High/Medium，单审需 High）：自动发送提醒并记账
             if (ShouldAutoNotify(guildConfig, trigger, outcome, userStatus))
             {
                 var autoTier = userStatus.RecommendedTier;
@@ -1324,7 +1327,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
                 TriageTextSanitizer.ToPlainText(outcome.Snapshot.Summary, 160)));
 
             var scriptStatus = _scriptPenalties?.GetUserStatus(pendingCase.GuildId, pendingCase.TargetUserId);
-            var reviewCard = ModerationCardBuilder.BuildReviewCard(pendingCase, userStatus, scriptStatus);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(pendingCase, userStatus, scriptStatus, guildConfig.ReviewTimeoutMinutes);
             var (reviewMsgId, reviewErr) = await _discordGateway.SendCardAsync(
                 guildConfig.ReviewChannelId, reviewCard, cancellationToken);
 
@@ -1470,8 +1473,91 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         }
     }
 
-    /// <summary>执行一次过期消息缓存与 AI 放行冷却清理（由 <c>CacheMaintenanceJob</c> 定时调度）。</summary>
-    public async Task<(int PrunedMessages, int RemovedCooldowns)> RunCacheMaintenanceOnceAsync(DateTimeOffset? now = null)
+    /// <summary>扫描并自动关闭超过服务器配置待审时长的 <see cref="ModerationCaseStatus.PendingReview"/> 单据（固定计时、不自动续期）。</summary>
+    public async Task<int> ExpirePendingReviewCasesAsync(
+        DateTimeOffset? now = null,
+        CancellationToken cancellationToken = default)
+    {
+        var timestamp = now ?? DateTimeOffset.UtcNow;
+        var expiredCount = 0;
+
+        foreach (var candidate in _caseStore.GetActivePendingCases())
+        {
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(candidate.GuildId, out var guildConfig)
+                || guildConfig.ReviewTimeoutMinutes <= 0)
+            {
+                continue;
+            }
+
+            if (timestamp < candidate.GetPendingReviewStartTime().AddMinutes(guildConfig.ReviewTimeoutMinutes))
+            {
+                continue;
+            }
+
+            using var caseLock = await _caseStore.AcquireCaseLockAsync(candidate.CaseId, cancellationToken);
+            var current = _caseStore.GetCase(candidate.CaseId);
+            if (current is null || current.Status != ModerationCaseStatus.PendingReview)
+            {
+                continue;
+            }
+
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(current.GuildId, out guildConfig)
+                || guildConfig.ReviewTimeoutMinutes <= 0)
+            {
+                continue;
+            }
+
+            var timeoutMinutes = guildConfig.ReviewTimeoutMinutes;
+            var pendingSince = current.GetPendingReviewStartTime();
+            if (timestamp < pendingSince.AddMinutes(timeoutMinutes))
+            {
+                continue;
+            }
+
+            var updated = await _caseStore.UpdateCaseAsync(candidate.CaseId, c =>
+            {
+                c.Status = ModerationCaseStatus.Expired;
+                c.ClosedAt ??= timestamp;
+                c.OperationLogs.Add(new CaseOperationLog
+                {
+                    Timestamp = timestamp,
+                    ActorId = 0,
+                    Action = "超时自动关闭",
+                    Detail = $"待审超过 {PunishmentTierTable.FormatMinutes(timeoutMinutes)} 无人处理，系统自动关闭，未计入账本",
+                });
+            });
+
+            if (updated is null)
+            {
+                continue;
+            }
+
+            expiredCount++;
+            _audit.Info(
+                "风控待审单据超时自动关闭: Case={Case}, GuildId={GuildId}, TargetUserId={TargetUserId}, TimeoutMinutes={TimeoutMinutes}, PendingSince={PendingSince}",
+                updated, updated.GuildId, updated.TargetUserId, timeoutMinutes, pendingSince);
+
+            try
+            {
+                await SyncCaseCardsAsync(updated, guildConfig, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "超时关闭单据后同步卡片失败（单据已落盘为 Expired）: Case={Case}", updated);
+            }
+        }
+
+        return expiredCount;
+    }
+
+    /// <summary>执行一次过期消息缓存、AI 放行冷却清理与超时待审单据关闭（由 <c>CacheMaintenanceJob</c> 定时调度）。</summary>
+    public async Task<(int PrunedMessages, int RemovedCooldowns, int ExpiredCases)> RunCacheMaintenanceOnceAsync(
+        DateTimeOffset? now = null,
+        CancellationToken cancellationToken = default)
     {
         var timestamp = now ?? DateTimeOffset.UtcNow;
         var prunedMessages = _cache.Prune(timestamp);
@@ -1486,7 +1572,8 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
             }
         }
 
-        return (prunedMessages, removedCooldowns);
+        var expiredCases = await ExpirePendingReviewCasesAsync(timestamp, cancellationToken);
+        return (prunedMessages, removedCooldowns, expiredCases);
     }
 
     #endregion
@@ -1507,7 +1594,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId != 0)
         {
-            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus, guildConfig.ReviewTimeoutMinutes);
             await _discordGateway.EditCardAsync(modCase.ReviewChannelId, modCase.ReviewMessageId, reviewCard, cancellationToken);
         }
 
@@ -1534,7 +1621,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
 
         if (modCase.ReviewChannelId != 0 && modCase.ReviewMessageId == 0)
         {
-            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus);
+            var reviewCard = ModerationCardBuilder.BuildReviewCard(modCase, userStatus, scriptStatus, guildConfig.ReviewTimeoutMinutes);
             var (reviewMsgId, reviewErr) = await _discordGateway.SendCardAsync(modCase.ReviewChannelId, reviewCard, cancellationToken);
             if (reviewMsgId != 0)
             {
@@ -1606,12 +1693,12 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         {
             AiFallback: false,
             Decision: TriageDecision.Escalate,
-            Confidence: TriageConfidence.High,
             EscalatedDueToLowConfidence: false,
-            AntiEvasionSuspected: false,
             ScriptSuspected: false,
         }
-        && (outcome.Snapshot.Council is null || outcome.Snapshot.Council.IsUnanimousEscalate)
+        && (outcome.Snapshot.Council is { IsUnanimousEscalate: true }
+            ? outcome.Snapshot.Confidence is TriageConfidence.High or TriageConfidence.Medium
+            : outcome.Snapshot.Council is null && outcome.Snapshot.Confidence == TriageConfidence.High)
         && userStatus.ActiveStreakCount < PunishmentTierTable.ReminderOnlyMaxTier
         && userStatus.RecommendedTier <= PunishmentTierTable.ReminderOnlyMaxTier;
 
@@ -1634,6 +1721,7 @@ public sealed class ModerationWorkflowService : IAsyncDisposable
         Status = ModerationCaseStatus.PendingReview,
         CreatedAt = now,
         LastUpdatedAt = now,
+        PendingReviewSince = now,
         TriggeredRules = trigger.MatchedRules.ToList(),
         TriggerSummary = trigger.Summary,
         TriggerSummaries = CreateTriggerSummaries(trigger.MatchedRules, trigger.Summary),

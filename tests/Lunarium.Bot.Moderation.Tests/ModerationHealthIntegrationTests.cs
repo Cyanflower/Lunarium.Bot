@@ -435,6 +435,7 @@ public sealed class ModerationHealthIntegrationTests
                 var cacheFinish = Assert.Single(finishes, f => f.JobId == CacheMaintenanceJob.JobName);
                 Assert.True(cacheFinish.Success);
                 Assert.Contains("清理消息", cacheFinish.FormatInfo);
+                Assert.Contains("超时关单 0 单", cacheFinish.FormatInfo);
                 Assert.True(cacheFinish.NextExpectedStartAt > now);
 
                 var archiveFinish = Assert.Single(finishes, f => f.JobId == ModerationCaseArchiveJob.JobName);

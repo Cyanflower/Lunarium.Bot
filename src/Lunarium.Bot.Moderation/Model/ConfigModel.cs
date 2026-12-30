@@ -122,6 +122,9 @@ public sealed class GuildConfig : IValidatableObject
     /// <summary>前 3 次温和提醒档（第 1~3 档）且 AI 预审为 High 置信度 Escalate、非疑似脚本/反规避时，自动发送提醒并记账（需 Active 模式，默认关闭）。</summary>
     public bool AutoNotify { get; set; }
 
+    /// <summary>待人工审批卡片超时自动关闭时长（分钟；默认 240=4 小时，不自动续期；0 表示关闭超时自动关单）。</summary>
+    public int ReviewTimeoutMinutes { get; set; } = ModerationThresholdLimits.DefaultReviewTimeoutMinutes;
+
     /// <summary>监控的论坛频道 ID 白名单（仅监控这些论坛下的帖子）。</summary>
     public List<ulong> MonitorForumChannelIds { get; set; } = [];
 
@@ -154,6 +157,7 @@ public sealed class GuildConfig : IValidatableObject
         Mode = Mode,
         TriageMode = TriageMode,
         AutoNotify = AutoNotify,
+        ReviewTimeoutMinutes = ReviewTimeoutMinutes,
         MonitorForumChannelIds = [.. MonitorForumChannelIds],
         StaffRoleIds = [.. StaffRoleIds],
         ExemptRoleIds = [.. ExemptRoleIds],
@@ -179,6 +183,13 @@ public sealed class GuildConfig : IValidatableObject
             yield return new ValidationResult(
                 $"必须是 Single / MagiCouncil 之一，当前值为 '{TriageMode}'",
                 [nameof(TriageMode)]);
+        }
+
+        if (!ModerationThresholdLimits.IsValidReviewTimeoutMinutes(ReviewTimeoutMinutes))
+        {
+            yield return new ValidationResult(
+                $"必须在 {ModerationThresholdLimits.ReviewTimeoutMinutesMin} 到 {ModerationThresholdLimits.ReviewTimeoutMinutesMax} 之间（0 表示关闭）",
+                [nameof(ReviewTimeoutMinutes)]);
         }
 
         foreach (var result in ConfigValidation.CheckIdList(MonitorForumChannelIds, nameof(MonitorForumChannelIds)))
@@ -261,6 +272,13 @@ public static class ModerationThresholdLimits
 
     public const int OldMultiRhythmBMaxBumpsMin = 2;
     public const int OldMultiRhythmBMaxBumpsMax = 100;
+
+    public const int ReviewTimeoutMinutesMin = 0;
+    public const int ReviewTimeoutMinutesMax = 10080;
+    public const int DefaultReviewTimeoutMinutes = 240;
+
+    public static bool IsValidReviewTimeoutMinutes(int value) =>
+        value is >= ReviewTimeoutMinutesMin and <= ReviewTimeoutMinutesMax;
 
     public static bool IsValidMinSubstantiveChars(int value) => value is >= MinSubstantiveCharsMin and <= MinSubstantiveCharsMax;
     public static bool IsValidBurstMergeMinutes(int value) => value is >= BurstMergeMinutesMin and <= BurstMergeMinutesMax;
