@@ -21,10 +21,6 @@ public sealed class GuildConfig : IValidatableObject
     [SnowflakeId]
     public ulong EntryPanelChannel { get; set; }
 
-    /// <summary>可由入口面板领取的「星辉」身份组 ID。</summary>
-    [SnowflakeId]
-    public ulong StarLightRoleId { get; set; }
-
     /// <summary>自动删除消息豁免的身份组 ID 列表（维护组用户 ID 另行从 DeployerConfig 解析）。</summary>
     public List<ulong> StaffRoleIds { get; set; } = [];
 

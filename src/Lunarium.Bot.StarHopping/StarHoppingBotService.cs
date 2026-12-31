@@ -11,15 +11,11 @@ using Lunarium.Bot.Framework.Interaction;
 using Lunarium.Bot.Framework.RateLimiting;
 using Lunarium.Bot.StarHopping.AppInteraction;
 using Lunarium.Bot.StarHopping.Component;
-using Lunarium.Bot.StarHopping.Jobs;
 using Lunarium.Bot.StarHopping.Model;
 using Lunarium.Bot.StarHopping.Services;
 using Lunarium.Common.Net;
-using Lunarium.Common.Storage;
 using Lunarium.Common.UID;
 using Lunarium.Logging;
-using Lunarium.Logging.Extensions;
-using Lunarium.Scheduler;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -45,10 +41,8 @@ public sealed class StarHoppingBotService : IHostedService
     private readonly Notifier _notifier;
     private readonly CommandSynchronizer _commandSynchronizer;
     private readonly RateLimitedExecutor _rateLimitedExecutor;
-    private readonly LunariumScheduler _scheduler;
     private readonly PanelChannelGuard _panelChannelGuard;
-    private readonly BlacklistService _blacklistService;
-    private readonly StarLightRoleService _roleService;
+    private readonly GuildMembershipService _membershipService;
     private bool _isFirstTime = true;
 
     public StarHoppingBotService(ILogger logger, ProxyUrl? proxyUrl)
@@ -69,10 +63,8 @@ public sealed class StarHoppingBotService : IHostedService
             _notifier = _privateServices.GetRequiredService<Notifier>();
             _commandSynchronizer = _privateServices.GetRequiredService<CommandSynchronizer>();
             _rateLimitedExecutor = _privateServices.GetRequiredService<RateLimitedExecutor>();
-            _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
             _panelChannelGuard = _privateServices.GetRequiredService<PanelChannelGuard>();
-            _blacklistService = _privateServices.GetRequiredService<BlacklistService>();
-            _roleService = _privateServices.GetRequiredService<StarLightRoleService>();
+            _membershipService = _privateServices.GetRequiredService<GuildMembershipService>();
         }
         catch
         {
@@ -102,8 +94,7 @@ public sealed class StarHoppingBotService : IHostedService
 
     internal static IServiceCollection RegisterStarHoppingCoreServices(
         IServiceCollection services,
-        ILogger logger,
-        string? storageDirectory = null)
+        ILogger logger)
     {
         return services
             .AddSingleton(logger)
@@ -124,33 +115,9 @@ public sealed class StarHoppingBotService : IHostedService
                 {
                     provider.GetRequiredService<ILogger>().Error(ex, "StarHopping 限速器内部异常");
                 }))
-            .AddSingleton(provider =>
-            {
-                var monitor = provider.GetRequiredService<BlacklistPersistenceMonitor>();
-                return new DocumentStore<BlacklistDocument>(
-                    documentName: "StarHoppingBlacklist",
-                    typeInfo: BlacklistJsonContext.Relaxed.BlacklistDocument,
-                    logError: monitor.OnStorageError,
-                    // 黑名单属于安全控制：损坏文件必须阻止启动并由运维处理，禁止静默重建为空。
-                    allowCorruptRebuild: false,
-                    storageDirectory: storageDirectory);
-            })
-            .AddSingleton(provider => new BlacklistPersistenceMonitor(
-                provider.GetRequiredService<ILogger>(),
-                provider.GetRequiredService<HealthMonitor>()))
-            .AddSingleton<BlacklistService>()
-            .AddSingleton<UserOperationGate>()
-            .AddSingleton<StarLightRoleService>()
+            .AddSingleton<GuildMembershipService>()
             .AddSingleton<PanelService>()
-            .AddSingleton<PanelChannelGuard>()
-            .AddSingleton(provider => new LunariumScheduler(
-                provider,
-                provider.GetRequiredService<ILogger>().ToMicrosoftLogger("Scheduler")))
-            .AddSingleton(provider => new BlacklistCleanupJob(
-                provider.GetRequiredService<ILogger>(),
-                provider.GetRequiredService<BlacklistService>(),
-                provider.GetRequiredService<LunariumScheduler>(),
-                provider.GetRequiredService<HealthMonitor>()));
+            .AddSingleton<PanelChannelGuard>();
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -179,8 +146,6 @@ public sealed class StarHoppingBotService : IHostedService
 
         await _healthMonitoring.StopReportingAsync("GracefulShutdown", CancellationToken.None);
 
-        _scheduler.Stop();
-
         _client.Log -= _discordLogAdapter.Handle;
         _client.Ready -= ReadyAsync;
         _client.InteractionCreated -= HandleInteractionAsync;
@@ -188,7 +153,6 @@ public sealed class StarHoppingBotService : IHostedService
 
         _healthMonitoring.RemoveConnectEventHandler();
 
-        await _scheduler.DisposeAsync();
         await _client.StopAsync();
         await _rateLimitedExecutor.DisposeAsync();
 
@@ -210,28 +174,6 @@ public sealed class StarHoppingBotService : IHostedService
 
             if (_isFirstTime)
             {
-                var timeZone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
-                _scheduler.ScheduleIntervalAsync<BlacklistCleanupJob>(
-                    intervalMinutes: 5,
-                    name: BlacklistCleanupJob.JobName,
-                    timeZone: timeZone);
-                _scheduler.Start();
-                _logger.Info("定时任务调度器已启动:\n{Jobs}", _scheduler.GetAllJobsInfo());
-
-                // 等待调度器计算初始 NextRun，确保首次健康注册携带完整的 InitialJobs
-                var waitDeadline = DateTimeOffset.UtcNow.AddSeconds(2);
-                while (DateTimeOffset.UtcNow < waitDeadline)
-                {
-                    var jobs = _scheduler.GetJobs();
-                    if (jobs.Count > 0 && jobs.All(job => job.NextRun is not null))
-                    {
-                        break;
-                    }
-
-                    await Task.Delay(20);
-                }
-
-                _healthMonitoring.RegisterScheduledJobs(_scheduler, TimeSpan.FromMinutes(15));
                 _healthMonitoring.AddConnectEventHandler();
                 _isFirstTime = false;
 
@@ -325,21 +267,7 @@ public sealed class StarHoppingBotService : IHostedService
                     return;
                 }
 
-                var dmBlacklist = _blacklistService.GetActive(component.User.Id, DateTimeOffset.UtcNow);
-                if (dmBlacklist is not null)
-                {
-                    track.Warning("私信拉起 Activity 被黑名单拦截: UserId={UserId}, ExpiresAt={ExpiresAt}",
-                        component.User.Id, dmBlacklist.ExpiresAtUtc);
-                    await component.RespondAsync(
-                        components: MessagePrefab.AnyFail(
-                            BlacklistMessageFormatter.Format(dmBlacklist, "进入星图"),
-                            "### 无法进入星图"),
-                        allowedMentions: AllowedMentions.None,
-                        ephemeral: true);
-                    return;
-                }
-
-                var memberGuildIds = await _roleService.GetMemberGuildIdsAsync(component.User.Id, CancellationToken.None);
+                var memberGuildIds = await _membershipService.GetMemberGuildIdsAsync(component.User.Id, CancellationToken.None);
                 if (memberGuildIds.Count == 0)
                 {
                     track.Warning("私信拉起 Activity 被拒绝: 用户不是已配置服务器成员, UserId={UserId}",
@@ -388,20 +316,6 @@ public sealed class StarHoppingBotService : IHostedService
                     guildId, resolvedChannelId, component.Message?.Id, config.EntryPanelChannel, config.EntryPanelMessageId, component.User.Id);
                 await component.RespondAsync(
                     components: MessagePrefab.AuthFail("该入口面板已失效，请使用当前入口面板"),
-                    allowedMentions: AllowedMentions.None,
-                    ephemeral: true);
-                return;
-            }
-
-            var blacklist = _blacklistService.GetActive(component.User.Id, DateTimeOffset.UtcNow);
-            if (blacklist is not null)
-            {
-                track.Warning("拉起 Activity 被黑名单拦截: GuildId={GuildId}, ChannelId={ChannelId}, UserId={UserId}, ExpiresAt={ExpiresAt}",
-                    guildId, resolvedChannelId, component.User.Id, blacklist.ExpiresAtUtc);
-                await component.RespondAsync(
-                    components: MessagePrefab.AnyFail(
-                        BlacklistMessageFormatter.Format(blacklist, "进入星图"),
-                        "### 无法进入星图"),
                     allowedMentions: AllowedMentions.None,
                     ephemeral: true);
                 return;

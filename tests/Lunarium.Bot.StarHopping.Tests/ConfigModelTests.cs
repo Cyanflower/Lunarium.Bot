@@ -12,14 +12,12 @@ public sealed class ConfigModelTests
         var config = new GuildConfig
         {
             EntryPanelChannel = 0,
-            StarLightRoleId = 0,
             StaffRoleIds = [1, 0],
         };
 
         var errors = ConfigValidation.Validate(config);
 
         Assert.Contains(errors, error => error.Contains(nameof(GuildConfig.EntryPanelChannel), StringComparison.Ordinal));
-        Assert.Contains(errors, error => error.Contains(nameof(GuildConfig.StarLightRoleId), StringComparison.Ordinal));
         Assert.Contains(errors, error => error.Contains(nameof(GuildConfig.StaffRoleIds), StringComparison.Ordinal));
     }
 
@@ -29,7 +27,6 @@ public sealed class ConfigModelTests
         var config = new GuildConfig
         {
             EntryPanelChannel = 100,
-            StarLightRoleId = 200,
             StaffRoleIds = [300, 400],
             EntryPanelMessageId = 0,
         };
@@ -43,7 +40,6 @@ public sealed class ConfigModelTests
         var config = new GuildConfig
         {
             EntryPanelChannel = 100,
-            StarLightRoleId = 200,
             StaffRoleIds = null!,
         };
 

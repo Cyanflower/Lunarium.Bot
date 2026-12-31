@@ -25,7 +25,6 @@
     <PackageReference Include="Lunarium.Common" />
     <PackageReference Include="Lunarium.Logging" />
     <PackageReference Include="Lunarium.Logging.Hosting" />
-    <PackageReference Include="Lunarium.Scheduler" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Polly" />
   </ItemGroup>
