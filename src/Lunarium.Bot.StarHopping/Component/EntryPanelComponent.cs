@@ -48,7 +48,6 @@ public static class EntryPanelComponent
             欢迎使用 星图 2.0 · StarHopping。
 
             - 点击「进入星图」直接启动星图 Activity
-            > 星图 Activity 没有使用任何 Discord Activity 共享 API，每人的 Activity 内容仅自己可见
             """);
             container.WithSeparator();
             container.WithActionRow(row =>
