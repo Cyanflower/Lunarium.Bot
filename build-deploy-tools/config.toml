@@ -54,4 +54,9 @@ restart_timeout = 180
 host = "BotCenterVPS"
 csproj = "src/Lunarium.Bot.PgSqlMonitor/Lunarium.Bot.PgSqlMonitor.csproj"
 service = "lunariumbot-pgsqlmonitor"
+
+[projects.StarHopping]
+host = "BotCenterVPS"
+csproj = "src/Lunarium.Bot.StarHopping/Lunarium.Bot.StarHopping.csproj"
+service = "lunariumbot-starhopping"
 restart_timeout = 180
