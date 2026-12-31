@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 
+using Lunarium.Bot.Framework;
+
 namespace Lunarium.Bot.Archive.AppInteractionService;
 
 /// <summary><c>/优先归档</c> 的帖子目标与时长解析。</summary>
@@ -13,13 +15,6 @@ internal static class PriorityArchiveInputParser
     private static readonly Regex UrlRegex = new(
         @"^https?://(?:(?:ptb|canary)\.)?(?:discord\.com|discordapp\.com)/channels/(?<guild>\d+)/(?<thread>\d+)(?:/\d+)?/?(?:\?[^#]*)?(?:#.*)?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    private static readonly Regex DurationSegmentRegex = new(
-        @"(?<value>\d+)(?<unit>[mhdw])",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    private const long MinDurationSeconds = 60;
-    private const long MaxDurationSeconds = 3650L * 24 * 60 * 60;
 
     /// <summary>
     /// 解析帖子目标：纯数字 snowflake、频道提及 <c>&lt;#123&gt;</c> 或 Discord 链接。
@@ -88,70 +83,7 @@ internal static class PriorityArchiveInputParser
     /// 空值表示永久（<c>duration = null</c>）。
     /// </summary>
     public static bool TryParseDuration(string? raw, out TimeSpan? duration, out string error)
-    {
-        duration = null;
-        error = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return true;
-        }
-
-        var value = raw.Trim();
-        var matches = DurationSegmentRegex.Matches(value);
-
-        if (matches.Count == 0)
-        {
-            error = "时长格式无效，示例：30m、12h、7d、1d12h";
-            return false;
-        }
-
-        // 必须整段都由「正整数 + 单位」组成，拒绝空格、负号、小数点等非法字符
-        var consumed = string.Concat(matches.Select(match => match.Value));
-        if (!string.Equals(consumed, value, StringComparison.OrdinalIgnoreCase))
-        {
-            error = "时长格式无效，示例：30m、12h、7d、1d12h";
-            return false;
-        }
-
-        long totalSeconds = 0;
-
-        foreach (Match match in matches)
-        {
-            if (!int.TryParse(match.Groups["value"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var amount)
-                || amount <= 0)
-            {
-                error = "时长的每一段都必须是正整数";
-                return false;
-            }
-
-            var unitSeconds = match.Groups["unit"].Value.ToLowerInvariant() switch
-            {
-                "m" => 60L,
-                "h" => 3600L,
-                "d" => 86400L,
-                "w" => 604800L,
-                _ => 0L
-            };
-
-            if (unitSeconds == 0 || amount > (MaxDurationSeconds - totalSeconds) / unitSeconds)
-            {
-                error = "时长必须在 1 分钟到 3650 天之间";
-                return false;
-            }
-
-            totalSeconds += amount * unitSeconds;
-        }
-
-        if (totalSeconds < MinDurationSeconds)
-        {
-            error = "时长必须在 1 分钟到 3650 天之间";
-            return false;
-        }
-
-        duration = TimeSpan.FromSeconds(totalSeconds);
-        return true;
-    }
+        => DurationParser.TryParse(raw, out duration, out error);
 
     private static bool TryReadSnowflake(string raw, out ulong threadId, out string error)
     {

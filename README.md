@@ -39,6 +39,7 @@
 | `Lunarium.Bot.AI.Interaction` | 共享库 | ✅ 标准 | `Framework` × `AI` 交互桥接层：通用 `/llm配置`（编辑 / 状态 / 设置·清除·重载·覆盖密钥）与缺 Key 运维频道入口按钮 |
 | `Lunarium.Bot.Archive` | 应用 | ✅ 标准 | 论坛 / 线程自动归档、优先归档、置顶监控、临时锁帖与本机 RPC 服务端；采用 `BotConfig<T>` + `RpcConfig.Local`，已接入 `HealthMonitor` |
 | `Lunarium.Bot.DataCenter` | 应用 | ✅ 标准 | 数据采集 / 分词 / PostgreSQL 持久化 / 每日活动分析；采用 `BotConfig<DataCenterGuildConfig>` 单文件配置 + 结构化 `DatabaseConfig`、`RuleEngine`、`ComponentBuilderV2` / `MessagePrefab`，已全面接入 `HealthMonitor`（7 项 `LunariumScheduler` 任务与运行期故障事件） |
+| `Lunarium.Bot.StarHopping` | 应用 | ✅ 标准 | 星图入口面板机器人：发布常驻面板（领取「星辉」身份组 / 本频道与 DM 拉起 StarHopping Activity）、全局黑名单（含限时到期清理、身份组回收）与入口频道自动删除守卫；采用 `BotConfig<GuildConfig>`、`MessagePrefab` / `ComponentBuilderV2`、`RuleEngine`、`LunariumScheduler`、`HealthMonitor` |
 | `Lunarium.Bot.SearchBot` | 应用 | ⚠️ 旧架构 | NuGet Discord.Net 3.18.0 + 仓库内 Logger / Scheduler；仍在开发 |
 | `Lunarium.Bot.Lum` | 应用 | 🧪 本机实验 | 已入库，`slnx` 中已登记；已迁移至 `BotConfig<T>` 单文件配置与标准宿主契约（无 AI/RPC） |
 | `Lunarium.Bot.Logger` / `Lunarium.Bot.Scheduler` | 遗留副本 | 🗑 已删除 | 2026-10-29 移除；`SearchBot` 仍引用它们，**当前无法编译**（待迁移到 NuGet） |
