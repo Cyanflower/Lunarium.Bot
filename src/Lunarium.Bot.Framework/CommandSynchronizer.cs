@@ -44,12 +44,22 @@ public sealed partial class CommandSynchronizer
     private readonly ILogger _logger;
     private readonly DiscordSocketClient _client;
     private readonly InteractionService _interactions;
+    private readonly Func<ModuleInfo, bool>? _globalModuleSelector;
 
-    public CommandSynchronizer(ILogger logger, DiscordSocketClient client, InteractionService interactions)
+    /// <param name="globalModuleSelector">
+    /// 可选：选出以全局命令注册的顶层模块；未选中的模块只注册到部署服务器。
+    /// <see langword="null"/> 时保持原行为（清空全局命令，所有命令注册到部署服务器）。
+    /// </param>
+    public CommandSynchronizer(
+        ILogger logger,
+        DiscordSocketClient client,
+        InteractionService interactions,
+        Func<ModuleInfo, bool>? globalModuleSelector = null)
     {
         _logger = logger.ForContext("CommandSynchronizer");
         _client = client;
         _interactions = interactions;
+        _globalModuleSelector = globalModuleSelector;
     }
 
     /// <summary>匹配消息中的 @Bot 提及片段。</summary>
@@ -113,18 +123,34 @@ public sealed partial class CommandSynchronizer
     /// <param name="deployGuildIds">部署服务器 ID 列表。</param>
     public async Task SyncCommandsToDeployGuildsAsync(IReadOnlyCollection<ulong> deployGuildIds)
     {
-        // 本项目只把命令注册到部署服务器，但全局命令会与服务器命令同时出现在客户端里。
-        // RegisterCommandsToGuildAsync 的 deleteMissing 仅覆盖该服务器的命令集，
-        // 旧版本遗留的全局命令不会随之消失，必须单独清空一次。
-        try
+        if (_globalModuleSelector is null)
         {
-            _logger.Info("正在清理全局命令...");
-            await _client.BulkOverwriteGlobalApplicationCommandsAsync([]);
-            _logger.Info("全局命令已清理。");
+            // 本项目只把命令注册到部署服务器，但全局命令会与服务器命令同时出现在客户端里。
+            // RegisterCommandsToGuildAsync 的 deleteMissing 仅覆盖该服务器的命令集，
+            // 旧版本遗留的全局命令不会随之消失，必须单独清空一次。
+            try
+            {
+                _logger.Info("正在清理全局命令...");
+                await _client.BulkOverwriteGlobalApplicationCommandsAsync([]);
+                _logger.Info("全局命令已清理。");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "❌ 清理全局命令失败（旧命令可能仍显示在客户端）");
+            }
         }
-        catch (Exception ex)
+        else
         {
-            _logger.Error(ex, "❌ 清理全局命令失败（旧命令可能仍显示在客户端）");
+            try
+            {
+                _logger.Info("正在同步全局命令...");
+                await SyncGlobalCommandsWithoutBulkOverwriteAsync();
+                _logger.Info("全局命令已同步。");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "❌ 同步全局命令失败");
+            }
         }
 
         _logger.Info("正在同步命令到部署服务器列表...");
@@ -146,7 +172,7 @@ public sealed partial class CommandSynchronizer
             try
             {
                 _logger.Info("正在同步命令到服务器: {GuildId} - {GuildName}", guildId, guild.Name);
-                await _interactions.RegisterCommandsToGuildAsync(guildId, true);
+                await RegisterGuildCommandsAsync(guildId);
                 _logger.Info("服务器 {GuildName} 命令同步完成。", guild.Name);
             }
             catch (Exception ex)
@@ -156,6 +182,116 @@ public sealed partial class CommandSynchronizer
         }
 
         _logger.Info("✅ 命令同步完成！");
+    }
+
+    private IEnumerable<ModuleInfo> GetTopLevelModules()
+        => _interactions.Modules.Where(module => !module.IsSubModule);
+
+    /// <summary>
+    /// 逐个注册/更新全局命令，避免 BulkOverwriteGlobalCommands 误删应用自带的
+    /// Entry Point（Activity 主入口）等特殊全局命令。
+    /// </summary>
+    private async Task SyncGlobalCommandsWithoutBulkOverwriteAsync()
+    {
+        var globalModules = GetTopLevelModules().Where(_globalModuleSelector!).ToArray();
+        var desiredProperties = globalModules
+            .SelectMany(module => module.ToApplicationCommandProps(ignoreDontRegister: true))
+            .ToArray();
+        var desiredNames = desiredProperties
+            .Select(properties => properties.Name.Value)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var existingCommands = await _client.Rest.GetGlobalApplicationCommands(withLocalizations: true);
+
+        foreach (var desired in desiredProperties)
+        {
+            var desiredName = desired.Name.Value;
+            var desiredType = GetCommandType(desired);
+            var matching = existingCommands
+                .Where(command => string.Equals(command.Name, desiredName, StringComparison.Ordinal))
+                .ToArray();
+
+            var reusable = matching.FirstOrDefault(command => command.Type == desiredType);
+            foreach (var duplicate in matching.Where(command => command.Id != reusable?.Id))
+            {
+                await duplicate.DeleteAsync();
+            }
+
+            if (reusable is not null)
+            {
+                await reusable.ModifyAsync<ApplicationCommandProperties>(target => CopyCommandProperties(desired, target));
+                _logger.Info("  - 已更新全局命令: {Name}", desiredName);
+            }
+            else
+            {
+                await _client.Rest.CreateGlobalCommand(desired);
+                _logger.Info("  - 已注册全局命令: {Name}", desiredName);
+            }
+        }
+
+        foreach (var existing in existingCommands)
+        {
+            if (desiredNames.Contains(existing.Name))
+            {
+                continue;
+            }
+
+            // 仅清理本 Bot 的常规全局斜杠/右键命令；保留 Entry Point 等特殊类型命令。
+            if (existing.Type is ApplicationCommandType.Slash
+                or ApplicationCommandType.User
+                or ApplicationCommandType.Message)
+            {
+                await existing.DeleteAsync();
+                _logger.Info("  - 已清理过期全局命令: {Name}", existing.Name);
+            }
+            else
+            {
+                _logger.Info("  - 跳过非普通类型全局命令: {Name} (Type={Type})", existing.Name, (int)existing.Type);
+            }
+        }
+    }
+
+    private static ApplicationCommandType GetCommandType(ApplicationCommandProperties properties)
+    {
+        return properties switch
+        {
+            SlashCommandProperties => ApplicationCommandType.Slash,
+            UserCommandProperties => ApplicationCommandType.User,
+            MessageCommandProperties => ApplicationCommandType.Message,
+            _ => throw new InvalidOperationException($"不支持的全局命令类型: {properties.GetType().Name}"),
+        };
+    }
+
+    private static void CopyCommandProperties(ApplicationCommandProperties source, ApplicationCommandProperties target)
+    {
+        target.Name = source.Name;
+        target.IsDefaultPermission = source.IsDefaultPermission;
+        target.IsDMEnabled = source.IsDMEnabled;
+        target.IsNsfw = source.IsNsfw;
+        target.DefaultMemberPermissions = source.DefaultMemberPermissions;
+        target.IntegrationTypes = source.IntegrationTypes;
+        target.ContextTypes = source.ContextTypes;
+        target.NameLocalizations = source.NameLocalizations;
+        target.DescriptionLocalizations = source.DescriptionLocalizations;
+
+        if (source is SlashCommandProperties sourceSlash && target is SlashCommandProperties targetSlash)
+        {
+            targetSlash.Description = sourceSlash.Description;
+            targetSlash.Options = sourceSlash.Options;
+        }
+    }
+
+    private Task RegisterGuildCommandsAsync(ulong guildId)
+    {
+        if (_globalModuleSelector is null)
+        {
+            return _interactions.RegisterCommandsToGuildAsync(guildId, true);
+        }
+
+        var guildModules = GetTopLevelModules()
+            .Where(module => !_globalModuleSelector(module))
+            .ToArray();
+        return _interactions.AddModulesToGuildAsync(guildId, true, guildModules);
     }
 
     private bool TryParseCommand(SocketMessage message, out TextCommand command)
@@ -285,7 +421,7 @@ public sealed partial class CommandSynchronizer
         try
         {
             // deleteMissing: true 会在一次 BulkOverwrite 中整体覆盖，无需先清空
-            await _interactions.RegisterCommandsToGuildAsync(guildChannel.GuildId, true);
+            await RegisterGuildCommandsAsync(guildChannel.GuildId);
             _logger.Info(
                 "服务器 {GuildName}({GuildId}) 的命令已重新注册。",
                 guildChannel.Guild.Name,

@@ -131,7 +131,10 @@ public static class ServiceCollectionExtensions
     /// <summary>注册 @bot 重新注册斜杠命令的处理器。</summary>
     public static IServiceCollection AddCommandSynchronizer(this IServiceCollection services)
     {
-        services.TryAddSingleton<CommandSynchronizer>();
+        services.TryAddSingleton(provider => new CommandSynchronizer(
+            provider.GetRequiredService<ILogger>(),
+            provider.GetRequiredService<DiscordSocketClient>(),
+            provider.GetRequiredService<InteractionService>()));
         return services;
     }
 
