@@ -217,27 +217,14 @@ public sealed class PanelChannelGuard
 
         var staffRoleIds = config.StaffRoleIds.ToHashSet();
 
-        if (message.Author is IGuildUser authorGuildUser)
-        {
-            return authorGuildUser.RoleIds.Any(staffRoleIds.Contains);
-        }
-
-        IGuildUser? cachedGuildUser = guild.GetUser(authorId);
-        if (cachedGuildUser is not null)
-        {
-            return cachedGuildUser.RoleIds.Any(staffRoleIds.Contains);
-        }
-
-        // 扫描到的 REST 消息作者可能不是 guild user；补查一次成员角色，失败时保守跳过删除。
+        // 不信任 SocketGuildUser 缓存中的 RoleIds：未启用 GuildMembers intent 或由 REST 修改角色后
+        // 本地缓存可能过期。每次安全判断都从 REST 获取最新成员角色，失败时保守跳过删除。
         try
         {
-            IGuild guildReference = guild;
-            IGuildUser? fetched = await _httpRetryPolicy.ExecuteAsync(
-                token => _rateLimiter.WriteAndWaitAsync(
-                    async _ => await guildReference.GetUserAsync(authorId, CacheMode.AllowDownload),
-                    token),
+            var fetched = await ExecuteAsync(
+                _ => _client.Rest.GetGuildUserAsync(guild.Id, authorId),
                 cancellationToken);
-            return fetched is not null && fetched.RoleIds.Any(staffRoleIds.Contains);
+            return fetched.RoleIds.Any(staffRoleIds.Contains);
         }
         catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
         {

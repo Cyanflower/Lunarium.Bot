@@ -13,11 +13,16 @@ public sealed class BlacklistService
 
     private readonly ILogger _logger;
     private readonly DocumentStore<BlacklistDocument> _store;
+    private readonly BlacklistPersistenceMonitor? _persistenceMonitor;
 
-    public BlacklistService(ILogger logger, DocumentStore<BlacklistDocument> store)
+    public BlacklistService(
+        ILogger logger,
+        DocumentStore<BlacklistDocument> store,
+        BlacklistPersistenceMonitor? persistenceMonitor = null)
     {
         _logger = logger.ForContext("Services.BlacklistService");
         _store = store;
+        _persistenceMonitor = persistenceMonitor;
     }
 
     /// <summary>返回用户当前有效的黑名单条目；过期条目视为不生效（不依赖定时清理）。</summary>
@@ -60,7 +65,7 @@ public sealed class BlacklistService
             document.Entries.Add(entry.Clone());
             return document;
         });
-        await _store.FlushAsync();
+        await FlushOrThrowAsync();
 
         _logger.Info(
             "黑名单已写入: UserId={UserId}, ExpiresAt={ExpiresAt}, AddedBy={AddedBy}",
@@ -95,7 +100,7 @@ public sealed class BlacklistService
             return null;
         }
 
-        await _store.FlushAsync();
+        await FlushOrThrowAsync();
         _logger.Info("黑名单已移除: UserId={UserId}", userId);
         return removed;
     }
@@ -137,7 +142,7 @@ public sealed class BlacklistService
             return 0;
         }
 
-        await _store.FlushAsync();
+        await FlushOrThrowAsync();
         foreach (var entry in removed)
         {
             _logger.Info(
@@ -146,6 +151,19 @@ public sealed class BlacklistService
         }
 
         return removed.Count;
+    }
+
+    private async Task FlushOrThrowAsync()
+    {
+        var failuresBefore = _persistenceMonitor?.FailureCount ?? 0;
+        await _store.FlushAsync();
+
+        if (_persistenceMonitor is not null && _persistenceMonitor.FailureCount > failuresBefore)
+        {
+            throw new IOException("黑名单持久化失败，操作未能可靠落盘");
+        }
+
+        _persistenceMonitor?.ReportPersisted();
     }
 
     internal static string NormalizeReason(string? reason)

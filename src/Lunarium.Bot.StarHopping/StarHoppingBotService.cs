@@ -35,6 +35,7 @@ public sealed class StarHoppingBotService : IHostedService
 
     private readonly string _token;
     private readonly ILogger _logger;
+    private readonly ILogger _launchActivityLogger;
     private readonly IServiceProvider _privateServices;
     private readonly ConfigLoader<StarHoppingConfig> _configLoader;
     private readonly DiscordSocketClient _client;
@@ -46,11 +47,14 @@ public sealed class StarHoppingBotService : IHostedService
     private readonly RateLimitedExecutor _rateLimitedExecutor;
     private readonly LunariumScheduler _scheduler;
     private readonly PanelChannelGuard _panelChannelGuard;
+    private readonly BlacklistService _blacklistService;
+    private readonly StarLightRoleService _roleService;
     private bool _isFirstTime = true;
 
     public StarHoppingBotService(ILogger logger, ProxyUrl? proxyUrl)
     {
         _logger = logger.ForContext(LogConfigurator.RootContext);
+        _launchActivityLogger = _logger.ForContext("AppInteraction.LaunchActivity");
         _logger.Info("初始化 StarHoppingBotService...");
 
         _privateServices = ConfigurePrivateServices(_logger, proxyUrl);
@@ -67,6 +71,8 @@ public sealed class StarHoppingBotService : IHostedService
             _rateLimitedExecutor = _privateServices.GetRequiredService<RateLimitedExecutor>();
             _scheduler = _privateServices.GetRequiredService<LunariumScheduler>();
             _panelChannelGuard = _privateServices.GetRequiredService<PanelChannelGuard>();
+            _blacklistService = _privateServices.GetRequiredService<BlacklistService>();
+            _roleService = _privateServices.GetRequiredService<StarLightRoleService>();
         }
         catch
         {
@@ -104,7 +110,11 @@ public sealed class StarHoppingBotService : IHostedService
             .AddInteractionService()
             .AddDiscordLogAdapter()
             .AddStatusNotifier()
-            .AddCommandSynchronizer()
+            .AddSingleton(provider => new CommandSynchronizer(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<DiscordSocketClient>(),
+                provider.GetRequiredService<InteractionService>(),
+                IsGlobalCommandModule))
             .AddHealthMonitor<StarHoppingConfig>()
             .AddSingleton(provider => RateLimitedExecutor.CreateSmoothPerRequest(
                 concurrency: 10,
@@ -114,16 +124,22 @@ public sealed class StarHoppingBotService : IHostedService
                 {
                     provider.GetRequiredService<ILogger>().Error(ex, "StarHopping 限速器内部异常");
                 }))
-            .AddSingleton(provider => new DocumentStore<BlacklistDocument>(
-                documentName: "StarHoppingBlacklist",
-                typeInfo: BlacklistJsonContext.Relaxed.BlacklistDocument,
-                logError: ex =>
-                {
-                    provider.GetRequiredService<ILogger>().Error(ex, "黑名单文档持久化失败");
-                },
-                allowCorruptRebuild: true,
-                storageDirectory: storageDirectory))
+            .AddSingleton(provider =>
+            {
+                var monitor = provider.GetRequiredService<BlacklistPersistenceMonitor>();
+                return new DocumentStore<BlacklistDocument>(
+                    documentName: "StarHoppingBlacklist",
+                    typeInfo: BlacklistJsonContext.Relaxed.BlacklistDocument,
+                    logError: monitor.OnStorageError,
+                    // 黑名单属于安全控制：损坏文件必须阻止启动并由运维处理，禁止静默重建为空。
+                    allowCorruptRebuild: false,
+                    storageDirectory: storageDirectory);
+            })
+            .AddSingleton(provider => new BlacklistPersistenceMonitor(
+                provider.GetRequiredService<ILogger>(),
+                provider.GetRequiredService<HealthMonitor>()))
             .AddSingleton<BlacklistService>()
+            .AddSingleton<UserOperationGate>()
             .AddSingleton<StarLightRoleService>()
             .AddSingleton<PanelService>()
             .AddSingleton<PanelChannelGuard>()
@@ -282,28 +298,111 @@ public sealed class StarHoppingBotService : IHostedService
         }
     }
 
+    private static bool IsGlobalCommandModule(ModuleInfo module)
+        => module.ContextTypes?.Contains(InteractionContextType.BotDm) == true;
+
     private static bool IsLaunchActivityCustomId(string customId)
-        => customId is EntryPanelComponent.LaunchInChannelCustomId or EntryPanelComponent.LaunchInDmCustomId;
+        => customId is EntryPanelComponent.LaunchInChannelCustomId or EntryPanelComponent.DmLaunchCustomId;
 
     private async Task HandleLaunchActivityAsync(SocketMessageComponent component)
     {
-        using var track = _logger.BeginTrack(NanoId.GenerateUtf8(10));
+        using var track = _launchActivityLogger.BeginTrack(NanoId.GenerateUtf8(10));
         var customId = component.Data.CustomId;
+        var channelId = component.ChannelId ?? component.Channel?.Id;
 
         try
         {
-            if (customId == EntryPanelComponent.LaunchInChannelCustomId && component.GuildId is null)
+            if (customId == EntryPanelComponent.DmLaunchCustomId)
             {
+                if (component.GuildId is not null || component.Channel is not IDMChannel)
+                {
+                    track.Warning("私信拉起 Activity 被拒绝: 非私信上下文, GuildId={GuildId}, ChannelId={ChannelId}, UserId={UserId}",
+                        component.GuildId, channelId, component.User.Id);
+                    await component.RespondAsync(
+                        components: MessagePrefab.AuthFail("该按钮只能在私信入口面板中使用"),
+                        allowedMentions: AllowedMentions.None,
+                        ephemeral: true);
+                    return;
+                }
+
+                var dmBlacklist = _blacklistService.GetActive(component.User.Id, DateTimeOffset.UtcNow);
+                if (dmBlacklist is not null)
+                {
+                    track.Warning("私信拉起 Activity 被黑名单拦截: UserId={UserId}, ExpiresAt={ExpiresAt}",
+                        component.User.Id, dmBlacklist.ExpiresAtUtc);
+                    await component.RespondAsync(
+                        components: MessagePrefab.AnyFail(
+                            BlacklistMessageFormatter.Format(dmBlacklist, "进入星图"),
+                            "### 无法进入星图"),
+                        allowedMentions: AllowedMentions.None,
+                        ephemeral: true);
+                    return;
+                }
+
+                var memberGuildIds = await _roleService.GetMemberGuildIdsAsync(component.User.Id, CancellationToken.None);
+                if (memberGuildIds.Count == 0)
+                {
+                    track.Warning("私信拉起 Activity 被拒绝: 用户不是已配置服务器成员, UserId={UserId}",
+                        component.User.Id);
+                    await component.RespondAsync(
+                        components: MessagePrefab.AuthFail("你不是已配置服务器的成员，无法进入星图"),
+                        allowedMentions: AllowedMentions.None,
+                        ephemeral: true);
+                    return;
+                }
+
+                await component.LaunchActivityAsync();
+                track.Info(
+                    "已拉起星图 Activity: CustomId={CustomId}, GuildId={GuildId}, ChannelId={ChannelId}, UserId={UserId}",
+                    customId, component.GuildId, channelId, component.User.Id);
+                return;
+            }
+
+            if (component.GuildId is not { } guildId || channelId is not { } resolvedChannelId)
+            {
+                track.Warning("拉起 Activity 被拒绝: 非服务器入口面板交互, CustomId={CustomId}, UserId={UserId}",
+                    customId, component.User.Id);
                 await component.RespondAsync(
                     components: MessagePrefab.AuthFail("该按钮只能在服务器入口面板中使用"),
+                    allowedMentions: AllowedMentions.None,
                     ephemeral: true);
                 return;
             }
 
-            if (customId == EntryPanelComponent.LaunchInDmCustomId && component.GuildId is not null)
+            if (!_configLoader.Value.GuildConfigs.TryGetValue(guildId, out var config))
             {
+                track.Warning("拉起 Activity 被拒绝: 当前配置中并无本服务器配置, GuildId={GuildId}, ChannelId={ChannelId}, UserId={UserId}",
+                    guildId, resolvedChannelId, component.User.Id);
                 await component.RespondAsync(
-                    components: MessagePrefab.AuthFail("该按钮只能在私信入口消息中使用"),
+                    components: MessagePrefab.ConfigFail("当前配置中并无本服务器配置"),
+                    allowedMentions: AllowedMentions.None,
+                    ephemeral: true);
+                return;
+            }
+
+            if (config.EntryPanelChannel != resolvedChannelId
+                || config.EntryPanelMessageId == 0
+                || component.Message?.Id != config.EntryPanelMessageId)
+            {
+                track.Warning("拉起 Activity 被拒绝: 面板消息已失效, GuildId={GuildId}, ChannelId={ChannelId}, MessageId={MessageId}, ConfiguredChannelId={ConfiguredChannelId}, ConfiguredMessageId={ConfiguredMessageId}, UserId={UserId}",
+                    guildId, resolvedChannelId, component.Message?.Id, config.EntryPanelChannel, config.EntryPanelMessageId, component.User.Id);
+                await component.RespondAsync(
+                    components: MessagePrefab.AuthFail("该入口面板已失效，请使用当前入口面板"),
+                    allowedMentions: AllowedMentions.None,
+                    ephemeral: true);
+                return;
+            }
+
+            var blacklist = _blacklistService.GetActive(component.User.Id, DateTimeOffset.UtcNow);
+            if (blacklist is not null)
+            {
+                track.Warning("拉起 Activity 被黑名单拦截: GuildId={GuildId}, ChannelId={ChannelId}, UserId={UserId}, ExpiresAt={ExpiresAt}",
+                    guildId, resolvedChannelId, component.User.Id, blacklist.ExpiresAtUtc);
+                await component.RespondAsync(
+                    components: MessagePrefab.AnyFail(
+                        BlacklistMessageFormatter.Format(blacklist, "进入星图"),
+                        "### 无法进入星图"),
+                    allowedMentions: AllowedMentions.None,
                     ephemeral: true);
                 return;
             }
@@ -311,7 +410,7 @@ public sealed class StarHoppingBotService : IHostedService
             await component.LaunchActivityAsync();
             track.Info(
                 "已拉起星图 Activity: CustomId={CustomId}, GuildId={GuildId}, ChannelId={ChannelId}, UserId={UserId}",
-                customId, component.GuildId, component.ChannelId, component.User.Id);
+                customId, guildId, resolvedChannelId, component.User.Id);
         }
         catch (Exception ex)
         {
@@ -325,6 +424,7 @@ public sealed class StarHoppingBotService : IHostedService
                 {
                     await component.RespondAsync(
                         components: MessagePrefab.FunctionFail("拉起星图失败，请稍后重试或从应用入口进入。"),
+                        allowedMentions: AllowedMentions.None,
                         ephemeral: true);
                 }
             }

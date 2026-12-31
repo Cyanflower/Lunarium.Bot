@@ -2,6 +2,7 @@ using System.Net;
 
 using Discord;
 using Discord.Net;
+using Discord.Rest;
 using Discord.WebSocket;
 
 using Lunarium.Bot.Framework;
@@ -28,6 +29,13 @@ public sealed record RoleGrantResult(RoleGrantStatus Status, string? Error = nul
 public sealed record RoleRemovalSummary(
     int Removed,
     int Skipped,
+    int Failed,
+    IReadOnlyList<string> Errors);
+
+public sealed record DmRoleClaimResult(
+    int MemberGuildCount,
+    int Granted,
+    int AlreadyHasRole,
     int Failed,
     IReadOnlyList<string> Errors);
 
@@ -77,11 +85,7 @@ public sealed class StarLightRoleService
 
         try
         {
-            await _httpRetryPolicy.ExecuteAsync(
-                token => _rateLimiter.WriteAndWaitAsync(
-                    async _ => await user.AddRoleAsync(role, new RequestOptions { AuditLogReason = GrantAuditReason }),
-                    token),
-                cancellationToken);
+            await AddRoleAsync(user, role, cancellationToken);
 
             _logger.Info("已发放星辉身份组: GuildId={GuildId}, UserId={UserId}, RoleId={RoleId}",
                 guild.Id, user.Id, roleId);
@@ -150,18 +154,11 @@ public sealed class StarLightRoleService
 
             try
             {
-                IGuildUser? guildUser = guild.GetUser(userId);
-                if (guildUser is null)
-                {
-                    IGuild guildReference = guild;
-                    guildUser = await _httpRetryPolicy.ExecuteAsync(
-                        token => _rateLimiter.WriteAndWaitAsync(
-                            async _ => await guildReference.GetUserAsync(userId, CacheMode.AllowDownload),
-                            token),
-                        cancellationToken);
-                }
+                // 不信任本地成员缓存中的 RoleIds：未启用 GuildMembers intent 或由 REST 修改角色后缓存可能过期，
+                // 直接查 REST 获取最新成员角色，避免误判“未持有角色”而跳过回收。
+                var guildUser = await FetchGuildUserAsync(guildId, userId, cancellationToken);
 
-                if (guildUser is null || !guildUser.RoleIds.Contains(role.Id))
+                if (!guildUser.RoleIds.Contains(role.Id))
                 {
                     skipped++;
                     continue;
@@ -203,5 +200,152 @@ public sealed class StarLightRoleService
         }
 
         return new RoleRemovalSummary(removed, skipped, failed, errors);
+    }
+
+    /// <summary>返回用户属于成员且 Bot 当前连接的已配置服务器 ID 列表（通过 REST 实时核验）。</summary>
+    public async Task<IReadOnlyList<ulong>> GetMemberGuildIdsAsync(
+        ulong userId,
+        CancellationToken cancellationToken = default)
+    {
+        var memberGuildIds = new List<ulong>();
+
+        foreach (var guildId in _configLoader.Value.GuildConfigs.Keys)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (_client.GetGuild(guildId) is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                await FetchGuildUserAsync(guildId, userId, cancellationToken);
+                memberGuildIds.Add(guildId);
+            }
+            catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
+            {
+                // 不是该服务器成员
+            }
+            catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
+            {
+                _logger.Warning(ex, "查询成员资格被拒绝(403): GuildId={GuildId}, UserId={UserId}", guildId, userId);
+            }
+        }
+
+        return memberGuildIds;
+    }
+
+    /// <summary>
+    /// 在用户所属的所有已配置服务器中发放「星辉」身份组；单个服务器失败不中断其余服务器。
+    /// </summary>
+    public async Task<DmRoleClaimResult> GrantInAllMemberGuildsAsync(
+        ulong userId,
+        CancellationToken cancellationToken = default)
+    {
+        var memberGuildCount = 0;
+        var granted = 0;
+        var alreadyHasRole = 0;
+        var failed = 0;
+        var errors = new List<string>();
+
+        foreach (var (guildId, guildConfig) in _configLoader.Value.GuildConfigs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var guild = _client.GetGuild(guildId);
+            if (guild is null)
+            {
+                continue;
+            }
+
+            RestGuildUser guildUser;
+            try
+            {
+                guildUser = await FetchGuildUserAsync(guildId, userId, cancellationToken);
+            }
+            catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
+            {
+                continue;
+            }
+            catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
+            {
+                _logger.Warning(ex, "查询成员资格被拒绝(403): GuildId={GuildId}, UserId={UserId}", guildId, userId);
+                continue;
+            }
+
+            memberGuildCount++;
+
+            var role = guild.GetRole(guildConfig.StarLightRoleId);
+            if (role is null)
+            {
+                failed++;
+                errors.Add($"服务器 {guildId}: 配置的「星辉」身份组不存在");
+                _logger.Warning("配置的星辉身份组不存在: GuildId={GuildId}, RoleId={RoleId}", guildId, guildConfig.StarLightRoleId);
+                continue;
+            }
+
+            if (guildUser.RoleIds.Contains(role.Id))
+            {
+                alreadyHasRole++;
+                continue;
+            }
+
+            try
+            {
+                await AddRoleAsync(guildUser, role, cancellationToken);
+                granted++;
+                _logger.Info("已发放星辉身份组: GuildId={GuildId}, UserId={UserId}, RoleId={RoleId}",
+                    guildId, userId, role.Id);
+            }
+            catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.Forbidden)
+            {
+                failed++;
+                errors.Add($"服务器 {guildId}: 缺少管理身份组权限或身份组层级不足");
+                _logger.Warning(ex, "发放星辉身份组被拒绝(403): GuildId={GuildId}, UserId={UserId}, RoleId={RoleId}",
+                    guildId, userId, role.Id);
+            }
+            catch (HttpException ex) when (ex.HttpCode == HttpStatusCode.NotFound)
+            {
+                failed++;
+                errors.Add($"服务器 {guildId}: 配置的「星辉」身份组不存在");
+                _logger.Warning(ex, "发放星辉身份组失败(404): GuildId={GuildId}, UserId={UserId}, RoleId={RoleId}",
+                    guildId, userId, role.Id);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                errors.Add($"服务器 {guildId}: {ex.Message}");
+                _logger.Error(ex, "发放星辉身份组失败: GuildId={GuildId}, UserId={UserId}, RoleId={RoleId}",
+                    guildId, userId, role.Id);
+            }
+        }
+
+        return new DmRoleClaimResult(memberGuildCount, granted, alreadyHasRole, failed, errors);
+    }
+
+    private Task<RestGuildUser> FetchGuildUserAsync(
+        ulong guildId,
+        ulong userId,
+        CancellationToken cancellationToken)
+    {
+        return _httpRetryPolicy.ExecuteAsync(
+            token => _rateLimiter.WriteAndWaitAsync(
+                async _ => await _client.Rest.GetGuildUserAsync(guildId, userId),
+                token),
+            cancellationToken);
+    }
+
+    private Task AddRoleAsync(IGuildUser user, IRole role, CancellationToken cancellationToken)
+    {
+        return _httpRetryPolicy.ExecuteAsync(
+            token => _rateLimiter.WriteAndWaitAsync(
+                async _ => await user.AddRoleAsync(role, new RequestOptions { AuditLogReason = GrantAuditReason }),
+                token),
+            cancellationToken);
     }
 }

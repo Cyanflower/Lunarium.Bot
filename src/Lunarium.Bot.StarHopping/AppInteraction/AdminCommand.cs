@@ -26,19 +26,22 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
     private readonly PanelService _panelService;
     private readonly BlacklistService _blacklistService;
     private readonly StarLightRoleService _roleService;
+    private readonly UserOperationGate _userGate;
 
     public AdminCommand(
         ILogger logger,
         ConfigLoader<StarHoppingConfig> configLoader,
         PanelService panelService,
         BlacklistService blacklistService,
-        StarLightRoleService roleService)
+        StarLightRoleService roleService,
+        UserOperationGate userGate)
     {
         _logger = logger.ForContext("AppInteraction.AdminCommand");
         _configLoader = configLoader;
         _panelService = panelService;
         _blacklistService = blacklistService;
         _roleService = roleService;
+        _userGate = userGate;
     }
 
     [SlashCommand("发布入口面板", "将星图入口面板发布或更新到本服务器配置的入口面板频道")]
@@ -64,6 +67,8 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             var failure = await ValidateAdminAsync(config);
             if (failure is not null)
             {
+                track.Warning("管理命令鉴权失败: Command=发布入口面板, GuildId={GuildId}, UserId={UserId}",
+                    guild.Id, Context.User.Id);
                 await FollowupAsync(components: failure, ephemeral: true);
                 return;
             }
@@ -133,6 +138,8 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             var failure = await ValidateAdminAsync(config);
             if (failure is not null)
             {
+                track.Warning("管理命令鉴权失败: Command=添加黑名单, GuildId={GuildId}, UserId={UserId}",
+                    guild.Id, Context.User.Id);
                 await FollowupAsync(components: failure, ephemeral: true);
                 return;
             }
@@ -159,6 +166,9 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
                 await FollowupAsync(components: MessagePrefab.AnyFail(durationError, "### 输入无效"), ephemeral: true);
                 return;
             }
+
+            // 与领取身份组共用用户级互斥锁：写入黑名单与回收身份组期间阻止同一用户领取。
+            using var userGate = await _userGate.AcquireAsync(user.Id, CancellationToken.None);
 
             var now = DateTimeOffset.UtcNow;
             var expiresAt = parsedDuration is { } validDuration
@@ -237,10 +247,13 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             var failure = await ValidateAdminAsync(config);
             if (failure is not null)
             {
+                track.Warning("管理命令鉴权失败: Command=移除黑名单, GuildId={GuildId}, UserId={UserId}",
+                    guild.Id, Context.User.Id);
                 await FollowupAsync(components: failure, ephemeral: true);
                 return;
             }
 
+            using var userGate = await _userGate.AcquireAsync(user.Id, CancellationToken.None);
             var removed = await _blacklistService.RemoveAsync(user.Id);
             if (removed is null)
             {
@@ -292,6 +305,8 @@ public sealed class AdminCommand : InteractionModuleBase<SocketInteractionContex
             var failure = await ValidateAdminAsync(config);
             if (failure is not null)
             {
+                track.Warning("管理命令鉴权失败: Command=查看黑名单, GuildId={GuildId}, UserId={UserId}",
+                    guild.Id, Context.User.Id);
                 await FollowupAsync(components: failure, ephemeral: true);
                 return;
             }
