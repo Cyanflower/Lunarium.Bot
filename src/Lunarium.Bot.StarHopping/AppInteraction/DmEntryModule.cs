@@ -12,6 +12,7 @@ namespace Lunarium.Bot.StarHopping.AppInteraction;
 
 /// <summary>私信中的星图入口命令。</summary>
 [CommandContextType(InteractionContextType.BotDm)]
+[IntegrationType(ApplicationIntegrationType.GuildInstall)]
 public sealed class DmEntryModule : InteractionModuleBase<SocketInteractionContext>
 {
     private readonly ILogger _logger;

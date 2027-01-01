@@ -135,6 +135,8 @@ public sealed class StarHoppingBotService : IHostedService
         _logger.Info("斜杠命令模块已加载。");
 
         await _client.LoginAsync(TokenType.Bot, _token);
+        // 显式设置在线状态，避免 IDENTIFY 省略 presence 时被客户端显示为 Offline。
+        await _client.SetStatusAsync(UserStatus.Online);
         await _client.StartAsync();
 
         _logger.Info("StarHoppingBotService 已启动，等待连接完成...");
